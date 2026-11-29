@@ -27,7 +27,7 @@ import {
   questionsDe,
   sansNote,
 } from './evaluations.rules';
-import { MODELES, Rubrique, TITULAIRES, type Modele } from './modeles';
+import { MODELES, Rubrique, SANS_TITULAIRE, type Modele } from './modeles';
 
 type Body = Record<string, unknown>;
 
@@ -68,7 +68,7 @@ export class EvaluationsPersonnelService {
     const [fiches, employes, utilisateurs] = await Promise.all([
       this.prisma.fichePersonnel.findMany({
         where: { actif: true },
-        orderBy: { titulaire: 'asc' },
+        orderBy: [{ titulaire: 'asc' }, { fonction: 'asc' }],
       }),
       this.prisma.employe.findMany({
         where: { statut: 'ACTIF' },
@@ -96,41 +96,24 @@ export class EvaluationsPersonnelService {
     return fiche;
   }
 
-  // Les premières fiches, une seule fois : ce qui existe déjà n'est pas touché.
+  // Une fiche par poste, sans personne, une seule fois : ce qui existe déjà n'est
+  // pas touché.
   async initialiser(acteur: Acteur) {
     await this.prisma.$transaction(async (transaction) => {
       await transaction.$executeRaw`SELECT pg_advisory_xact_lock(${VERROU_FICHES})`;
       if (await transaction.fichePersonnel.count())
         throw new ConflictException('Des fiches existent déjà');
-      for (const { titulaire, nom, modele: cle } of TITULAIRES) {
-        const modele = MODELES.find((item) => item.cle === cle);
-        if (!modele) continue;
-        const contient = { contains: nom, mode: 'insensitive' as const };
-        const employes = await transaction.employe.findMany({
-          where: { nom: contient, statut: 'ACTIF' },
-          select: { id: true, utilisateurId: true },
-        });
-        const comptes = await transaction.utilisateur.findMany({
-          where: { nom: contient },
-          select: { id: true },
-        });
-        // Deux personnes du même nom : on ne devine pas, le lien se fait à la main.
-        const employe = employes.length === 1 ? employes[0] : null;
-        const compte = comptes.length === 1 ? comptes[0].id : null;
-        await transaction.fichePersonnel.create({
-          data: {
-            titulaire,
-            fonction: modele.fonction,
-            superieur: modele.superieur,
-            employeId: employe?.id ?? null,
-            utilisateurId: employe?.utilisateurId ?? compte,
-            poste: json(depuisModele(modele.poste)),
-            objectifs: json(depuisModele(modele.objectifs)),
-            competences: json(depuisModele(modele.competences)),
-            modifieParNom: acteur.nom,
-          },
-        });
-      }
+      await transaction.fichePersonnel.createMany({
+        data: MODELES.map((modele) => ({
+          titulaire: SANS_TITULAIRE,
+          fonction: modele.fonction,
+          superieur: modele.superieur,
+          poste: json(depuisModele(modele.poste)),
+          objectifs: json(depuisModele(modele.objectifs)),
+          competences: json(depuisModele(modele.competences)),
+          modifieParNom: acteur.nom,
+        })),
+      });
     });
     return this.fiches();
   }
@@ -299,7 +282,7 @@ export class EvaluationsPersonnelService {
         });
         if (!(await this.ajouterFiches(transaction, campagne.id)))
           throw new BadRequestException(
-            "Préparez d'abord les fiches du personnel",
+            "Indiquez d'abord le nom des personnes sur leurs fiches",
           );
       });
     } catch (error) {
@@ -317,8 +300,9 @@ export class EvaluationsPersonnelService {
     client: Prisma.TransactionClient,
     campagneId: string,
   ) {
+    // Un poste sans personne désignée n'est pas évalué.
     const fiches = await client.fichePersonnel.findMany({
-      where: { actif: true },
+      where: { actif: true, titulaire: { not: SANS_TITULAIRE } },
     });
     const { count } = await client.evaluationPersonnel.createMany({
       data: fiches.map((fiche) => ({

@@ -4222,6 +4222,20 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
     await admin.post(`${base}/fiches/initialiser`).expect(409);
     const { body: liste } = await admin.get(`${base}/fiches`).expect(200);
     expect(liste.fiches).toHaveLength(6);
+    // Aucun nom n'est inventé : les postes attendent leur titulaire.
+    for (const item of liste.fiches as Body[])
+      expect([item.titulaire, item.utilisateurId]).toEqual([
+        'À renseigner',
+        null,
+      ]);
+    await admin
+      .post(`${base}/campagnes`, { ...mauvaise, dateFin: jour })
+      .expect(400);
+    await admin
+      .patch(`${base}/fiches/${liste.fiches[0].id}`, {
+        titulaire: 'Sans Compte',
+      })
+      .expect(200);
 
     // Une fiche liée au compte de l'agent d'accueil, avec ses trois listes.
     const { body: creees } = await admin
@@ -4261,7 +4275,7 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
       })
       .expect(201);
     expect(campagnes[0].etat).toBe('EN_COURS');
-    expect(campagnes[0].evaluations).toHaveLength(7);
+    expect(campagnes[0].evaluations).toHaveLength(2);
     await admin
       .post(`${base}/campagnes`, {
         periode: 'FIN_ANNEE',

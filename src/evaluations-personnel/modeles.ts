@@ -1,4 +1,5 @@
-// Premières versions des fiches, à relire et compléter par la direction.
+// Premières versions des fiches, par poste et sans aucun nom de personne : la
+// direction les relit, les complète et choisit elle-même qui occupe le poste.
 // Un objectif s'écrit « texte | indicateur de réussite ».
 
 export type Ligne = { id: string; texte: string; detail: string | null };
@@ -255,7 +256,7 @@ export const MODELES: Modele[] = [
   },
   {
     cle: 'ressources-humaines',
-    fonction: 'Gestion du personnel (fonction à préciser)',
+    fonction: 'Responsable des ressources humaines',
     superieur: 'Directrice générale',
     poste: [
       [
@@ -356,25 +357,5 @@ export const MODELES: Modele[] = [
   },
 ];
 
-// Les personnes pour qui une première fiche est préparée. Le dossier du
-// personnel et le compte sont retrouvés par le nom, quand ils existent.
-export const TITULAIRES: Array<{
-  titulaire: string;
-  nom: string;
-  modele: string;
-}> = [
-  { titulaire: "Pascale M'VOULA", nom: 'VOULA', modele: 'direction-generale' },
-  { titulaire: 'Louange MICK', nom: 'MICK', modele: 'secretaire-comptable' },
-  {
-    titulaire: 'Axel Mauriel YINDOULA',
-    nom: 'YINDOULA',
-    modele: 'responsable-academique',
-  },
-  {
-    titulaire: 'Dylanh MISSIANDOT',
-    nom: 'MISSIANDOT',
-    modele: 'responsable-administratif',
-  },
-  { titulaire: 'Mme KETHIA', nom: 'KETHIA', modele: 'ressources-humaines' },
-  { titulaire: 'Juvena POHO', nom: 'POHO', modele: 'responsable-informatique' },
-];
+// Fiche d'un poste dont on n'a pas encore choisi la personne.
+export const SANS_TITULAIRE = 'À renseigner';
