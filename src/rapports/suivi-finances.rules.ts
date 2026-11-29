@@ -1,0 +1,56 @@
+import { BadRequestException } from '@nestjs/common';
+
+// Dates du journal et du suivi mensuel : sans base de données, donc testables seules.
+
+// Brazzaville est à UTC+1 toute l'année.
+const DECALAGE_MS = 60 * 60 * 1000;
+const JOUR_MS = 24 * DECALAGE_MS;
+
+export const jourLocal = (date: Date) =>
+  new Date(date.getTime() + DECALAGE_MS).toISOString().slice(0, 10);
+
+function debutDuJour(value: string | undefined, libelle: string) {
+  const date = new Date(`${value ?? ''}T00:00:00Z`);
+  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value)
+    throw new BadRequestException(
+      `${libelle} est attendue au format AAAA-MM-JJ`,
+    );
+  return date.getTime() - DECALAGE_MS;
+}
+
+// Du début du premier jour à la fin du dernier, heure de Brazzaville.
+export function bornesLocales(debut?: string, fin?: string) {
+  const premier = debut ?? jourLocal(new Date());
+  const gte = debutDuJour(premier, 'La date de début');
+  const lt = debutDuJour(fin ?? premier, 'La date de fin') + JOUR_MS;
+  if (lt <= gte)
+    throw new BadRequestException('La date de fin doit suivre le début');
+  return { gte: new Date(gte), lt: new Date(lt) };
+}
+
+export function moisSuivant(mois: string) {
+  const [annee, numero] = mois.split('-').map(Number);
+  return numero === 12
+    ? `${annee + 1}-01`
+    : `${annee}-${String(numero + 1).padStart(2, '0')}`;
+}
+
+// À partir du 25, on suit déjà le paiement attendu au début du mois suivant.
+export const JOUR_ALERTE = 25;
+export function moisASuivre(maintenant: Date) {
+  const jour = jourLocal(maintenant);
+  const mois = jour.slice(0, 7);
+  return Number(jour.slice(8)) >= JOUR_ALERTE ? moisSuivant(mois) : mois;
+}
+
+export function statutMensualite(
+  nombreDeMois: number,
+  attendu: number,
+  reste: number,
+) {
+  // Pas de tarif ni de calendrier pour cet étudiant : à paramétrer, pas « à jour ».
+  if (!nombreDeMois) return 'SANS_ECHEANCE';
+  if (attendu <= 0) return 'RIEN_A_PAYER';
+  if (reste <= 0) return 'PAYE';
+  return reste < attendu ? 'PARTIEL' : 'NON_PAYE';
+}

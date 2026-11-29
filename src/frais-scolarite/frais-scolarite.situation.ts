@@ -429,7 +429,7 @@ export async function situationScolarite(
 
 // Toutes les situations d'un coup, pour les rapports : une poignée de requêtes,
 // quel que soit le nombre d'étudiants (les rapports s'ouvrent à chaque accueil).
-async function toutesLesSituations(prisma: PrismaService) {
+export async function situationsScolarite(prisma: PrismaService) {
   await assurerTousLesEcheanciers(prisma);
   const [lignes, verses, inscriptions] = await Promise.all([
     prisma.ligneScolarite.findMany({
@@ -474,6 +474,7 @@ async function toutesLesSituations(prisma: PrismaService) {
       siennes
         .filter((ligne) => ligne.type === 'MENSUALITE')
         .map((ligne) => ({
+          type: ligne.type,
           libelle: ligne.libelle,
           dateLimite: ligne.dateLimite,
           ordre: ligne.ordre,
@@ -492,6 +493,7 @@ async function toutesLesSituations(prisma: PrismaService) {
           ),
         );
         return {
+          type: ligne.type,
           libelle: ligne.libelle,
           dateLimite: ligne.dateLimite,
           ordre: ligne.ordre,
@@ -530,7 +532,7 @@ export async function retardsScolarite(
   prisma: PrismaService,
   maintenant = new Date(),
 ) {
-  return (await toutesLesSituations(prisma)).flatMap((situation) => {
+  return (await situationsScolarite(prisma)).flatMap((situation) => {
     const echues = situation.lignes.filter(
       (ligne) =>
         ligne.reste > 0 &&
@@ -561,7 +563,7 @@ export async function assurerTousLesEcheanciers(prisma: PrismaService) {
 // Reste à recouvrer sur toute la scolarité (bourses et inscriptions ont le leur).
 export async function resteTotalScolarite(prisma: PrismaService) {
   return arrondir(
-    (await toutesLesSituations(prisma)).reduce(
+    (await situationsScolarite(prisma)).reduce(
       (total, situation) => total + situation.resteTotal,
       0,
     ),

@@ -62,8 +62,19 @@ export class PointageController {
   }
 
   @Get('enseignants/recapitulatif')
-  recapEnseignants(@Query() query: { annee?: string; mois?: string }) {
-    return this.pointage.recapEnseignants(query);
+  recapEnseignants(
+    @Query() query: { annee?: string; mois?: string },
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.pointage.recapEnseignants(query, acteurDe(request));
+  }
+
+  // Les cours d'un enseignant dans le mois, pour reporter sa feuille papier.
+  @Get('enseignants/fiche')
+  ficheEnseignant(
+    @Query() query: { employeId?: string; annee?: string; mois?: string },
+  ) {
+    return this.pointage.ficheEnseignant(query);
   }
 
   @Post('enseignants/presence')

@@ -17,7 +17,6 @@ import {
   texteOptionnel,
   texteRequis,
 } from '../common/saisie';
-import { seancesUniques } from '../common/seances-uniques';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   bornesDuMois,
@@ -30,6 +29,7 @@ import {
   MODES_RUBRIQUE,
   RubriqueCalcul,
   TYPES_RUBRIQUE,
+  heuresAPayer,
 } from './rh.rules';
 import { RhService } from './rh.service';
 
@@ -310,41 +310,6 @@ export class PaieService {
 
   // ---------- Calcul ----------
 
-  // Heures et montant dus pour des séances, chacune au tarif de son contrat.
-  private heuresAPayer(
-    seances: Array<{
-      id: string;
-      date: Date;
-      heureDebut: string;
-      dureeMinutes: number;
-    }>,
-    contrats: Array<{
-      dateDebut: Date;
-      dateFin: Date | null;
-      tauxHoraire: unknown;
-    }>,
-    actuel: { tauxHoraire: unknown },
-  ) {
-    let minutes = 0;
-    let montant = 0;
-    // Un cours commun à plusieurs classes est une seule séance pour l'enseignant.
-    for (const seance of seancesUniques(seances)) {
-      const contrat =
-        contrats.find(
-          (item) =>
-            item.dateDebut <= seance.date &&
-            (!item.dateFin || item.dateFin >= seance.date),
-        ) ?? actuel;
-      minutes += seance.dureeMinutes;
-      montant += (seance.dureeMinutes / 60) * Number(contrat.tauxHoraire);
-    }
-    return {
-      heures: Math.round((minutes / 60) * 100) / 100,
-      montant: Math.round(montant),
-      ids: seances.map((seance) => seance.id),
-    };
-  }
-
   private async calculer(periodeId: string) {
     const periode = await this.prisma.periodePaie.findUniqueOrThrow({
       where: { id: periodeId },
@@ -427,7 +392,7 @@ export class PaieService {
         (echeanceDue(contrat, periode.annee, periode.mois) ||
           avancees.includes(employe.id));
       const heures = du
-        ? this.heuresAPayer(employe.seances, employe.contrats, contrat)
+        ? heuresAPayer(employe.seances, employe.contrats, contrat)
         : { heures: 0, montant: 0, ids: [] };
       const heuresVacation = heures.heures;
       const tauxHoraire =
@@ -638,7 +603,7 @@ export class PaieService {
       if (!contrat || Number(contrat.tauxHoraire) <= 0) return [];
       // Échéance normale ce mois : ses heures sont déjà sur son bulletin.
       if (echeanceDue(contrat, periode.annee, periode.mois)) return [];
-      const du = this.heuresAPayer(seances, contrats, contrat);
+      const du = heuresAPayer(seances, contrats, contrat);
       return [
         {
           employe,

@@ -1,3 +1,5 @@
+import { seancesUniques } from '../common/seances-uniques';
+
 // Règles RH et calcul de la paie, sans accès à la base.
 
 export const CATEGORIES_EMPLOYE = [
@@ -358,5 +360,40 @@ export function calculerBulletin(entree: EntreePaie) {
     totalRetenues,
     net: brut - totalRetenues,
     chargesPatronales: total('PATRONALE'),
+  };
+}
+
+// Heures et montant dus pour des séances, chacune au tarif de son contrat.
+export function heuresAPayer(
+  seances: Array<{
+    id: string;
+    date: Date;
+    heureDebut: string;
+    dureeMinutes: number;
+  }>,
+  contrats: Array<{
+    dateDebut: Date;
+    dateFin: Date | null;
+    tauxHoraire: unknown;
+  }>,
+  actuel: { tauxHoraire: unknown },
+) {
+  let minutes = 0;
+  let montant = 0;
+  // Un cours commun à plusieurs classes est une seule séance pour l'enseignant.
+  for (const seance of seancesUniques(seances)) {
+    const contrat =
+      contrats.find(
+        (item) =>
+          item.dateDebut <= seance.date &&
+          (!item.dateFin || item.dateFin >= seance.date),
+      ) ?? actuel;
+    minutes += seance.dureeMinutes;
+    montant += (seance.dureeMinutes / 60) * Number(contrat.tauxHoraire);
+  }
+  return {
+    heures: Math.round((minutes / 60) * 100) / 100,
+    montant: Math.round(montant),
+    ids: seances.map((seance) => seance.id),
   };
 }

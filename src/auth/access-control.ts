@@ -56,6 +56,7 @@ export const ACCESS_AREAS = [
   'tuition-adjustments',
   'announcements',
   'website',
+  'evaluations',
 ] as const;
 
 // Tous les acteurs du circuit de dépense lisent les mêmes données ; le service
@@ -92,6 +93,11 @@ export function requiredPermissionForRequest(
     return ['view:daily-summary'];
   if (isRead && normalizedPath === '/rapports/paiements-en-retard')
     return ['view:reports', 'view:payments'];
+  // Journal unique des entrées et des sorties : la comptabilité et les finances.
+  if (isRead && normalizedPath === '/rapports/journal-operations')
+    return ['view:accounting', 'view:payment-validation', 'view:reports'];
+  if (isRead && normalizedPath === '/rapports/mensualites')
+    return ['view:payments', 'view:reports', 'view:payment-validation'];
   if (isRead && normalizedPath === '/rapports/recouvrement')
     return ['view:accounting', 'view:reports', 'view:payments'];
   // La liste des personnes sert à choisir le candidat d'un nouveau dossier ;
@@ -267,6 +273,9 @@ export function requiredPermissionForRequest(
     return isRead
       ? ['view:hr', 'view:teaching', 'view:academics']
       : ['edit:hr', 'edit:teaching'];
+  // Évaluation du personnel ; « /mon-evaluation » reste ouvert à chacun.
+  if (sous('/evaluations-personnel'))
+    return [isRead ? 'view:evaluations' : 'edit:evaluations'];
   // Personnel et paie : préparer et valider la paie sont deux rôles distincts.
   if (sous('/rh')) {
     if (!isRead) return ['edit:hr'];

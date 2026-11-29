@@ -3,12 +3,28 @@ import type { AuthenticatedRequest } from '../auth/authenticated-request';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { acteurDe } from '../common/acteur';
 import { RapportsService } from './rapports.service';
+import { SuiviFinancesService } from './suivi-finances.service';
 import { PeriodeRapportDto } from './dto/periode-rapport.dto';
 
 @Controller('rapports')
 @UseGuards(JwtAuthGuard)
 export class RapportsController {
-  constructor(private readonly rapportsService: RapportsService) {}
+  constructor(
+    private readonly rapportsService: RapportsService,
+    private readonly suivi: SuiviFinancesService,
+  ) {}
+
+  // Journal unique : entrées et sorties d'argent d'une période.
+  @Get('journal-operations')
+  journalOperations(@Query() query: { debut?: string; fin?: string }) {
+    return this.suivi.journal(query);
+  }
+
+  // Étudiants à jour et non à jour pour un mois.
+  @Get('mensualites')
+  mensualites(@Query() query: { mois?: string }) {
+    return this.suivi.mensualites(query);
+  }
 
   @Get('dossiers-incomplets')
   dossiersIncomplets() {

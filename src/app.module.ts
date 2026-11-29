@@ -33,6 +33,7 @@ import { FutursEtudiantsModule } from './futurs-etudiants/futurs-etudiants.modul
 import { CartesModule } from './cartes/cartes.module';
 import { EspaceEtudiantModule } from './espace-etudiant/espace-etudiant.module';
 import { AnnoncesModule } from './annonces/annonces.module';
+import { EvaluationsPersonnelModule } from './evaluations-personnel/evaluations-personnel.module';
 import { VitrineModule } from './vitrine/vitrine.module';
 
 @Module({
@@ -66,6 +67,7 @@ import { VitrineModule } from './vitrine/vitrine.module';
     EspaceEtudiantModule,
     AnnoncesModule,
     VitrineModule,
+    EvaluationsPersonnelModule,
   ],
   controllers: [AppController],
   providers: [

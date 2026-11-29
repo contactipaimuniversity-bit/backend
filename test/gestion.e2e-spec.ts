@@ -4208,4 +4208,230 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
       .expect(200);
     expect(visibles.body).toHaveLength(5);
   });
+
+  it('évalue le personnel : fiches, campagne, auto-évaluation et note du responsable', async () => {
+    const admin = api('admin');
+    const base = '/evaluations-personnel';
+    // Sans le droit, rien ; « mon évaluation » reste ouverte à chacun.
+    await api('accueil').get(`${base}/fiches`).expect(403);
+    await api('accueil').get('/mon-evaluation').expect(200);
+    const mauvaise = { periode: 'MI_ANNEE', dateDebut: jour, dateFin: jour };
+    await admin.post(`${base}/campagnes`, mauvaise).expect(400);
+
+    await admin.post(`${base}/fiches/initialiser`).expect(201);
+    await admin.post(`${base}/fiches/initialiser`).expect(409);
+    const { body: liste } = await admin.get(`${base}/fiches`).expect(200);
+    expect(liste.fiches).toHaveLength(6);
+
+    // Une fiche liée au compte de l'agent d'accueil, avec ses trois listes.
+    const { body: creees } = await admin
+      .post(`${base}/fiches`, {
+        titulaire: 'Agent Accueil',
+        fonction: 'Accueil',
+        utilisateurId: ids.accueil,
+      })
+      .expect(201);
+    const fiche = creees.fiches.find(
+      (item: Body) => item.titulaire === 'Agent Accueil',
+    );
+    const rubrique = (titre: string, texte: string) => [
+      { titre, lignes: [{ texte }] },
+    ];
+    await admin
+      .patch(`${base}/fiches/${fiche.id}`, {
+        poste: rubrique('Missions', 'Accueillir'),
+        objectifs: rubrique('Objectifs', 'Zéro attente'),
+        competences: rubrique('Savoir-être', 'Ponctualité'),
+      })
+      .expect(200);
+    await admin
+      .post(`${base}/fiches`, {
+        titulaire: 'Doublon',
+        fonction: 'Accueil',
+        utilisateurId: ids.accueil,
+      })
+      .expect(409);
+
+    const fin = new Date(Date.now() + 5 * 86400000).toISOString().slice(0, 10);
+    const { body: campagnes } = await admin
+      .post(`${base}/campagnes`, {
+        periode: 'FIN_ANNEE',
+        dateDebut: jour,
+        dateFin: fin,
+      })
+      .expect(201);
+    expect(campagnes[0].etat).toBe('EN_COURS');
+    expect(campagnes[0].evaluations).toHaveLength(7);
+    await admin
+      .post(`${base}/campagnes`, {
+        periode: 'FIN_ANNEE',
+        dateDebut: jour,
+        dateFin: fin,
+      })
+      .expect(409);
+    const evaluation = campagnes[0].evaluations.find(
+      (item: Body) => item.ficheId === fiche.id,
+    );
+    expect(evaluation.questions).toBe(3);
+    const chemin = `${base}/evaluations/${evaluation.id}`;
+
+    // Le responsable ajoute une question à cette personne seulement.
+    const { body: detail } = await admin.get(chemin).expect(200);
+    const grille = [
+      ...detail.grille,
+      { titre: 'En plus', lignes: [{ texte: 'Question ajoutée' }] },
+    ];
+    const { body: complete } = await admin
+      .put(`${chemin}/grille`, { grille })
+      .expect(200);
+    const questions = complete.grille.flatMap((item: Body) => item.lignes);
+    expect(questions).toHaveLength(4);
+    const notes = (note: number) =>
+      Object.fromEntries(
+        questions.map((item: Body) => [item.id, { note, commentaire: 'ok' }]),
+      );
+
+    // Le responsable attend l'auto-évaluation, et ne la lit qu'une fois envoyée.
+    await admin
+      .put(`${chemin}/responsable`, { notes: notes(3), terminer: true })
+      .expect(403);
+    await admin
+      .put(`${chemin}/fiche-papier`, { notes: notes(5), terminer: true })
+      .expect(403);
+    await api('prof')
+      .put(`/mon-evaluation/${evaluation.id}`, { notes: notes(5) })
+      .expect(403);
+    await api('accueil')
+      .put(`/mon-evaluation/${evaluation.id}`, { notes: notes(11) })
+      .expect(400);
+    await api('accueil')
+      .put(`/mon-evaluation/${evaluation.id}`, {
+        notes: { [questions[0].id]: { note: 5 } },
+      })
+      .expect(200);
+    const { body: brouillon } = await admin.get(chemin).expect(200);
+    expect(brouillon.notesEmploye).toEqual({});
+    await api('accueil')
+      .put(`/mon-evaluation/${evaluation.id}`, {
+        notes: { [questions[0].id]: { note: 5 } },
+        terminer: true,
+      })
+      .expect(400);
+    await api('accueil')
+      .put(`/mon-evaluation/${evaluation.id}`, {
+        notes: notes(5),
+        terminer: true,
+      })
+      .expect(200);
+    await api('accueil')
+      .put(`/mon-evaluation/${evaluation.id}`, { notes: notes(9) })
+      .expect(403);
+
+    // La note du responsable reste cachée tant qu'elle n'est pas terminée.
+    await admin.put(`${chemin}/responsable`, { notes: notes(3) }).expect(200);
+    const enCours = await api('accueil').get('/mon-evaluation').expect(200);
+    expect(enCours.body.evaluations[0].notesResponsable).toEqual({});
+    await admin
+      .put(`${chemin}/responsable`, {
+        notes: notes(3),
+        commentaire: 'Peut mieux faire',
+        terminer: true,
+      })
+      .expect(200);
+    const rendue = await api('accueil').get('/mon-evaluation').expect(200);
+    expect(
+      rendue.body.evaluations[0].notesResponsable[questions[0].id].note,
+    ).toBe(3);
+    const { body: apres } = await admin.get(`${base}/campagnes`).expect(200);
+    const resume = apres[0].evaluations.find(
+      (item: Body) => item.id === evaluation.id,
+    );
+    expect([resume.moyenneEmploye, resume.moyenneResponsable]).toEqual([5, 3]);
+
+    // Personne sans compte : le responsable recopie sa fiche papier.
+    const sansCompte = apres[0].evaluations.find(
+      (item: Body) => !item.compteLie,
+    );
+    await admin
+      .put(`${base}/evaluations/${sansCompte.id}/fiche-papier`, { notes: {} })
+      .expect(200);
+
+    // Clôturée, plus rien ne change ; une fiche évaluée est archivée, pas perdue.
+    await admin.post(`${base}/campagnes/${apres[0].id}/cloturer`).expect(201);
+    await admin.put(`${chemin}/responsable`, { notes: notes(8) }).expect(403);
+    await admin.delete(`${base}/fiches/${fiche.id}`).expect(200);
+    await admin.get(chemin).expect(200);
+  });
+
+  it('réunit les entrées et les sorties, et classe les étudiants à jour ou non', async () => {
+    const admin = api('admin');
+    const prisma = app.get(
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../src/prisma/prisma.service').PrismaService,
+    );
+    const { body: journal } = await admin
+      .get(
+        `/rapports/journal-operations?debut=${annee - 1}-01-01&fin=${annee + 1}-12-31`,
+      )
+      .expect(200);
+    const sorte = (nature: string) =>
+      journal.operations.filter((item: Body) => item.nature === nature);
+    expect(sorte('Inscription').length).toBeGreaterThan(0);
+    expect(sorte('Salaires').length).toBeGreaterThan(0);
+    const paiements = await prisma.paiement.findMany({
+      where: { typePaiement: { notIn: ['REPORT', 'REMBOURSEMENT'] } },
+    });
+    const manuelles = sorte('Opération comptable')
+      .filter((item: Body) => item.sens === 'ENTREE')
+      .reduce((total: number, item: Body) => total + item.montant, 0);
+    const attendu = paiements.reduce(
+      (total: number, item: Body) => total + Number(item.montant),
+      0,
+    );
+    expect(journal.totalEntrees).toBeCloseTo(attendu + manuelles, 2);
+    expect(journal.solde).toBeCloseTo(
+      journal.totalEntrees - journal.totalSorties,
+      2,
+    );
+    await api('accueil').get('/rapports/journal-operations').expect(403);
+    await api('comptable').get('/rapports/journal-operations').expect(200);
+    await admin.get('/rapports/journal-operations?debut=hier').expect(400);
+
+    const annees: Array<{ anneeScolaire: string }> =
+      await prisma.inscription.findMany({
+        where: { lignesScolarite: { some: {} } },
+        select: { anneeScolaire: true },
+      });
+    const debut = annees[0].anneeScolaire.slice(0, 4);
+    const { body: suivi } = await admin
+      .get(`/rapports/mensualites?mois=${Number(debut) + 1}-08`)
+      .expect(200);
+    expect(suivi.payes + suivi.nonPayes + suivi.sansEcheance).toBe(
+      suivi.etudiants.length,
+    );
+    for (const etudiant of suivi.etudiants as Body[])
+      expect(etudiant.statut === 'PAYE').toBe(
+        etudiant.attendu > 0 && etudiant.reste === 0,
+      );
+    await admin.get('/rapports/mensualites?mois=demain').expect(400);
+
+    // Les montants dus aux enseignants ne se montrent qu'à la RH et à la paie.
+    const recap = '/rh/pointage/enseignants/recapitulatif';
+    const { body: vuRh } = await api('rh').get(recap).expect(200);
+    const { body: vuScolarite } = await api('scolarite').get(recap).expect(200);
+    expect(vuRh.lignes.length).toBeGreaterThan(0);
+    for (const ligne of vuRh.lignes as Body[])
+      expect(ligne.paie).not.toBeNull();
+    for (const ligne of vuScolarite.lignes as Body[])
+      expect(ligne.paie).toBeNull();
+    const avecHeures = vuRh.lignes.find((item: Body) => item.seances > 0);
+    if (avecHeures) {
+      const { body: feuille } = await api('rh')
+        .get(
+          `/rh/pointage/enseignants/fiche?employeId=${avecHeures.employe.id}`,
+        )
+        .expect(200);
+      expect(feuille.heures).toBeCloseTo(avecHeures.heuresFaites, 0);
+    }
+  });
 });

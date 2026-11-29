@@ -1465,23 +1465,23 @@ model PointagePersonnel {
 // ---------- PAIE ----------
 
 model RubriquePaie {
-  id            String   @id @default(uuid())
-  code          String   @unique
-  libelle       String
+  id           String   @id @default(uuid())
+  code         String   @unique
+  libelle      String
   // GAIN, RETENUE ou PATRONALE
-  type          String
+  type         String
   // FIXE, POURCENTAGE_BASE, POURCENTAGE_BRUT ou VARIABLE (saisie chaque mois)
-  mode          String
-  valeur        Decimal  @default(0) @db.Decimal(14, 4)
+  mode         String
+  valeur       Decimal  @default(0) @db.Decimal(14, 4)
   // Assiette plafonnée pour les pourcentages (vide : pas de plafond).
-  plafond       Decimal? @db.Decimal(14, 2)
+  plafond      Decimal? @db.Decimal(14, 2)
   // Catégories d'employés concernées d'office (ENSEIGNANT_PERMANENT,
   // ENSEIGNANT_VACATAIRE, ADMINISTRATIF, TECHNIQUE). Vide : seulement les
   // employés à qui une valeur est attribuée dans leur fiche.
-  categories    String[] @default([])
-  compteNumero  String?
-  ordre         Int      @default(0)
-  actif         Boolean  @default(true)
+  categories   String[] @default([])
+  compteNumero String?
+  ordre        Int      @default(0)
+  actif        Boolean  @default(true)
 
   employes EmployeRubrique[]
 
@@ -1742,19 +1742,19 @@ model CompteEtudiant {
 // Diapositive du grand carrousel de la vitrine publique : une image, un
 // surtitre, un titre, un texte et un bouton, choisis par l'administration.
 model DiapositiveVitrine {
-  id             String   @id @default(uuid())
-  surtitre       String?
-  titre          String
-  texte          String?
-  boutonLibelle  String?
-  boutonLien     String?
-  imagePublicId  String?
-  imageUrl       String?
-  ordre          Int      @default(0)
-  actif          Boolean  @default(true)
-  creeParNom     String
-  creeLe         DateTime @default(now())
-  modifieLe      DateTime @updatedAt
+  id            String   @id @default(uuid())
+  surtitre      String?
+  titre         String
+  texte         String?
+  boutonLibelle String?
+  boutonLien    String?
+  imagePublicId String?
+  imageUrl      String?
+  ordre         Int      @default(0)
+  actif         Boolean  @default(true)
+  creeParNom    String
+  creeLe        DateTime @default(now())
+  modifieLe     DateTime @updatedAt
 
   @@index([actif, ordre])
   @@map("diapositives_vitrine")
@@ -1800,26 +1800,26 @@ model QuestionVitrine {
 // Annonce de l'administration, lue par les étudiants dans leur espace.
 // Sans cible, elle s'adresse à tous ; sinon à une filière, un niveau ou une classe.
 model Annonce {
-  id          String    @id @default(uuid())
-  titre       String
-  contenu     String
+  id         String    @id @default(uuid())
+  titre      String
+  contenu    String
   // NORMALE ou IMPORTANTE (mise en avant chez l'étudiant)
-  importance  String    @default("NORMALE")
-  epinglee    Boolean   @default(false)
-  filiereId   String?
-  niveau      String?
-  classeId    String?
+  importance String    @default("NORMALE")
+  epinglee   Boolean   @default(false)
+  filiereId  String?
+  niveau     String?
+  classeId   String?
   // Annonce adressée à un seul étudiant (les autres cibles sont alors ignorées).
-  personneId  String?
-  publieeLe   DateTime  @default(now())
+  personneId String?
+  publieeLe  DateTime  @default(now())
   // Après cette date, l'annonce n'est plus montrée.
-  expireLe    DateTime?
-  creeParId   String?
-  creeParNom  String
-  creeLe      DateTime  @default(now())
-  modifieLe   DateTime  @default(now()) @updatedAt
+  expireLe   DateTime?
+  creeParId  String?
+  creeParNom String
+  creeLe     DateTime  @default(now())
+  modifieLe  DateTime  @default(now()) @updatedAt
   // Date d'envoi de la notification push ; vide tant qu'elle n'est pas partie.
-  notifieeLe  DateTime?
+  notifieeLe DateTime?
 
   @@index([publieeLe])
   @@index([personneId])
@@ -1828,14 +1828,14 @@ model Annonce {
 
 // Téléphone (ou navigateur) d'un étudiant abonné aux notifications push.
 model AbonnementPush {
-  id        String         @id @default(uuid())
-  compteId  String
-  compte    CompteEtudiant @relation(fields: [compteId], references: [id], onDelete: Cascade)
-  endpoint  String         @unique
-  p256dh    String
-  auth      String
-  appareil  String?
-  creeLe    DateTime       @default(now())
+  id       String         @id @default(uuid())
+  compteId String
+  compte   CompteEtudiant @relation(fields: [compteId], references: [id], onDelete: Cascade)
+  endpoint String         @unique
+  p256dh   String
+  auth     String
+  appareil String?
+  creeLe   DateTime       @default(now())
 
   @@index([compteId])
   @@map("abonnements_push")
@@ -1849,4 +1849,75 @@ model RappelEnvoye {
 
   @@index([envoyeLe])
   @@map("rappels_envoyes")
+}
+
+// ---------- Évaluation des compétences et des performances ----------
+
+// Fiche de poste, fiche d'objectifs et grille de compétences d'une personne.
+// Chaque fiche est une liste de rubriques : [{ id, titre, lignes: [{ id, texte, detail }] }].
+model FichePersonnel {
+  id            String   @id @default(uuid())
+  titulaire     String
+  fonction      String
+  superieur     String?
+  // Dossier du personnel et compte de connexion, quand ils existent.
+  employeId     String?  @unique
+  utilisateurId String?  @unique
+  poste         Json     @default("[]")
+  objectifs     Json     @default("[]")
+  competences   Json     @default("[]")
+  actif         Boolean  @default(true)
+  dateCreation  DateTime @default(now())
+  modifieLe     DateTime @updatedAt
+  modifieParNom String
+
+  evaluations EvaluationPersonnel[]
+
+  @@map("fiches_personnel")
+}
+
+model CampagneEvaluation {
+  id            String    @id @default(uuid())
+  // MI_ANNEE ou FIN_ANNEE : deux campagnes par an.
+  periode       String
+  annee         Int
+  dateDebut     DateTime
+  dateFin       DateTime
+  // OUVERTE ou CLOTUREE
+  statut        String    @default("OUVERTE")
+  ouverteParNom String
+  dateCreation  DateTime  @default(now())
+  clotureLe     DateTime?
+  clotureParNom String?
+
+  evaluations EvaluationPersonnel[]
+
+  @@unique([annee, periode])
+  @@map("campagnes_evaluation")
+}
+
+// L'évaluation d'une personne dans une campagne. La grille est une copie des
+// fiches prise à l'ouverture : elle peut être complétée sans toucher aux fiches.
+model EvaluationPersonnel {
+  id                     String             @id @default(uuid())
+  campagneId             String
+  campagne               CampagneEvaluation @relation(fields: [campagneId], references: [id], onDelete: Cascade)
+  ficheId                String
+  fiche                  FichePersonnel     @relation(fields: [ficheId], references: [id])
+  titulaire              String
+  fonction               String
+  // [{ id, source, titre, lignes: [{ id, texte, detail }] }]
+  grille                 Json
+  // { idQuestion: { note, commentaire } }
+  notesEmploye           Json               @default("{}")
+  commentaireEmploye     String?
+  employeLe              DateTime?
+  employeParNom          String?
+  notesResponsable       Json               @default("{}")
+  commentaireResponsable String?
+  responsableLe          DateTime?
+  responsableParNom      String?
+
+  @@unique([campagneId, ficheId])
+  @@map("evaluations_personnel")
 }

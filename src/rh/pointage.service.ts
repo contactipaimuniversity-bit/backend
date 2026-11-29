@@ -4,7 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Acteur } from '../common/acteur';
+import { Acteur, peut } from '../common/acteur';
 import {
   estDansLeFutur,
   minutes,
@@ -16,7 +16,7 @@ import {
 } from '../common/saisie';
 import { seancesUniques } from '../common/seances-uniques';
 import { PrismaService } from '../prisma/prisma.service';
-import { bornesDuMois, CAHIER_A_COMPLETER } from './rh.rules';
+import { bornesDuMois, CAHIER_A_COMPLETER, heuresAPayer } from './rh.rules';
 import { RhService } from './rh.service';
 
 type Body = Record<string, unknown>;
@@ -730,8 +730,7 @@ export class PointageService {
     await this.prisma.absenceEnseignant.deleteMany({ where: ou });
   }
 
-  // Récapitulatif du mois par enseignant : séances tenues, heures, absences.
-  async recapEnseignants(query: { annee?: string; mois?: string }) {
+  private moisDemande(query: { annee?: string; mois?: string }) {
     const maintenant = new Date();
     const annee = parseEntier(
       query.annee ?? maintenant.getUTCFullYear(),
@@ -745,13 +744,125 @@ export class PointageService {
       1,
       12,
     );
-    const mois = bornesDuMois(annee, moisNumero);
+    return { annee, moisNumero, mois: bornesDuMois(annee, moisNumero) };
+  }
+
+  // La feuille de pointage d'un enseignant : chacun de ses créneaux du mois,
+  // jusqu'à aujourd'hui, avec ce qui a déjà été saisi.
+  async ficheEnseignant(query: {
+    employeId?: string;
+    annee?: string;
+    mois?: string;
+  }) {
+    const employeId = texteRequis(query.employeId, "L'enseignant");
+    const enseignant = await this.prisma.employe.findUnique({
+      where: { id: employeId },
+      select: { id: true, nom: true, prenom: true, matricule: true },
+    });
+    if (!enseignant) throw new NotFoundException('Enseignant introuvable');
+    const { annee, moisNumero, mois } = this.moisDemande(query);
+    const [creneaux, seances] = await Promise.all([
+      this.prisma.creneau.findMany({
+        where: { cours: { enseignantId: employeId } },
+        select: { jour: true },
+        distinct: ['jour'],
+      }),
+      this.prisma.seanceCours.findMany({
+        where: {
+          enseignantId: employeId,
+          date: { gte: mois.debut, lte: mois.fin },
+        },
+        select: { date: true },
+      }),
+    ]);
+    const joursDeCours = new Set(creneaux.map((creneau) => creneau.jour));
+    const joursTenus = new Set(
+      seances.map((seance) => seance.date.toISOString().slice(0, 10)),
+    );
+    const dates: string[] = [];
+    for (
+      let jour = mois.debut;
+      jour <= mois.fin && !estDansLeFutur(jour);
+      jour = new Date(jour.getTime() + JOUR_MS)
+    ) {
+      const date = jour.toISOString().slice(0, 10);
+      if (joursDeCours.has(jour.getUTCDay()) || joursTenus.has(date))
+        dates.push(date);
+    }
+    const jours: Array<{
+      date: string;
+      jour: Awaited<ReturnType<PointageService['enseignants']>>;
+    }> = [];
+    // Par paquets, pour ne pas prendre toutes les connexions à la base.
+    for (let index = 0; index < dates.length; index += 5)
+      jours.push(
+        ...(await Promise.all(
+          dates.slice(index, index + 5).map(async (date) => ({
+            date,
+            jour: await this.enseignants(date),
+          })),
+        )),
+      );
+    const lignes = jours.flatMap(({ date, jour }) =>
+      jour.lignes
+        .filter((ligne) => ligne.enseignant?.id === employeId)
+        .map((ligne) => ({ date, ...ligne })),
+    );
+    const exceptionnelles = jours.flatMap(({ date, jour }) =>
+      jour.exceptionnelles
+        .filter((seance) => seance.enseignant?.id === employeId)
+        .map((seance) => ({ date, ...seance })),
+    );
+    // Un rattrapage commun à plusieurs classes ne compte qu'une fois.
+    const rattrapages = seancesUniques(
+      exceptionnelles.map((seance) => ({
+        ...seance,
+        date: new Date(seance.date),
+      })),
+    );
+    const total =
+      lignes.reduce(
+        (somme, ligne) => somme + (ligne.seance?.dureeMinutes ?? 0),
+        0,
+      ) + rattrapages.reduce((somme, seance) => somme + seance.dureeMinutes, 0);
+    return {
+      annee,
+      mois: moisNumero,
+      enseignant,
+      lignes,
+      exceptionnelles,
+      heures: Math.round((total / 60) * 100) / 100,
+      aPointer: lignes.filter((ligne) => ligne.etat === 'A_POINTER').length,
+    };
+  }
+
+  // Récapitulatif du mois par enseignant : séances tenues, heures, absences, et
+  // ce qu'on lui doit pour les heures qui ne lui ont pas encore été versées.
+  async recapEnseignants(
+    query: { annee?: string; mois?: string },
+    acteur: Acteur,
+  ) {
+    const { annee, moisNumero, mois } = this.moisDemande(query);
+    const voitMontants = ['hr', 'payroll', 'payroll-approval'].some((zone) =>
+      peut(acteur, `view:${zone}`),
+    );
+    const versees = (
+      await this.prisma.periodePaie.findMany({
+        where: { statut: 'PAYEE' },
+        select: { id: true },
+      })
+    ).map((periode) => periode.id);
+    const nonVersees = {
+      date: { lte: mois.fin },
+      OR: [{ periodePaieId: null }, { periodePaieId: { notIn: versees } }],
+    };
     const duMois = { date: { gte: mois.debut, lte: mois.fin } };
     const enseignants = await this.prisma.employe.findMany({
       where: {
         OR: [
           { seances: { some: duMois } },
           { absencesCours: { some: duMois } },
+          { seances: { some: nonVersees } },
         ],
       },
       select: {
@@ -759,14 +870,18 @@ export class PointageService {
         matricule: true,
         nom: true,
         prenom: true,
+        contrats: { orderBy: { dateDebut: 'desc' } },
         seances: {
-          where: duMois,
+          where: { date: { lte: mois.fin } },
           select: {
+            id: true,
             date: true,
             heureDebut: true,
             heureArrivee: true,
             dureeMinutes: true,
+            periodePaieId: true,
           },
+          orderBy: { date: 'asc' },
         },
         absencesCours: {
           where: duMois,
@@ -788,13 +903,47 @@ export class PointageService {
       annee,
       mois: moisNumero,
       lignes: enseignants.map(
-        ({ seances: toutes, absencesCours: manquees, ...employe }) => {
-          const seances = seancesUniques(toutes);
+        ({
+          seances: toutes,
+          absencesCours: manquees,
+          contrats,
+          ...employe
+        }) => {
+          const seances = seancesUniques(
+            toutes.filter((seance) => seance.date >= mois.debut),
+          );
+          const impayees = toutes.filter(
+            (seance) =>
+              !seance.periodePaieId || !versees.includes(seance.periodePaieId),
+          );
+          const contrat = contrats.find((item) => Number(item.tauxHoraire) > 0);
+          const duMoisPaye = contrat
+            ? heuresAPayer(seances, contrats, contrat)
+            : null;
+          const du = contrat ? heuresAPayer(impayees, contrats, contrat) : null;
           const absencesCours = seancesUniques(manquees);
           return {
             employe,
             seances: seances.length,
             heuresFaites: heures(seances),
+            // Vide sans tarif à la séance (salaire fixe ou contrat à saisir).
+            paie: voitMontants
+              ? {
+                  tarif: contrat
+                    ? {
+                        montant: Number(contrat.tarifMontant),
+                        minutes: contrat.tarifMinutes,
+                        horaire: Number(contrat.tauxHoraire),
+                      }
+                    : null,
+                  salaireFixe: contrats.some(
+                    (item) => Number(item.salaireBase) > 0,
+                  ),
+                  montantMois: duMoisPaye?.montant ?? null,
+                  heuresDues: du?.heures ?? null,
+                  montantDu: du?.montant ?? null,
+                }
+              : null,
             absences: absencesCours.length,
             absencesInjustifiees: absencesCours.filter(
               (item) => !item.justifiee,
