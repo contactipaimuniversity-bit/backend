@@ -14,7 +14,6 @@ import {
   parseDate,
   parseEntier,
   texteOptionnel,
-  texteRequis,
 } from '../common/saisie';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -27,14 +26,17 @@ import {
   questionsDe,
   sansNote,
 } from './evaluations.rules';
-import { MODELES, Rubrique, SANS_TITULAIRE, type Modele } from './modeles';
+import { MODELES, Rubrique, type Modele } from './modeles';
 
 type Body = Record<string, unknown>;
 
 const PERIODES = ['MI_ANNEE', 'FIN_ANNEE'] as const;
-// Les premières fiches ne se préparent qu'une fois, même en cliquant deux fois.
-const VERROU_FICHES = 4711002;
+const FICHES = ['poste', 'objectifs', 'competences'] as const;
+// Le personnel évalué ; les vacataires, payés à la séance, n'ont pas de fiche de poste.
+const CATEGORIES = ['ADMINISTRATIF', 'TECHNIQUE', 'ENSEIGNANT_PERMANENT'];
 const json = (value: unknown) => value as Prisma.InputJsonValue;
+const nomComplet = (personne: { nom: string; prenom: string }) =>
+  `${personne.prenom} ${personne.nom}`;
 
 const depuisModele = (bruts: Modele['poste']): Rubrique[] =>
   bruts.map(([titre, lignes]) => ({
@@ -52,204 +54,180 @@ const jour = (value: unknown, libelle: string) =>
 
 const inclure = {
   campagne: true,
-  fiche: { select: { utilisateurId: true } },
+  fiche: { select: { employeId: true } },
 } satisfies Prisma.EvaluationPersonnelInclude;
-type Complete = Prisma.EvaluationPersonnelGetPayload<{
+type Evaluation = Prisma.EvaluationPersonnelGetPayload<{
   include: typeof inclure;
 }>;
+// Le compte de la personne vient de son dossier du personnel.
+type Complete = Evaluation & { compteId: string | null };
 
 @Injectable()
 export class EvaluationsPersonnelService {
   constructor(private readonly prisma: PrismaService) {}
 
-  // ---------- Fiches ----------
+  // ---------- Le personnel, ses fiches et les campagnes ----------
 
-  async fiches() {
-    const [fiches, employes, utilisateurs] = await Promise.all([
-      this.prisma.fichePersonnel.findMany({
-        where: { actif: true },
-        orderBy: [{ titulaire: 'asc' }, { fonction: 'asc' }],
-      }),
+  async tableau() {
+    const [employes, fiches, campagnes] = await Promise.all([
       this.prisma.employe.findMany({
-        where: { statut: 'ACTIF' },
-        select: { id: true, nom: true, prenom: true, fonction: true },
+        where: { statut: 'ACTIF', categorie: { in: CATEGORIES } },
+        select: {
+          id: true,
+          nom: true,
+          prenom: true,
+          fonction: true,
+          utilisateurId: true,
+        },
         orderBy: [{ nom: 'asc' }, { prenom: 'asc' }],
       }),
-      this.prisma.utilisateur.findMany({
-        select: { id: true, nom: true, prenom: true, email: true },
-        orderBy: { nom: 'asc' },
+      this.prisma.fichePersonnel.findMany(),
+      this.prisma.campagneEvaluation.findMany({
+        include: {
+          evaluations: {
+            include: { fiche: { select: { employeId: true } } },
+            orderBy: { titulaire: 'asc' },
+          },
+        },
+        orderBy: { dateDebut: 'desc' },
       }),
     ]);
     return {
-      fiches,
-      employes,
-      utilisateurs,
+      personnel: employes.map(({ utilisateurId, ...employe }) => {
+        const fiche = fiches.find((item) => item.employeId === employe.id);
+        return {
+          employeId: employe.id,
+          titulaire: nomComplet(employe),
+          fonction: employe.fonction,
+          compteLie: utilisateurId !== null,
+          superieur: fiche?.superieur ?? null,
+          poste: fiche?.poste ?? [],
+          objectifs: fiche?.objectifs ?? [],
+          competences: fiche?.competences ?? [],
+        };
+      }),
+      campagnes: campagnes.map(({ evaluations, ...campagne }) => ({
+        ...campagne,
+        etat: etatCampagne(campagne),
+        evaluations: evaluations.map((item) => {
+          const grille = item.grille as unknown as Rubrique[];
+          return {
+            id: item.id,
+            employeId: item.fiche.employeId,
+            titulaire: item.titulaire,
+            fonction: item.fonction,
+            employeLe: item.employeLe,
+            responsableLe: item.responsableLe,
+            moyenneEmploye: item.employeLe
+              ? moyenne(item.notesEmploye as unknown as Notes, grille)
+              : null,
+            moyenneResponsable: item.responsableLe
+              ? moyenne(item.notesResponsable as unknown as Notes, grille)
+              : null,
+          };
+        }),
+      })),
       modeles: MODELES.map(({ cle, fonction }) => ({ cle, fonction })),
     };
   }
 
-  private async fiche(id: string) {
-    const fiche = await this.prisma.fichePersonnel.findUnique({
-      where: { id },
+  // La fiche appartient à une personne déjà enregistrée dans le personnel.
+  async enregistrerFiche(employeId: string, body: Body, acteur: Acteur) {
+    const employe = await this.prisma.employe.findUnique({
+      where: { id: employeId },
+      select: { nom: true, prenom: true, fonction: true },
     });
-    if (!fiche) throw new NotFoundException('Fiche introuvable');
-    return fiche;
-  }
-
-  // Une fiche par poste, sans personne, une seule fois : ce qui existe déjà n'est
-  // pas touché.
-  async initialiser(acteur: Acteur) {
-    await this.prisma.$transaction(async (transaction) => {
-      await transaction.$executeRaw`SELECT pg_advisory_xact_lock(${VERROU_FICHES})`;
-      if (await transaction.fichePersonnel.count())
-        throw new ConflictException('Des fiches existent déjà');
-      await transaction.fichePersonnel.createMany({
-        data: MODELES.map((modele) => ({
-          titulaire: SANS_TITULAIRE,
-          fonction: modele.fonction,
-          superieur: modele.superieur,
-          poste: json(depuisModele(modele.poste)),
-          objectifs: json(depuisModele(modele.objectifs)),
-          competences: json(depuisModele(modele.competences)),
-          modifieParNom: acteur.nom,
-        })),
+    if (!employe) throw new NotFoundException('Employé introuvable');
+    const contenu: Record<string, Prisma.InputJsonValue> = {};
+    for (const cle of FICHES)
+      if (body[cle] !== undefined)
+        contenu[cle] = json(lireRubriques(body[cle]));
+    if (body.modele !== undefined) {
+      const modele = MODELES.find((item) => item.cle === body.modele);
+      if (!modele) throw new BadRequestException('Modèle inconnu');
+      const existante = await this.prisma.fichePersonnel.findUnique({
+        where: { employeId },
       });
-    });
-    return this.fiches();
-  }
-
-  // Le dossier du personnel et le compte rattachés à la fiche, s'ils sont envoyés.
-  private async liens(body: Body) {
-    const liens: { employeId?: string | null; utilisateurId?: string | null } =
-      {};
-    if (body.employeId !== undefined) {
-      const id = texteOptionnel(body.employeId);
-      if (id && !(await this.prisma.employe.findUnique({ where: { id } })))
-        throw new BadRequestException('Employé introuvable');
-      liens.employeId = id;
+      // Un modèle ne remplit que ce qui est vide.
+      for (const cle of FICHES)
+        if (!(existante?.[cle] as Rubrique[] | undefined)?.length)
+          contenu[cle] = json(depuisModele(modele[cle]));
     }
-    if (body.utilisateurId !== undefined) {
-      const id = texteOptionnel(body.utilisateurId);
-      if (id && !(await this.prisma.utilisateur.findUnique({ where: { id } })))
-        throw new BadRequestException('Compte introuvable');
-      liens.utilisateurId = id;
-    }
-    return liens;
-  }
-
-  private async enregistrer(travail: () => Promise<unknown>) {
-    try {
-      await travail();
-    } catch (error) {
-      if (isUniqueConstraintViolation(error))
-        throw new ConflictException(
-          'Cet employé ou ce compte a déjà une fiche',
-        );
-      throw error;
-    }
-  }
-
-  async creerFiche(body: Body, acteur: Acteur) {
-    const modele = MODELES.find((item) => item.cle === body.modele);
-    const liens = await this.liens(body);
-    await this.enregistrer(() =>
-      this.prisma.fichePersonnel.create({
-        data: {
-          ...liens,
-          titulaire: texteRequis(body.titulaire, 'Le nom', 2, 120),
-          fonction: texteRequis(
-            body.fonction || modele?.fonction,
-            'La fonction',
-            2,
-            120,
-          ),
-          superieur:
-            texteOptionnel(body.superieur, 120) ?? modele?.superieur ?? null,
-          poste: json(modele ? depuisModele(modele.poste) : []),
-          objectifs: json(modele ? depuisModele(modele.objectifs) : []),
-          competences: json(modele ? depuisModele(modele.competences) : []),
-          modifieParNom: acteur.nom,
-        },
-      }),
-    );
-    return this.fiches();
-  }
-
-  async modifierFiche(id: string, body: Body, acteur: Acteur) {
-    await this.fiche(id);
-    const data: Prisma.FichePersonnelUncheckedUpdateInput = {
-      ...(await this.liens(body)),
+    const commun = {
+      ...contenu,
+      titulaire: nomComplet(employe),
+      fonction: employe.fonction,
       modifieParNom: acteur.nom,
+      ...(body.superieur !== undefined
+        ? { superieur: texteOptionnel(body.superieur, 120) }
+        : {}),
     };
-    if (body.titulaire !== undefined)
-      data.titulaire = texteRequis(body.titulaire, 'Le nom', 2, 120);
-    if (body.fonction !== undefined)
-      data.fonction = texteRequis(body.fonction, 'La fonction', 2, 120);
-    if (body.superieur !== undefined)
-      data.superieur = texteOptionnel(body.superieur, 120);
-    for (const cle of ['poste', 'objectifs', 'competences'] as const)
-      if (body[cle] !== undefined) data[cle] = json(lireRubriques(body[cle]));
-    await this.enregistrer(() =>
-      this.prisma.fichePersonnel.update({ where: { id }, data }),
-    );
-    return this.fiches();
+    await this.prisma.$transaction(async (transaction) => {
+      const fiche = await transaction.fichePersonnel.upsert({
+        where: { employeId },
+        create: { employeId, ...commun },
+        update: commun,
+      });
+      await this.repercuter(transaction, fiche);
+    });
+    return this.tableau();
   }
 
-  // Une fiche déjà évaluée est archivée : ses évaluations passées restent lisibles.
-  async supprimerFiche(id: string, acteur: Acteur) {
-    await this.fiche(id);
-    const evaluee = await this.prisma.evaluationPersonnel.count({
-      where: { ficheId: id },
+  // Une campagne à venir ou en cours suit la fiche : on n'ajoute une question
+  // qu'à un seul endroit. Une évaluation déjà terminée ne change plus.
+  private async repercuter(
+    client: Prisma.TransactionClient,
+    fiche: Prisma.FichePersonnelGetPayload<object>,
+  ) {
+    const grille = grilleDe(fiche);
+    const campagnes = await client.campagneEvaluation.findMany({
+      where: { statut: 'OUVERTE' },
+      include: { evaluations: { where: { ficheId: fiche.id } } },
     });
-    if (evaluee)
-      await this.prisma.fichePersonnel.update({
-        where: { id },
+    for (const { evaluations, ...campagne } of campagnes) {
+      if (!['A_VENIR', 'EN_COURS'].includes(etatCampagne(campagne))) continue;
+      const evaluation = evaluations[0];
+      if (!evaluation) {
+        if (questionsDe(grille).length)
+          await this.ajouter(client, campagne.id, fiche, grille);
+        continue;
+      }
+      if (evaluation.responsableLe) continue;
+      const notes = lireNotes(evaluation.notesEmploye, grille);
+      await client.evaluationPersonnel.update({
+        where: { id: evaluation.id },
         data: {
-          actif: false,
-          employeId: null,
-          utilisateurId: null,
-          modifieParNom: acteur.nom,
+          titulaire: fiche.titulaire,
+          fonction: fiche.fonction,
+          grille: json(grille),
+          notesEmploye: json(notes),
+          notesResponsable: json(
+            lireNotes(evaluation.notesResponsable, grille),
+          ),
+          // Une question ajoutée attend sa note : la personne la complète.
+          ...(sansNote(notes, grille)
+            ? { employeLe: null, employeParNom: null }
+            : {}),
         },
       });
-    else await this.prisma.fichePersonnel.delete({ where: { id } });
-    return this.fiches();
+    }
   }
 
-  // ---------- Campagnes ----------
-
-  async campagnes() {
-    const campagnes = await this.prisma.campagneEvaluation.findMany({
-      include: {
-        evaluations: {
-          include: { fiche: { select: { utilisateurId: true } } },
-          orderBy: { titulaire: 'asc' },
-        },
+  private ajouter(
+    client: Prisma.TransactionClient,
+    campagneId: string,
+    fiche: { id: string; titulaire: string; fonction: string },
+    grille: Rubrique[],
+  ) {
+    return client.evaluationPersonnel.create({
+      data: {
+        campagneId,
+        ficheId: fiche.id,
+        titulaire: fiche.titulaire,
+        fonction: fiche.fonction,
+        grille: json(grille),
       },
-      orderBy: { dateDebut: 'desc' },
     });
-    return campagnes.map(({ evaluations, ...campagne }) => ({
-      ...campagne,
-      etat: etatCampagne(campagne),
-      evaluations: evaluations.map((item) => {
-        const grille = item.grille as unknown as Rubrique[];
-        return {
-          id: item.id,
-          ficheId: item.ficheId,
-          titulaire: item.titulaire,
-          fonction: item.fonction,
-          questions: questionsDe(grille).length,
-          compteLie: item.fiche.utilisateurId !== null,
-          employeLe: item.employeLe,
-          responsableLe: item.responsableLe,
-          moyenneEmploye: item.employeLe
-            ? moyenne(item.notesEmploye as unknown as Notes, grille)
-            : null,
-          moyenneResponsable: item.responsableLe
-            ? moyenne(item.notesResponsable as unknown as Notes, grille)
-            : null,
-        };
-      }),
-    }));
   }
 
   private dates(body: Body) {
@@ -280,9 +258,34 @@ export class EvaluationsPersonnelService {
             ouverteParNom: acteur.nom,
           },
         });
-        if (!(await this.ajouterFiches(transaction, campagne.id)))
+        const actifs = await transaction.employe.findMany({
+          where: { statut: 'ACTIF', categorie: { in: CATEGORIES } },
+          select: { id: true, nom: true, prenom: true, fonction: true },
+        });
+        const fiches = await transaction.fichePersonnel.findMany({
+          where: { employeId: { in: actifs.map((employe) => employe.id) } },
+        });
+        let nombre = 0;
+        for (const fiche of fiches) {
+          const grille = grilleDe(fiche);
+          const employe = actifs.find((item) => item.id === fiche.employeId);
+          // Sans question, il n'y a rien à évaluer.
+          if (!employe || !questionsDe(grille).length) continue;
+          await this.ajouter(
+            transaction,
+            campagne.id,
+            {
+              id: fiche.id,
+              titulaire: nomComplet(employe),
+              fonction: employe.fonction,
+            },
+            grille,
+          );
+          nombre += 1;
+        }
+        if (!nombre)
           throw new BadRequestException(
-            "Indiquez d'abord le nom des personnes sur leurs fiches",
+            "Remplissez d'abord la fiche d'au moins une personne",
           );
       });
     } catch (error) {
@@ -292,29 +295,7 @@ export class EvaluationsPersonnelService {
         );
       throw error;
     }
-    return this.campagnes();
-  }
-
-  // Chaque fiche active rejoint la campagne avec une copie de sa grille.
-  private async ajouterFiches(
-    client: Prisma.TransactionClient,
-    campagneId: string,
-  ) {
-    // Un poste sans personne désignée n'est pas évalué.
-    const fiches = await client.fichePersonnel.findMany({
-      where: { actif: true, titulaire: { not: SANS_TITULAIRE } },
-    });
-    const { count } = await client.evaluationPersonnel.createMany({
-      data: fiches.map((fiche) => ({
-        campagneId,
-        ficheId: fiche.id,
-        titulaire: fiche.titulaire,
-        fonction: fiche.fonction,
-        grille: json(grilleDe(fiche)),
-      })),
-      skipDuplicates: true,
-    });
-    return count;
+    return this.tableau();
   }
 
   private async campagne(id: string) {
@@ -336,14 +317,7 @@ export class EvaluationsPersonnelService {
       where: { id },
       data: this.dates(body),
     });
-    return this.campagnes();
-  }
-
-  // Une personne arrivée après l'ouverture rejoint la campagne.
-  async completer(id: string) {
-    this.exigerOuverte(await this.campagne(id));
-    await this.ajouterFiches(this.prisma, id);
-    return this.campagnes();
+    return this.tableau();
   }
 
   async cloturer(id: string, acteur: Acteur) {
@@ -356,7 +330,7 @@ export class EvaluationsPersonnelService {
         clotureParNom: acteur.nom,
       },
     });
-    return this.campagnes();
+    return this.tableau();
   }
 
   async rouvrir(id: string) {
@@ -365,10 +339,27 @@ export class EvaluationsPersonnelService {
       where: { id },
       data: { statut: 'OUVERTE', clotureLe: null, clotureParNom: null },
     });
-    return this.campagnes();
+    return this.tableau();
   }
 
   // ---------- Évaluations ----------
+
+  private async avecCompte(evaluations: Evaluation[]): Promise<Complete[]> {
+    const employes = await this.prisma.employe.findMany({
+      where: {
+        id: {
+          in: evaluations.flatMap((item) => item.fiche.employeId ?? []),
+        },
+      },
+      select: { id: true, utilisateurId: true },
+    });
+    return evaluations.map((item) => ({
+      ...item,
+      compteId:
+        employes.find((employe) => employe.id === item.fiche.employeId)
+          ?.utilisateurId ?? null,
+    }));
+  }
 
   private async charger(id: string): Promise<Complete> {
     const evaluation = await this.prisma.evaluationPersonnel.findUnique({
@@ -376,19 +367,20 @@ export class EvaluationsPersonnelService {
       include: inclure,
     });
     if (!evaluation) throw new NotFoundException('Évaluation introuvable');
-    return evaluation;
+    return (await this.avecCompte([evaluation]))[0];
   }
 
   // L'auto-évaluation n'est lue par le responsable qu'une fois envoyée.
-  private vueResponsable({ fiche, ...evaluation }: Complete) {
-    const lisible = evaluation.employeLe !== null || !fiche.utilisateurId;
+  private vueResponsable({ fiche, compteId, ...evaluation }: Complete) {
+    const lisible = evaluation.employeLe !== null || !compteId;
     return {
       ...evaluation,
+      employeId: fiche.employeId,
       campagne: {
         ...evaluation.campagne,
         etat: etatCampagne(evaluation.campagne),
       },
-      compteLie: fiche.utilisateurId !== null,
+      compteLie: compteId !== null,
       notesEmploye: lisible ? evaluation.notesEmploye : {},
       commentaireEmploye: lisible ? evaluation.commentaireEmploye : null,
     };
@@ -396,7 +388,7 @@ export class EvaluationsPersonnelService {
 
   // Un responsable qui est lui-même évalué ne lit pas ici ce que l'on note de lui.
   private refuserLaSienne(evaluation: Complete, acteur: Acteur) {
-    if (evaluation.fiche.utilisateurId === acteur.id)
+    if (evaluation.compteId === acteur.id)
       throw new ForbiddenException(
         'Votre propre évaluation est notée par un autre responsable : la vôtre est dans « Mon évaluation »',
       );
@@ -411,44 +403,18 @@ export class EvaluationsPersonnelService {
   // Toutes les évaluations d'une campagne, pour l'impression.
   async evaluationsDe(campagneId: string, acteur: Acteur) {
     await this.campagne(campagneId);
-    const evaluations = await this.prisma.evaluationPersonnel.findMany({
-      where: { campagneId },
-      include: inclure,
-      orderBy: { titulaire: 'asc' },
-    });
+    const evaluations = await this.avecCompte(
+      await this.prisma.evaluationPersonnel.findMany({
+        where: { campagneId },
+        include: inclure,
+        orderBy: { titulaire: 'asc' },
+      }),
+    );
     return evaluations
       .filter(
-        (item) =>
-          item.fiche.utilisateurId !== acteur.id || item.responsableLe !== null,
+        (item) => item.compteId !== acteur.id || item.responsableLe !== null,
       )
       .map((item) => this.vueResponsable(item));
-  }
-
-  // Rubriques et questions propres à cette personne, ajoutées pendant la campagne.
-  async modifierGrille(id: string, body: Body, acteur: Acteur) {
-    const evaluation = await this.charger(id);
-    this.exigerOuverte(evaluation.campagne);
-    this.refuserLaSienne(evaluation, acteur);
-    const grille = lireRubriques(body.grille);
-    // On relit les notes sur la nouvelle grille : celles des questions retirées tombent.
-    const employe = lireNotes(evaluation.notesEmploye, grille);
-    const responsable = lireNotes(evaluation.notesResponsable, grille);
-    await this.prisma.evaluationPersonnel.update({
-      where: { id },
-      data: {
-        grille: json(grille),
-        notesEmploye: json(employe),
-        notesResponsable: json(responsable),
-        // Une question ajoutée attend ses notes : l'évaluation est à compléter.
-        ...(sansNote(employe, grille)
-          ? { employeLe: null, employeParNom: null }
-          : {}),
-        ...(sansNote(responsable, grille)
-          ? { responsableLe: null, responsableParNom: null }
-          : {}),
-      },
-    });
-    return this.evaluation(id, acteur);
   }
 
   async noterResponsable(id: string, body: Body, acteur: Acteur) {
@@ -485,7 +451,7 @@ export class EvaluationsPersonnelService {
   // Une personne sans compte remplit la fiche papier : le responsable la recopie.
   async saisirPourEmploye(id: string, body: Body, acteur: Acteur) {
     const evaluation = await this.charger(id);
-    if (evaluation.fiche.utilisateurId)
+    if (evaluation.compteId)
       throw new ForbiddenException(
         'Cette personne a un compte : elle remplit elle-même son auto-évaluation',
       );
@@ -530,26 +496,30 @@ export class EvaluationsPersonnelService {
 
   // Chacun ne voit que sa fiche ; la note du responsable, une fois terminée.
   async miennes(acteur: Acteur) {
-    const fiche = await this.prisma.fichePersonnel.findFirst({
-      where: { utilisateurId: acteur.id, actif: true },
-      select: {
-        id: true,
-        titulaire: true,
-        fonction: true,
-        superieur: true,
-        poste: true,
-        objectifs: true,
-        competences: true,
-      },
+    const employe = await this.prisma.employe.findFirst({
+      where: { utilisateurId: acteur.id },
+      select: { id: true, nom: true, prenom: true, fonction: true },
     });
-    if (!fiche) return { fiche: null, evaluations: [] };
+    const fiche =
+      employe &&
+      (await this.prisma.fichePersonnel.findUnique({
+        where: { employeId: employe.id },
+      }));
+    if (!employe || !fiche) return { fiche: null, evaluations: [] };
     const evaluations = await this.prisma.evaluationPersonnel.findMany({
       where: { ficheId: fiche.id },
       include: { campagne: true },
       orderBy: { campagne: { dateDebut: 'desc' } },
     });
     return {
-      fiche,
+      fiche: {
+        titulaire: nomComplet(employe),
+        fonction: employe.fonction,
+        superieur: fiche.superieur,
+        poste: fiche.poste,
+        objectifs: fiche.objectifs,
+        competences: fiche.competences,
+      },
       evaluations: evaluations.map((evaluation) => {
         const rendue = evaluation.responsableLe !== null;
         return {
@@ -570,7 +540,7 @@ export class EvaluationsPersonnelService {
 
   async mAutoEvaluer(id: string, body: Body, acteur: Acteur) {
     const evaluation = await this.charger(id);
-    if (evaluation.fiche.utilisateurId !== acteur.id)
+    if (evaluation.compteId !== acteur.id)
       throw new ForbiddenException("Cette évaluation n'est pas la vôtre");
     await this.enregistrerAuto(evaluation, body, acteur.nom);
     return this.miennes(acteur);

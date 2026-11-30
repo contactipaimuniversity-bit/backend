@@ -1,7 +1,6 @@
 import {
   bornesLocales,
   moisASuivre,
-  moisSuivant,
   statutMensualite,
 } from './suivi-finances.rules';
 
@@ -14,18 +13,25 @@ describe('suivi des finances', () => {
     expect(() => bornesLocales('2026-02-31')).toThrow();
   });
 
-  it('suit le mois suivant à partir du 25', () => {
-    expect(moisASuivre(new Date('2026-11-24T12:00:00Z'))).toBe('2026-11');
-    expect(moisASuivre(new Date('2026-11-29T12:00:00Z'))).toBe('2026-12');
-    expect(moisASuivre(new Date('2026-12-31T12:00:00Z'))).toBe('2027-01');
-    expect(moisSuivant('2026-12')).toBe('2027-01');
+  it('suit novembre, à payer avant le 5 décembre', () => {
+    const calendrier = [
+      { nom: 'Novembre', dateLimite: new Date('2026-12-04T23:00:00Z') },
+      { nom: 'Décembre', dateLimite: new Date('2027-01-04T23:00:00Z') },
+    ];
+    const suivi = (date: string) =>
+      moisASuivre(calendrier, new Date(date))?.nom;
+    expect(suivi('2026-11-10T12:00:00Z')).toBe('Novembre');
+    expect(suivi('2026-11-30T12:00:00Z')).toBe('Novembre');
+    expect(suivi('2026-12-20T12:00:00Z')).toBe('Novembre');
+    expect(suivi('2026-12-25T12:00:00Z')).toBe('Décembre');
+    expect(suivi('2027-06-01T12:00:00Z')).toBe('Décembre');
+    expect(moisASuivre([], new Date())).toBeUndefined();
   });
 
-  it('distingue payé, partiel, non payé et sans échéance', () => {
-    expect(statutMensualite(9, 25000, 0)).toBe('PAYE');
-    expect(statutMensualite(9, 25000, 10000)).toBe('PARTIEL');
-    expect(statutMensualite(9, 25000, 25000)).toBe('NON_PAYE');
-    expect(statutMensualite(9, 0, 0)).toBe('RIEN_A_PAYER');
-    expect(statutMensualite(0, 0, 0)).toBe('SANS_ECHEANCE');
+  it('distingue payé, partiel, non payé et rien à payer', () => {
+    expect(statutMensualite(25000, 0)).toBe('PAYE');
+    expect(statutMensualite(25000, 10000)).toBe('PARTIEL');
+    expect(statutMensualite(25000, 25000)).toBe('NON_PAYE');
+    expect(statutMensualite(0, 0)).toBe('RIEN_A_PAYER');
   });
 });

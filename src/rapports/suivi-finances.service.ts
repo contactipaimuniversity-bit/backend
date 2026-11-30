@@ -3,9 +3,7 @@ import { situationsScolarite } from '../frais-scolarite/frais-scolarite.situatio
 import { PrismaService } from '../prisma/prisma.service';
 import {
   bornesLocales,
-  jourLocal,
   moisASuivre,
-  moisSuivant,
   statutMensualite,
 } from './suivi-finances.rules';
 
@@ -23,6 +21,8 @@ type Operation = {
   montant: number;
   // Encaissement que la chargée des finances n'a pas encore confirmé.
   aConfirmer: boolean;
+  // Argent que les finances déclarent ne pas avoir reçu de la caisse.
+  nonRecu: boolean;
 };
 
 const NATURES: Record<string, string> = {
@@ -45,59 +45,82 @@ export class SuiviFinancesService {
   async journal(query: { debut?: string; fin?: string }) {
     const { gte, lt } = bornesLocales(query.debut, query.fin);
     const pendant = { gte, lt };
-    const [paiements, decaissements, paies, manuelles] = await Promise.all([
-      this.prisma.paiement.findMany({
-        // Un report déplace un versement entre deux obligations : rien n'entre ni ne sort.
-        where: { datePaiement: pendant, typePaiement: { not: 'REPORT' } },
-        include: {
-          demandeBourse: {
-            select: {
-              filiereSouhaitee: true,
-              personne: { select: { nom: true, prenom: true } },
+    const [paiements, decaissements, paies, manuelles, demandes] =
+      await Promise.all([
+        this.prisma.paiement.findMany({
+          // Un report déplace un versement entre deux obligations : rien n'entre ni ne sort.
+          where: { datePaiement: pendant, typePaiement: { not: 'REPORT' } },
+          include: {
+            demandeBourse: {
+              select: {
+                filiereSouhaitee: true,
+                personne: { select: { nom: true, prenom: true } },
+              },
+            },
+            inscription: {
+              select: {
+                niveau: true,
+                filiere: true,
+                personne: { select: { nom: true, prenom: true } },
+              },
+            },
+            ligneScolarite: { select: { libelle: true } },
+            annulePaiement: { select: { modePaiement: true } },
+            annulation: { select: { id: true } },
+          },
+        }),
+        this.prisma.decaissement.findMany({
+          where: { datePaiement: pendant },
+          include: {
+            depense: {
+              select: {
+                objet: true,
+                categorie: { select: { nom: true } },
+                fournisseur: { select: { nom: true } },
+              },
             },
           },
-          inscription: {
-            select: {
-              niveau: true,
-              filiere: true,
-              personne: { select: { nom: true, prenom: true } },
+        }),
+        this.prisma.periodePaie.findMany({
+          where: { statut: 'PAYEE', datePaiement: pendant },
+          include: { bulletins: { select: { net: true } } },
+        }),
+        // Opérations saisies par le comptable (apport, frais bancaires...) : seuls
+        // les mouvements de caisse, de banque ou de mobile money comptent.
+        this.prisma.ecritureComptable.findMany({
+          where: {
+            date: pendant,
+            sourceType: 'MANUELLE',
+            statut: 'VALIDEE',
+            extourneParId: null,
+            lignes: { some: { compte: { classe: 5 } } },
+          },
+          include: {
+            lignes: { where: { compte: { classe: 5 } } },
+          },
+        }),
+        // Dépenses demandées mais pas encore payées : elles ne sont pas au journal.
+        this.prisma.depense.findMany({
+          where: {
+            statut: {
+              in: [
+                'SOUMISE',
+                'VALIDATION_FINALE',
+                'VALIDEE',
+                'RECEPTIONNEE',
+                'FACTUREE',
+                'PAYEE_PARTIELLEMENT',
+              ],
             },
           },
-          ligneScolarite: { select: { libelle: true } },
-          annulePaiement: { select: { modePaiement: true } },
-        },
-      }),
-      this.prisma.decaissement.findMany({
-        where: { datePaiement: pendant },
-        include: {
-          depense: {
-            select: {
-              objet: true,
-              categorie: { select: { nom: true } },
-              fournisseur: { select: { nom: true } },
-            },
+          select: {
+            statut: true,
+            montant: true,
+            montantFacture: true,
+            decaissements: { select: { montant: true } },
           },
-        },
-      }),
-      this.prisma.periodePaie.findMany({
-        where: { statut: 'PAYEE', datePaiement: pendant },
-        include: { bulletins: { select: { net: true } } },
-      }),
-      // Opérations saisies par le comptable (apport, frais bancaires...) : seuls
-      // les mouvements de caisse, de banque ou de mobile money comptent.
-      this.prisma.ecritureComptable.findMany({
-        where: {
-          date: pendant,
-          sourceType: 'MANUELLE',
-          statut: 'VALIDEE',
-          extourneParId: null,
-          lignes: { some: { compte: { classe: 5 } } },
-        },
-        include: {
-          lignes: { where: { compte: { classe: 5 } } },
-        },
-      }),
-    ]);
+        }),
+      ]);
 
     const operations: Operation[] = [
       ...paiements.map((paiement): Operation => {
@@ -125,17 +148,20 @@ export class SuiviFinancesService {
             ]
               .filter(Boolean)
               .join(' · ') || null,
+          // Les premiers encaissements n'ont pas de mode : ils sont en espèces.
           mode:
             paiement.modePaiement ??
             paiement.annulePaiement?.modePaiement ??
-            null,
+            'ESPECES',
           reference: paiement.numeroRecu,
           parNom: paiement.saisiParNom,
           montant: sortie ? Math.abs(montant) : montant,
           aConfirmer:
             !sortie &&
             paiement.typePaiement !== 'ANNULATION' &&
-            paiement.statutRemise !== 'VALIDE',
+            !paiement.annulation &&
+            paiement.statutRemise === 'EN_ATTENTE',
+          nonRecu: !paiement.annulation && paiement.statutRemise === 'NON_RECU',
         };
       }),
       ...decaissements.map((item): Operation => ({
@@ -153,6 +179,7 @@ export class SuiviFinancesService {
         parNom: item.payeParNom,
         montant: Number(item.montant),
         aConfirmer: false,
+        nonRecu: false,
       })),
       ...paies.map((paie): Operation => ({
         id: paie.id,
@@ -169,6 +196,7 @@ export class SuiviFinancesService {
           0,
         ),
         aConfirmer: false,
+        nonRecu: false,
       })),
       ...manuelles.flatMap((ecriture): Operation[] => {
         // Un virement de la caisse vers la banque ne change pas le total.
@@ -193,6 +221,7 @@ export class SuiviFinancesService {
             parNom: ecriture.creeParNom,
             montant: Math.abs(net),
             aConfirmer: false,
+            nonRecu: false,
           },
         ];
       }),
@@ -226,6 +255,24 @@ export class SuiviFinancesService {
       totalSorties: somme(sorties),
       solde: arrondir(somme(entrees) - somme(sorties)),
       aConfirmer: somme(entrees.filter((item) => item.aConfirmer)),
+      depensesNonPayees: {
+        nombre: demandes.length,
+        aValider: demandes.filter((item) =>
+          ['SOUMISE', 'VALIDATION_FINALE'].includes(item.statut),
+        ).length,
+        montant: arrondir(
+          demandes.reduce(
+            (total, item) =>
+              total +
+              Number(item.montantFacture ?? item.montant) -
+              item.decaissements.reduce(
+                (paye, decaissement) => paye + Number(decaissement.montant),
+                0,
+              ),
+            0,
+          ),
+        ),
+      },
       parNature: [...parNature.values()].sort(
         (premier, second) => second.total - premier.total,
       ),
@@ -233,16 +280,28 @@ export class SuiviFinancesService {
   }
 
   // Qui est à jour (vert) et qui ne l'est pas (rouge) pour un mois de scolarité.
+  // Le mois est celui du calendrier : novembre se paie avant le 5 décembre.
   async mensualites(query: { mois?: string }) {
     const maintenant = new Date();
-    const mois = query.mois ?? moisASuivre(maintenant);
-    if (!/^20\d\d-(0[1-9]|1[0-2])$/.test(mois))
-      throw new BadRequestException('Le mois est attendu au format AAAA-MM');
-    // Tout ce qui est à payer jusqu'à la fin de ce mois, retards compris.
-    const limite = bornesLocales(`${moisSuivant(mois)}-01`, undefined).gte;
-    const [annee, numero] = mois.split('-').map(Number);
-    const debutAnnee = numero >= 9 ? annee : annee - 1;
-    const anneeScolaire = `${debutAnnee}-${debutAnnee + 1}`;
+    const calendrier = await this.prisma.moisScolarite.findMany({
+      orderBy: { dateLimite: 'asc' },
+    });
+    const choisi = query.mois
+      ? calendrier.find((item) => item.id === query.mois)
+      : moisASuivre(calendrier, maintenant);
+    if (query.mois && !choisi)
+      throw new BadRequestException('Ce mois est absent du calendrier');
+    if (!choisi)
+      return {
+        mois: null,
+        calendrier: [],
+        depasse: false,
+        payes: 0,
+        nonPayes: 0,
+        rienAPayer: 0,
+        resteTotal: 0,
+        etudiants: [],
+      };
 
     const situations = new Map(
       (await situationsScolarite(this.prisma)).map((item) => [
@@ -251,7 +310,10 @@ export class SuiviFinancesService {
       ]),
     );
     const inscriptions = await this.prisma.inscription.findMany({
-      where: { statut: { not: 'ABANDONNEE' }, anneeScolaire },
+      where: {
+        statut: { not: 'ABANDONNEE' },
+        anneeScolaire: choisi.anneeScolaire,
+      },
       select: {
         id: true,
         niveau: true,
@@ -269,23 +331,14 @@ export class SuiviFinancesService {
       },
       orderBy: [{ personne: { nom: 'asc' } }, { personne: { prenom: 'asc' } }],
     });
-    let dateLimite: Date | null = null;
     const etudiants = inscriptions.map(({ personne, ...inscription }) => {
-      const lignes = (situations.get(inscription.id)?.lignes ?? []).filter(
-        (ligne) => ligne.type === 'MENSUALITE',
+      // Ce mois et ceux d'avant : un retard plus ancien compte aussi.
+      const dues = (situations.get(inscription.id)?.lignes ?? []).filter(
+        (ligne) =>
+          ligne.type === 'MENSUALITE' &&
+          ligne.dateLimite !== null &&
+          ligne.dateLimite <= choisi.dateLimite,
       );
-      const dues = lignes.filter(
-        (ligne) => ligne.dateLimite !== null && ligne.dateLimite < limite,
-      );
-      const derniere = dues.reduce<Date | null>(
-        (date, ligne) =>
-          ligne.dateLimite && (!date || ligne.dateLimite > date)
-            ? ligne.dateLimite
-            : date,
-        null,
-      );
-      if (derniere && (!dateLimite || derniere > dateLimite))
-        dateLimite = derniere;
       const attendu = arrondir(
         dues.reduce((total, ligne) => total + ligne.montant, 0),
       );
@@ -303,22 +356,20 @@ export class SuiviFinancesService {
         moisNonSoldes: dues
           .filter((ligne) => ligne.reste > 0)
           .map((ligne) => ligne.libelle),
-        statut: statutMensualite(lignes.length, attendu, reste),
+        statut: statutMensualite(attendu, reste),
       };
     });
     const compter = (...statuts: string[]) =>
       etudiants.filter((item) => statuts.includes(item.statut)).length;
     return {
-      mois,
-      anneeScolaire,
-      dateLimite: dateLimite as Date | null,
-      // Le jour limite compte encore : le retard commence le lendemain.
-      depasse:
-        dateLimite !== null && jourLocal(maintenant) > jourLocal(dateLimite),
+      mois: choisi,
+      calendrier: calendrier.filter(
+        (item) => item.anneeScolaire === choisi.anneeScolaire,
+      ),
+      depasse: choisi.dateLimite <= maintenant,
       payes: compter('PAYE'),
       nonPayes: compter('NON_PAYE', 'PARTIEL'),
-      partiels: compter('PARTIEL'),
-      sansEcheance: compter('SANS_ECHEANCE', 'RIEN_A_PAYER'),
+      rienAPayer: compter('RIEN_A_PAYER'),
       resteTotal: arrondir(
         etudiants.reduce((total, item) => total + item.reste, 0),
       ),

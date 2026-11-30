@@ -1,5 +1,5 @@
 // Premières versions des fiches, par poste et sans aucun nom de personne : la
-// direction les relit, les complète et choisit elle-même qui occupe le poste.
+// direction choisit le modèle d'une personne, puis le complète.
 // Un objectif s'écrit « texte | indicateur de réussite ».
 
 export type Ligne = { id: string; texte: string; detail: string | null };
@@ -15,7 +15,6 @@ type Brut = Array<[titre: string, lignes: string[]]>;
 export type Modele = {
   cle: string;
   fonction: string;
-  superieur: string | null;
   poste: Brut;
   objectifs: Brut;
   competences: Brut;
@@ -44,8 +43,7 @@ const COMMUNES: Brut = [
 export const MODELES: Modele[] = [
   {
     cle: 'direction-generale',
-    fonction: 'Directrice générale',
-    superieur: null,
+    fonction: 'Direction générale',
     poste: [
       [
         "Pilotage de l'université",
@@ -98,7 +96,6 @@ export const MODELES: Modele[] = [
   {
     cle: 'responsable-academique',
     fonction: 'Responsable académique',
-    superieur: 'Directrice générale',
     poste: [
       [
         'Organisation des enseignements',
@@ -151,7 +148,6 @@ export const MODELES: Modele[] = [
   {
     cle: 'responsable-administratif',
     fonction: 'Responsable administratif',
-    superieur: 'Directrice générale',
     poste: [
       [
         'Administration générale',
@@ -204,7 +200,6 @@ export const MODELES: Modele[] = [
   {
     cle: 'secretaire-comptable',
     fonction: 'Secrétaire comptable',
-    superieur: 'Directrice générale',
     poste: [
       [
         'Caisse et encaissements',
@@ -219,7 +214,7 @@ export const MODELES: Modele[] = [
         [
           'Tenir le journal des entrées et des sorties',
           'Classer les pièces justificatives',
-          "Suivre les étudiants qui n'ont pas payé et les relancer avant le 5",
+          "Suivre les étudiants qui n'ont pas payé et les relancer",
         ],
       ],
       [
@@ -257,7 +252,6 @@ export const MODELES: Modele[] = [
   {
     cle: 'ressources-humaines',
     fonction: 'Responsable des ressources humaines',
-    superieur: 'Directrice générale',
     poste: [
       [
         'Dossiers et contrats',
@@ -309,7 +303,6 @@ export const MODELES: Modele[] = [
   {
     cle: 'responsable-informatique',
     fonction: 'Responsable informatique',
-    superieur: 'Directrice générale',
     poste: [
       [
         'Systèmes et applications',
@@ -356,6 +349,3 @@ export const MODELES: Modele[] = [
     ],
   },
 ];
-
-// Fiche d'un poste dont on n'a pas encore choisi la personne.
-export const SANS_TITULAIRE = 'À renseigner';

@@ -934,6 +934,7 @@ export class PointageService {
                         montant: Number(contrat.tarifMontant),
                         minutes: contrat.tarifMinutes,
                         horaire: Number(contrat.tauxHoraire),
+                        rythme: contrat.periodicitePaie,
                       }
                     : null,
                   salaireFixe: contrats.some(

@@ -4213,96 +4213,90 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
     const admin = api('admin');
     const base = '/evaluations-personnel';
     // Sans le droit, rien ; « mon évaluation » reste ouverte à chacun.
-    await api('accueil').get(`${base}/fiches`).expect(403);
+    await api('accueil').get(base).expect(403);
     await api('accueil').get('/mon-evaluation').expect(200);
-    const mauvaise = { periode: 'MI_ANNEE', dateDebut: jour, dateFin: jour };
-    await admin.post(`${base}/campagnes`, mauvaise).expect(400);
 
-    await admin.post(`${base}/fiches/initialiser`).expect(201);
-    await admin.post(`${base}/fiches/initialiser`).expect(409);
-    const { body: liste } = await admin.get(`${base}/fiches`).expect(200);
-    expect(liste.fiches).toHaveLength(6);
-    // Aucun nom n'est inventé : les postes attendent leur titulaire.
-    for (const item of liste.fiches as Body[])
-      expect([item.titulaire, item.utilisateurId]).toEqual([
-        'À renseigner',
-        null,
-      ]);
+    // Deux employés du personnel : l'un a un compte, l'autre non.
+    const embaucher = async (nom: string) =>
+      (
+        await admin
+          .post('/rh/employes', {
+            nom,
+            prenom: 'Test',
+            categorie: 'ADMINISTRATIF',
+            fonction: 'Agent',
+            dateEmbauche: jour,
+          })
+          .expect(201)
+      ).body.id as string;
+    const avecCompte = await embaucher('Evalue');
+    const sansCompte = await embaucher('Papier');
     await admin
-      .post(`${base}/campagnes`, { ...mauvaise, dateFin: jour })
-      .expect(400);
-    await admin
-      .patch(`${base}/fiches/${liste.fiches[0].id}`, {
-        titulaire: 'Sans Compte',
-      })
+      .patch(`/rh/employes/${avecCompte}`, { utilisateurId: ids.accueil })
       .expect(200);
 
-    // Une fiche liée au compte de l'agent d'accueil, avec ses trois listes.
-    const { body: creees } = await admin
-      .post(`${base}/fiches`, {
-        titulaire: 'Agent Accueil',
-        fonction: 'Accueil',
-        utilisateurId: ids.accueil,
-      })
-      .expect(201);
-    const fiche = creees.fiches.find(
-      (item: Body) => item.titulaire === 'Agent Accueil',
-    );
+    // La liste est celle du personnel : ni vacataire, ni personne inventée.
+    const { body: depart } = await admin.get(base).expect(200);
+    const employes = await app
+      .get(
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        require('../src/prisma/prisma.service').PrismaService,
+      )
+      .employe.count({
+        where: {
+          statut: 'ACTIF',
+          categorie: { not: 'ENSEIGNANT_VACATAIRE' },
+        },
+      });
+    expect(depart.personnel).toHaveLength(employes);
+
+    const fin = new Date(Date.now() + 5 * 86400000).toISOString().slice(0, 10);
+    const campagne = { periode: 'FIN_ANNEE', dateDebut: jour, dateFin: fin };
+    // Sans aucune fiche remplie, il n'y a rien à évaluer.
+    await admin.post(`${base}/campagnes`, campagne).expect(400);
+    const fiche = `${base}/fiches/${avecCompte}`;
     const rubrique = (titre: string, texte: string) => [
       { titre, lignes: [{ texte }] },
     ];
     await admin
-      .patch(`${base}/fiches/${fiche.id}`, {
+      .patch(fiche, {
         poste: rubrique('Missions', 'Accueillir'),
         objectifs: rubrique('Objectifs', 'Zéro attente'),
-        competences: rubrique('Savoir-être', 'Ponctualité'),
       })
       .expect(200);
+    await admin.patch(fiche, { modele: 'inconnu' }).expect(400);
     await admin
-      .post(`${base}/fiches`, {
-        titulaire: 'Doublon',
-        fonction: 'Accueil',
-        utilisateurId: ids.accueil,
-      })
-      .expect(409);
+      .patch(`${base}/fiches/absent`, { modele: 'secretaire-comptable' })
+      .expect(404);
 
-    const fin = new Date(Date.now() + 5 * 86400000).toISOString().slice(0, 10);
-    const { body: campagnes } = await admin
-      .post(`${base}/campagnes`, {
-        periode: 'FIN_ANNEE',
-        dateDebut: jour,
-        dateFin: fin,
-      })
+    const { body: ouverte } = await admin
+      .post(`${base}/campagnes`, campagne)
       .expect(201);
-    expect(campagnes[0].etat).toBe('EN_COURS');
-    expect(campagnes[0].evaluations).toHaveLength(2);
-    await admin
-      .post(`${base}/campagnes`, {
-        periode: 'FIN_ANNEE',
-        dateDebut: jour,
-        dateFin: fin,
-      })
-      .expect(409);
-    const evaluation = campagnes[0].evaluations.find(
-      (item: Body) => item.ficheId === fiche.id,
-    );
-    expect(evaluation.questions).toBe(3);
+    expect(ouverte.campagnes[0].etat).toBe('EN_COURS');
+    expect(ouverte.campagnes[0].evaluations).toHaveLength(1);
+    await admin.post(`${base}/campagnes`, campagne).expect(409);
+    const evaluation = ouverte.campagnes[0].evaluations[0];
     const chemin = `${base}/evaluations/${evaluation.id}`;
 
-    // Le responsable ajoute une question à cette personne seulement.
-    const { body: detail } = await admin.get(chemin).expect(200);
-    const grille = [
-      ...detail.grille,
-      { titre: 'En plus', lignes: [{ texte: 'Question ajoutée' }] },
-    ];
+    // Une fiche remplie après l'ouverture rejoint la campagne toute seule ; le
+    // modèle ne remplit que ce qui est vide.
     const { body: complete } = await admin
-      .put(`${chemin}/grille`, { grille })
+      .patch(`${base}/fiches/${sansCompte}`, { modele: 'secretaire-comptable' })
       .expect(200);
-    const questions = complete.grille.flatMap((item: Body) => item.lignes);
-    expect(questions).toHaveLength(4);
-    const notes = (note: number) =>
+    expect(complete.campagnes[0].evaluations).toHaveLength(2);
+    const { body: ajoutee } = await admin
+      .patch(fiche, { competences: rubrique('Savoir-être', 'Ponctualité') })
+      .expect(200);
+    const moi = ajoutee.personnel.find(
+      (item: Body) => item.employeId === avecCompte,
+    );
+    expect([moi.titulaire, moi.compteLie]).toEqual(['Test Evalue', true]);
+    const { body: detail } = await admin.get(chemin).expect(200);
+    const questions = detail.grille.flatMap((item: Body) => item.lignes);
+    expect(questions).toHaveLength(3);
+    const notes = (note: number, liste: Body[] = questions) =>
       Object.fromEntries(
-        questions.map((item: Body) => [item.id, { note, commentaire: 'ok' }]),
+        liste.map((item) => [item.id, { note, commentaire: 'ok' }]),
       );
 
     // Le responsable attend l'auto-évaluation, et ne la lit qu'une fois envoyée.
@@ -4312,42 +4306,56 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
     await admin
       .put(`${chemin}/fiche-papier`, { notes: notes(5), terminer: true })
       .expect(403);
+    const mienne = `/mon-evaluation/${evaluation.id}`;
     await api('prof')
-      .put(`/mon-evaluation/${evaluation.id}`, { notes: notes(5) })
+      .put(mienne, { notes: notes(5) })
       .expect(403);
     await api('accueil')
-      .put(`/mon-evaluation/${evaluation.id}`, { notes: notes(11) })
+      .put(mienne, { notes: notes(11) })
       .expect(400);
     await api('accueil')
-      .put(`/mon-evaluation/${evaluation.id}`, {
-        notes: { [questions[0].id]: { note: 5 } },
-      })
+      .put(mienne, { notes: notes(5, [questions[0]]) })
       .expect(200);
     const { body: brouillon } = await admin.get(chemin).expect(200);
     expect(brouillon.notesEmploye).toEqual({});
     await api('accueil')
-      .put(`/mon-evaluation/${evaluation.id}`, {
-        notes: { [questions[0].id]: { note: 5 } },
-        terminer: true,
-      })
+      .put(mienne, { notes: notes(5, [questions[0]]), terminer: true })
       .expect(400);
     await api('accueil')
-      .put(`/mon-evaluation/${evaluation.id}`, {
-        notes: notes(5),
-        terminer: true,
-      })
+      .put(mienne, { notes: notes(5), terminer: true })
       .expect(200);
     await api('accueil')
-      .put(`/mon-evaluation/${evaluation.id}`, { notes: notes(9) })
+      .put(mienne, { notes: notes(9) })
       .expect(403);
 
+    // Une question ajoutée à sa fiche lui est redemandée, sans perdre ses notes.
+    await admin
+      .patch(fiche, {
+        objectifs: [
+          ...moi.objectifs,
+          ...rubrique('En plus', 'Question ajoutée'),
+        ],
+      })
+      .expect(200);
+    const rouverte = (await api('accueil').get('/mon-evaluation').expect(200))
+      .body.evaluations[0];
+    expect(rouverte.employeLe).toBeNull();
+    expect(rouverte.notesEmploye[questions[0].id].note).toBe(5);
+    const toutes = rouverte.grille.flatMap((item: Body) => item.lignes);
+    expect(toutes).toHaveLength(4);
+    await api('accueil')
+      .put(mienne, { notes: notes(5, toutes), terminer: true })
+      .expect(200);
+
     // La note du responsable reste cachée tant qu'elle n'est pas terminée.
-    await admin.put(`${chemin}/responsable`, { notes: notes(3) }).expect(200);
+    await admin
+      .put(`${chemin}/responsable`, { notes: notes(3, toutes) })
+      .expect(200);
     const enCours = await api('accueil').get('/mon-evaluation').expect(200);
     expect(enCours.body.evaluations[0].notesResponsable).toEqual({});
     await admin
       .put(`${chemin}/responsable`, {
-        notes: notes(3),
+        notes: notes(3, toutes),
         commentaire: 'Peut mieux faire',
         terminer: true,
       })
@@ -4356,25 +4364,30 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
     expect(
       rendue.body.evaluations[0].notesResponsable[questions[0].id].note,
     ).toBe(3);
-    const { body: apres } = await admin.get(`${base}/campagnes`).expect(200);
-    const resume = apres[0].evaluations.find(
+
+    // Terminée, elle ne bouge plus quand la fiche change.
+    const { body: apres } = await admin
+      .patch(fiche, { objectifs: [] })
+      .expect(200);
+    const resume = apres.campagnes[0].evaluations.find(
       (item: Body) => item.id === evaluation.id,
     );
     expect([resume.moyenneEmploye, resume.moyenneResponsable]).toEqual([5, 3]);
+    expect((await admin.get(chemin).expect(200)).body.grille).toHaveLength(4);
 
     // Personne sans compte : le responsable recopie sa fiche papier.
-    const sansCompte = apres[0].evaluations.find(
-      (item: Body) => !item.compteLie,
+    const papier = apres.campagnes[0].evaluations.find(
+      (item: Body) => item.employeId === sansCompte,
     );
     await admin
-      .put(`${base}/evaluations/${sansCompte.id}/fiche-papier`, { notes: {} })
+      .put(`${base}/evaluations/${papier.id}/fiche-papier`, { notes: {} })
       .expect(200);
-
-    // Clôturée, plus rien ne change ; une fiche évaluée est archivée, pas perdue.
-    await admin.post(`${base}/campagnes/${apres[0].id}/cloturer`).expect(201);
-    await admin.put(`${chemin}/responsable`, { notes: notes(8) }).expect(403);
-    await admin.delete(`${base}/fiches/${fiche.id}`).expect(200);
-    await admin.get(chemin).expect(200);
+    await admin
+      .post(`${base}/campagnes/${apres.campagnes[0].id}/cloturer`)
+      .expect(201);
+    await admin
+      .put(`${chemin}/responsable`, { notes: notes(8, toutes) })
+      .expect(403);
   });
 
   it('réunit les entrées et les sorties, et classe les étudiants à jour ou non', async () => {
@@ -4411,18 +4424,17 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
     await api('comptable').get('/rapports/journal-operations').expect(200);
     await admin.get('/rapports/journal-operations?debut=hier').expect(400);
 
-    const annees: Array<{ anneeScolaire: string }> =
-      await prisma.inscription.findMany({
-        where: { lignesScolarite: { some: {} } },
-        select: { anneeScolaire: true },
-      });
-    const debut = annees[0].anneeScolaire.slice(0, 4);
+    const mois = await prisma.moisScolarite.findFirst({
+      orderBy: { dateLimite: 'desc' },
+    });
     const { body: suivi } = await admin
-      .get(`/rapports/mensualites?mois=${Number(debut) + 1}-08`)
+      .get(`/rapports/mensualites?mois=${mois.id}`)
       .expect(200);
-    expect(suivi.payes + suivi.nonPayes + suivi.sansEcheance).toBe(
+    expect(suivi.mois.libelle).toBe(mois.libelle);
+    expect(suivi.payes + suivi.nonPayes + suivi.rienAPayer).toBe(
       suivi.etudiants.length,
     );
+    expect(journal.depensesNonPayees.nombre).toBeGreaterThanOrEqual(0);
     for (const etudiant of suivi.etudiants as Body[])
       expect(etudiant.statut === 'PAYE').toBe(
         etudiant.attendu > 0 && etudiant.reste === 0,

@@ -1,7 +1,6 @@
 import {
   Body,
   Controller,
-  Delete,
   Get,
   Param,
   Patch,
@@ -23,41 +22,19 @@ type Corps = Record<string, unknown>;
 export class EvaluationsPersonnelController {
   constructor(private readonly service: EvaluationsPersonnelService) {}
 
-  @Get('fiches')
-  fiches() {
-    return this.service.fiches();
+  // Le personnel avec ses fiches, et les campagnes.
+  @Get()
+  tableau() {
+    return this.service.tableau();
   }
 
-  @Post('fiches/initialiser')
-  initialiser(@Req() request: AuthenticatedRequest) {
-    return this.service.initialiser(acteurDe(request));
-  }
-
-  @Post('fiches')
-  creerFiche(@Body() body: Corps, @Req() request: AuthenticatedRequest) {
-    return this.service.creerFiche(body, acteurDe(request));
-  }
-
-  @Patch('fiches/:id')
-  modifierFiche(
-    @Param('id') id: string,
+  @Patch('fiches/:employeId')
+  enregistrerFiche(
+    @Param('employeId') employeId: string,
     @Body() body: Corps,
     @Req() request: AuthenticatedRequest,
   ) {
-    return this.service.modifierFiche(id, body, acteurDe(request));
-  }
-
-  @Delete('fiches/:id')
-  supprimerFiche(
-    @Param('id') id: string,
-    @Req() request: AuthenticatedRequest,
-  ) {
-    return this.service.supprimerFiche(id, acteurDe(request));
-  }
-
-  @Get('campagnes')
-  campagnes() {
-    return this.service.campagnes();
+    return this.service.enregistrerFiche(employeId, body, acteurDe(request));
   }
 
   @Post('campagnes')
@@ -68,11 +45,6 @@ export class EvaluationsPersonnelController {
   @Patch('campagnes/:id')
   modifierDates(@Param('id') id: string, @Body() body: Corps) {
     return this.service.modifierDates(id, body);
-  }
-
-  @Post('campagnes/:id/completer')
-  completer(@Param('id') id: string) {
-    return this.service.completer(id);
   }
 
   @Post('campagnes/:id/cloturer')
@@ -93,15 +65,6 @@ export class EvaluationsPersonnelController {
   @Get('evaluations/:id')
   evaluation(@Param('id') id: string, @Req() request: AuthenticatedRequest) {
     return this.service.evaluation(id, acteurDe(request));
-  }
-
-  @Put('evaluations/:id/grille')
-  modifierGrille(
-    @Param('id') id: string,
-    @Body() body: Corps,
-    @Req() request: AuthenticatedRequest,
-  ) {
-    return this.service.modifierGrille(id, body, acteurDe(request));
   }
 
   @Put('evaluations/:id/responsable')
