@@ -67,6 +67,7 @@ export async function listeInscrits(prisma: PrismaService, filtres: Filtres) {
           tuteurTelephone: true,
           dateNaissance: true,
           lieuNaissance: true,
+          ville: true,
         },
       },
       filiereRef: {
