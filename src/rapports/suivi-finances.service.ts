@@ -318,6 +318,9 @@ export class SuiviFinancesService {
         id: true,
         niveau: true,
         filiere: true,
+        filiereRef: {
+          select: { pole: { select: { nom: true, ordre: true } } },
+        },
         personne: {
           select: {
             id: true,
@@ -349,6 +352,8 @@ export class SuiviFinancesService {
         inscriptionId: inscription.id,
         niveau: inscription.niveau,
         filiere: inscription.filiere,
+        pole: inscription.filiereRef?.pole?.nom ?? null,
+        poleOrdre: inscription.filiereRef?.pole?.ordre ?? null,
         personne,
         attendu,
         paye: arrondir(attendu - reste),
