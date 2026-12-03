@@ -264,14 +264,31 @@ export class SuiviFinancesService {
           },
         },
         select: {
+          id: true,
+          numero: true,
+          objet: true,
           statut: true,
           montant: true,
           montantFacture: true,
+          initiateurNom: true,
+          dateCreation: true,
+          dateSoumission: true,
+          categorie: { select: { nom: true, livraisonRequise: true } },
           decaissements: { select: { montant: true } },
         },
+        orderBy: { dateCreation: 'asc' },
       }),
     ]);
 
+    // Ce qui reste à payer d'une dépense : la facture (ou la demande) moins ce qui est déjà réglé.
+    const reste = (item: (typeof demandes)[number]) =>
+      arrondir(
+        Number(item.montantFacture ?? item.montant) -
+          item.decaissements.reduce(
+            (paye, decaissement) => paye + Number(decaissement.montant),
+            0,
+          ),
+      );
     const somme = (liste: Operation[]) =>
       arrondir(liste.reduce((total, item) => total + item.montant, 0));
     const entrees = operations.filter((item) => item.sens === 'ENTREE');
@@ -316,17 +333,21 @@ export class SuiviFinancesService {
           ['SOUMISE', 'VALIDATION_FINALE'].includes(item.statut),
         ).length,
         montant: arrondir(
-          demandes.reduce(
-            (total, item) =>
-              total +
-              Number(item.montantFacture ?? item.montant) -
-              item.decaissements.reduce(
-                (paye, decaissement) => paye + Number(decaissement.montant),
-                0,
-              ),
-            0,
-          ),
+          demandes.reduce((total, item) => total + reste(item), 0),
         ),
+        // Pour les montrer d'un clic : qui les a demandées, où elles en sont.
+        liste: demandes.map((item) => ({
+          id: item.id,
+          numero: item.numero,
+          objet: item.objet,
+          statut: item.statut,
+          categorie: item.categorie.nom,
+          livraisonRequise: item.categorie.livraisonRequise,
+          demandeParNom: item.initiateurNom,
+          date: item.dateSoumission ?? item.dateCreation,
+          montant: Number(item.montantFacture ?? item.montant),
+          reste: reste(item),
+        })),
       },
       parNature: [...parNature.values()].sort(
         (premier, second) => second.total - premier.total,

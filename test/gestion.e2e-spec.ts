@@ -4420,6 +4420,9 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
       journal.totalEntrees - journal.totalSorties,
       2,
     );
+    expect(journal.depensesNonPayees.liste).toHaveLength(
+      journal.depensesNonPayees.nombre,
+    );
     // Report : l'argent au départ, plus ce qui est entré, moins ce qui est sorti.
     expect(journal.report).toBeNull();
     const debut = `${annee - 1}-01-01`;
