@@ -4420,6 +4420,41 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
       journal.totalEntrees - journal.totalSorties,
       2,
     );
+    // Report : l'argent au départ, plus ce qui est entré, moins ce qui est sorti.
+    expect(journal.report).toBeNull();
+    const debut = `${annee - 1}-01-01`;
+    await api('finances')
+      .put('/rapports/journal-operations/solde-depart', {
+        date: debut,
+        caisse: 1,
+      })
+      .expect(403);
+    await admin
+      .put('/rapports/journal-operations/solde-depart', {
+        date: debut,
+        caisse: 100000,
+        autres: 50000,
+      })
+      .expect(200);
+    const periode = `debut=${annee + 1}-12-31&fin=${annee + 1}-12-31`;
+    const { body: plusTard } = await admin
+      .get(`/rapports/journal-operations?${periode}`)
+      .expect(200);
+    expect(plusTard.report).toBeCloseTo(150000 + journal.solde, 2);
+    const { body: caisse } = await admin
+      .get(`/rapports/journal-operations?${periode}&especes=1`)
+      .expect(200);
+    const { body: tout } = await admin
+      .get(
+        `/rapports/journal-operations?debut=${annee - 1}-01-01&fin=${annee + 1}-12-31&especes=1`,
+      )
+      .expect(200);
+    expect(tout.operations.every((item: Body) => item.mode === 'ESPECES')).toBe(
+      true,
+    );
+    expect(tout.report).toBe(100000);
+    expect(caisse.report).toBeCloseTo(100000 + tout.solde, 2);
+    expect(tout.soldeFin).toBeCloseTo(caisse.report, 2);
     await api('accueil').get('/rapports/journal-operations').expect(403);
     await api('comptable').get('/rapports/journal-operations').expect(200);
     await admin.get('/rapports/journal-operations?debut=hier').expect(400);

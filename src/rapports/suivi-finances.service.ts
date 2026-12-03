@@ -1,4 +1,6 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import type { Acteur } from '../common/acteur';
+import { parseDate, parseNombre } from '../common/saisie';
 import { situationsScolarite } from '../frais-scolarite/frais-scolarite.situation';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -35,92 +37,73 @@ const NATURES: Record<string, string> = {
   ANNULATION: "Annulation d'encaissement",
 };
 
+const SOLDE_DEPART = 'unique';
 const arrondir = (montant: number) => Math.round(montant * 100) / 100;
 
 @Injectable()
 export class SuiviFinancesService {
   constructor(private readonly prisma: PrismaService) {}
 
-  // Tout l'argent qui entre et qui sort, au même endroit et dans l'ordre.
-  async journal(query: { debut?: string; fin?: string }) {
-    const { gte, lt } = bornesLocales(query.debut, query.fin);
+  // Les opérations d'argent d'une période ; en espèces seulement pour la caisse.
+  private async operations(gte: Date, lt: Date, especes: boolean) {
     const pendant = { gte, lt };
-    const [paiements, decaissements, paies, manuelles, demandes] =
-      await Promise.all([
-        this.prisma.paiement.findMany({
-          // Un report déplace un versement entre deux obligations : rien n'entre ni ne sort.
-          where: { datePaiement: pendant, typePaiement: { not: 'REPORT' } },
-          include: {
-            demandeBourse: {
-              select: {
-                filiereSouhaitee: true,
-                personne: { select: { nom: true, prenom: true } },
-              },
-            },
-            inscription: {
-              select: {
-                niveau: true,
-                filiere: true,
-                personne: { select: { nom: true, prenom: true } },
-              },
-            },
-            ligneScolarite: { select: { libelle: true } },
-            annulePaiement: { select: { modePaiement: true } },
-            annulation: { select: { id: true } },
-          },
-        }),
-        this.prisma.decaissement.findMany({
-          where: { datePaiement: pendant },
-          include: {
-            depense: {
-              select: {
-                objet: true,
-                categorie: { select: { nom: true } },
-                fournisseur: { select: { nom: true } },
-              },
+    const [paiements, decaissements, paies, manuelles] = await Promise.all([
+      this.prisma.paiement.findMany({
+        // Un report déplace un versement entre deux obligations : rien n'entre ni ne sort.
+        where: { datePaiement: pendant, typePaiement: { not: 'REPORT' } },
+        include: {
+          demandeBourse: {
+            select: {
+              filiereSouhaitee: true,
+              personne: { select: { nom: true, prenom: true } },
             },
           },
-        }),
-        this.prisma.periodePaie.findMany({
-          where: { statut: 'PAYEE', datePaiement: pendant },
-          include: { bulletins: { select: { net: true } } },
-        }),
-        // Opérations saisies par le comptable (apport, frais bancaires...) : seuls
-        // les mouvements de caisse, de banque ou de mobile money comptent.
-        this.prisma.ecritureComptable.findMany({
-          where: {
-            date: pendant,
-            sourceType: 'MANUELLE',
-            statut: 'VALIDEE',
-            extourneParId: null,
-            lignes: { some: { compte: { classe: 5 } } },
-          },
-          include: {
-            lignes: { where: { compte: { classe: 5 } } },
-          },
-        }),
-        // Dépenses demandées mais pas encore payées : elles ne sont pas au journal.
-        this.prisma.depense.findMany({
-          where: {
-            statut: {
-              in: [
-                'SOUMISE',
-                'VALIDATION_FINALE',
-                'VALIDEE',
-                'RECEPTIONNEE',
-                'FACTUREE',
-                'PAYEE_PARTIELLEMENT',
-              ],
+          inscription: {
+            select: {
+              niveau: true,
+              filiere: true,
+              personne: { select: { nom: true, prenom: true } },
             },
           },
-          select: {
-            statut: true,
-            montant: true,
-            montantFacture: true,
-            decaissements: { select: { montant: true } },
+          ligneScolarite: { select: { libelle: true } },
+          annulePaiement: { select: { modePaiement: true } },
+          annulation: { select: { id: true } },
+        },
+      }),
+      this.prisma.decaissement.findMany({
+        where: { datePaiement: pendant },
+        include: {
+          depense: {
+            select: {
+              objet: true,
+              categorie: { select: { nom: true } },
+              fournisseur: { select: { nom: true } },
+            },
           },
-        }),
-      ]);
+        },
+      }),
+      this.prisma.periodePaie.findMany({
+        where: { statut: 'PAYEE', datePaiement: pendant },
+        include: { bulletins: { select: { net: true } } },
+      }),
+      // Opérations saisies par le comptable (apport, frais bancaires...) : seuls
+      // les mouvements de caisse, de banque ou de mobile money comptent.
+      this.prisma.ecritureComptable.findMany({
+        where: {
+          date: pendant,
+          sourceType: 'MANUELLE',
+          statut: 'VALIDEE',
+          extourneParId: null,
+          lignes: { some: { compte: { classe: 5 } } },
+        },
+        include: {
+          lignes: {
+            where: { compte: { classe: 5 } },
+            include: { compte: { select: { numero: true } } },
+          },
+        },
+      }),
+    ]);
 
     const operations: Operation[] = [
       ...paiements.map((paiement): Operation => {
@@ -201,11 +184,14 @@ export class SuiviFinancesService {
       ...manuelles.flatMap((ecriture): Operation[] => {
         // Un virement de la caisse vers la banque ne change pas le total.
         const net = arrondir(
-          ecriture.lignes.reduce(
-            (total, ligne) =>
-              total + Number(ligne.debit) - Number(ligne.credit),
-            0,
-          ),
+          ecriture.lignes
+            // La caisse, ce sont les comptes 57 ; le reste est banque ou mobile money.
+            .filter((ligne) => !especes || ligne.compte.numero.startsWith('57'))
+            .reduce(
+              (total, ligne) =>
+                total + Number(ligne.debit) - Number(ligne.credit),
+              0,
+            ),
         );
         if (!net) return [];
         return [
@@ -216,7 +202,7 @@ export class SuiviFinancesService {
             nature: 'Opération comptable',
             libelle: ecriture.libelle,
             detail: ecriture.numero,
-            mode: null,
+            mode: especes ? 'ESPECES' : null,
             reference: ecriture.reference,
             parNom: ecriture.creeParNom,
             montant: Math.abs(net),
@@ -225,11 +211,66 @@ export class SuiviFinancesService {
           },
         ];
       }),
-    ].sort(
-      (premier, second) =>
-        premier.date.getTime() - second.date.getTime() ||
-        premier.id.localeCompare(second.id),
-    );
+    ]
+      .filter((item) => !especes || item.mode === 'ESPECES')
+      .sort(
+        (premier, second) =>
+          premier.date.getTime() - second.date.getTime() ||
+          premier.id.localeCompare(second.id),
+      );
+    return operations;
+  }
+
+  // Le report : l'argent au début de la période, à partir du solde de départ.
+  private async report(gte: Date, especes: boolean) {
+    const depart = await this.prisma.soldeDepart.findUnique({
+      where: { id: SOLDE_DEPART },
+    });
+    if (!depart || depart.date > gte) return { depart, report: null };
+    const avant = await this.operations(depart.date, gte, especes);
+    const initial =
+      Number(depart.caisse) + (especes ? 0 : Number(depart.autres));
+    return {
+      depart,
+      report: arrondir(
+        avant.reduce(
+          (total, item) =>
+            total + (item.sens === 'ENTREE' ? item.montant : -item.montant),
+          initial,
+        ),
+      ),
+    };
+  }
+
+  // Tout l'argent qui entre et qui sort, au même endroit et dans l'ordre.
+  async journal(query: { debut?: string; fin?: string; especes?: string }) {
+    const { gte, lt } = bornesLocales(query.debut, query.fin);
+    const especes = query.especes === '1';
+    const [operations, { depart, report }, demandes] = await Promise.all([
+      this.operations(gte, lt, especes),
+      this.report(gte, especes),
+      // Dépenses demandées mais pas encore payées : elles ne sont pas au journal.
+      this.prisma.depense.findMany({
+        where: {
+          statut: {
+            in: [
+              'SOUMISE',
+              'VALIDATION_FINALE',
+              'VALIDEE',
+              'RECEPTIONNEE',
+              'FACTUREE',
+              'PAYEE_PARTIELLEMENT',
+            ],
+          },
+        },
+        select: {
+          statut: true,
+          montant: true,
+          montantFacture: true,
+          decaissements: { select: { montant: true } },
+        },
+      }),
+    ]);
 
     const somme = (liste: Operation[]) =>
       arrondir(liste.reduce((total, item) => total + item.montant, 0));
@@ -254,6 +295,20 @@ export class SuiviFinancesService {
       totalEntrees: somme(entrees),
       totalSorties: somme(sorties),
       solde: arrondir(somme(entrees) - somme(sorties)),
+      // Vide tant que le solde de départ n'est pas saisi, ou pour une période d'avant.
+      report,
+      soldeFin:
+        report === null
+          ? null
+          : arrondir(report + somme(entrees) - somme(sorties)),
+      depart: depart
+        ? {
+            date: depart.date,
+            caisse: Number(depart.caisse),
+            autres: Number(depart.autres),
+            saisiParNom: depart.saisiParNom,
+          }
+        : null,
       aConfirmer: somme(entrees.filter((item) => item.aConfirmer)),
       depensesNonPayees: {
         nombre: demandes.length,
@@ -277,6 +332,29 @@ export class SuiviFinancesService {
         (premier, second) => second.total - premier.total,
       ),
     };
+  }
+
+  // L'argent au départ, le matin d'un jour : en caisse, et en banque ou mobile money.
+  async enregistrerDepart(
+    body: { date?: unknown; caisse?: unknown; autres?: unknown },
+    acteur: Acteur,
+  ) {
+    const jour = parseDate(body.date, 'La date').toISOString().slice(0, 10);
+    const data = {
+      date: bornesLocales(jour).gte,
+      caisse: parseNombre(body.caisse ?? 0, "L'argent en caisse"),
+      autres: parseNombre(
+        body.autres ?? 0,
+        "L'argent en banque et mobile money",
+      ),
+      saisiParNom: acteur.nom,
+    };
+    await this.prisma.soldeDepart.upsert({
+      where: { id: SOLDE_DEPART },
+      create: { id: SOLDE_DEPART, ...data },
+      update: data,
+    });
+    return { ok: true };
   }
 
   // Qui est à jour (vert) et qui ne l'est pas (rouge) pour un mois de scolarité.

@@ -94,6 +94,8 @@ export function requiredPermissionForRequest(
   if (isRead && normalizedPath === '/rapports/paiements-en-retard')
     return ['view:reports', 'view:payments'];
   // Journal unique des entrées et des sorties : la comptabilité et les finances.
+  if (normalizedPath === '/rapports/journal-operations/solde-depart')
+    return [isRead ? 'view:accounting' : 'edit:accounting'];
   if (isRead && normalizedPath === '/rapports/journal-operations')
     return ['view:accounting', 'view:payment-validation'];
   if (isRead && normalizedPath === '/rapports/mensualites')

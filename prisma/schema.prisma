@@ -676,6 +676,19 @@ enum ModeDecaissement {
 }
 
 // Règles financières de l'établissement (ligne unique, id « finance »).
+// L'argent qu'il y avait au départ, un jour donné : les soldes du journal en partent.
+model SoldeDepart {
+  id          String   @id
+  date        DateTime
+  // Espèces en caisse, et ce qui est en banque ou sur le mobile money.
+  caisse      Decimal  @default(0) @db.Decimal(14, 2)
+  autres      Decimal  @default(0) @db.Decimal(14, 2)
+  saisiParNom String
+  modifieLe   DateTime @updatedAt
+
+  @@map("soldes_depart")
+}
+
 model ParametresFinance {
   id                    String  @id
   seuilDoubleValidation Decimal @default(500000) @db.Decimal(12, 2)

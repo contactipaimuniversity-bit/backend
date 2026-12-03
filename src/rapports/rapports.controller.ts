@@ -1,4 +1,12 @@
-import { Controller, Get, Query, Req, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Put,
+  Query,
+  Req,
+  UseGuards,
+} from '@nestjs/common';
 import type { AuthenticatedRequest } from '../auth/authenticated-request';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { acteurDe } from '../common/acteur';
@@ -16,8 +24,19 @@ export class RapportsController {
 
   // Journal unique : entrées et sorties d'argent d'une période.
   @Get('journal-operations')
-  journalOperations(@Query() query: { debut?: string; fin?: string }) {
+  journalOperations(
+    @Query() query: { debut?: string; fin?: string; especes?: string },
+  ) {
     return this.suivi.journal(query);
+  }
+
+  // L'argent au départ, d'où partent les soldes reportés.
+  @Put('journal-operations/solde-depart')
+  soldeDepart(
+    @Body() body: Record<string, unknown>,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.suivi.enregistrerDepart(body, acteurDe(request));
   }
 
   // Étudiants à jour et non à jour pour un mois.
