@@ -10,6 +10,7 @@ import {
 import { DOMAINES } from './assistant.types';
 import { CATALOGUE } from './catalogue';
 import { AssistantService } from './assistant.service';
+import { ModeleLangage } from './assistant.modele';
 
 // Le service s'appuie sur des services qui chargent le client Prisma : on les
 // remplace, les tests ne touchent à aucune base de données.
@@ -401,5 +402,52 @@ describe('recherche et reformulation', () => {
       ),
     ).toBe(false);
     expect(reformulationFidele(reponse, 'On compte 12 inscrits.')).toBe(false);
+  });
+});
+
+describe('modèle de langage', () => {
+  const questions = CATALOGUE.slice(0, 3);
+  const repondPar = (contenu: string, status = 200) =>
+    jest.fn(() =>
+      Promise.resolve({
+        ok: status === 200,
+        status,
+        headers: new Headers({ 'retry-after': '30' }),
+        json: () =>
+          Promise.resolve({ choices: [{ message: { content: contenu } }] }),
+      }),
+    );
+  const fetchOrigine = global.fetch;
+  beforeEach(() => {
+    process.env.GROQ_API_KEY = 'cle-de-test';
+  });
+  afterEach(() => {
+    global.fetch = fetchOrigine;
+    delete process.env.GROQ_API_KEY;
+  });
+
+  it('traduit le numéro choisi en question, et rejette un numéro inconnu', async () => {
+    global.fetch = repondPar('{"numero": 2, "parametre": null}') as never;
+    await expect(
+      new ModeleLangage().choisir('demande', questions),
+    ).resolves.toEqual({ id: questions[1].id, parametre: null });
+    global.fetch = repondPar('{"numero": 99, "parametre": null}') as never;
+    await expect(
+      new ModeleLangage().choisir('demande', questions),
+    ).resolves.toEqual({ id: null, parametre: null });
+  });
+
+  it('ne redemande pas la même chose, et se met en pause après une limite atteinte', async () => {
+    const modele = new ModeleLangage();
+    const fetch = repondPar('{"numero": 1, "parametre": null}');
+    global.fetch = fetch as never;
+    await modele.choisir('même demande', questions);
+    await modele.choisir('même demande', questions);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const limite = repondPar('', 429);
+    global.fetch = limite as never;
+    await expect(modele.choisir('autre', questions)).resolves.toBeNull();
+    await expect(modele.choisir('encore une', questions)).resolves.toBeNull();
+    expect(limite).toHaveBeenCalledTimes(1);
   });
 });
