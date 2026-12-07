@@ -35,6 +35,7 @@ import { EspaceEtudiantModule } from './espace-etudiant/espace-etudiant.module';
 import { AnnoncesModule } from './annonces/annonces.module';
 import { EvaluationsPersonnelModule } from './evaluations-personnel/evaluations-personnel.module';
 import { VitrineModule } from './vitrine/vitrine.module';
+import { AssistantModule } from './assistant/assistant.module';
 
 @Module({
   imports: [
@@ -68,6 +69,7 @@ import { VitrineModule } from './vitrine/vitrine.module';
     AnnoncesModule,
     VitrineModule,
     EvaluationsPersonnelModule,
+    AssistantModule,
   ],
   controllers: [AppController],
   providers: [

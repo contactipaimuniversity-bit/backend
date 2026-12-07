@@ -431,6 +431,12 @@ export async function situationScolarite(
 // quel que soit le nombre d'étudiants (les rapports s'ouvrent à chaque accueil).
 export async function situationsScolarite(prisma: PrismaService) {
   await assurerTousLesEcheanciers(prisma);
+  return lireSituationsScolarite(prisma);
+}
+
+// Les mêmes situations, lues telles quelles, sans remettre les échéanciers
+// d'accord avec le paramétrage : l'assistant n'écrit jamais rien.
+export async function lireSituationsScolarite(prisma: PrismaService) {
   const [lignes, verses, inscriptions] = await Promise.all([
     prisma.ligneScolarite.findMany({
       where: { inscription: { statut: { not: 'ABANDONNEE' } } },
