@@ -1934,3 +1934,21 @@ model EvaluationPersonnel {
   @@unique([campagneId, ficheId])
   @@map("evaluations_personnel")
 }
+
+// Remarque d'un membre de l'équipe sur un écran précis ; lue par l'administrateur.
+model Suggestion {
+  id        String    @id @default(uuid())
+  // Adresse de l'écran (ex. /paiements) et son nom tel qu'affiché.
+  page      String
+  ecran     String
+  contenu   String
+  auteurId  String?
+  auteurNom String
+  creeLe    DateTime  @default(now())
+  // Date de première lecture par un administrateur ; vide tant qu'elle n'est pas lue.
+  lueLe     DateTime?
+
+  @@index([creeLe])
+  @@index([page])
+  @@map("suggestions")
+}

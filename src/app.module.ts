@@ -18,6 +18,7 @@ import { CandidaturesPersonnelModule } from './candidatures-personnel/candidatur
 import { IdempotencyInterceptor } from './idempotency/idempotency.interceptor';
 import { CorbeilleModule } from './corbeille/corbeille.module';
 import { AuditModule } from './audit/audit.module';
+import { SuggestionsModule } from './suggestions/suggestions.module';
 import { HealthModule } from './health/health.module';
 import { DepensesModule } from './depenses/depenses.module';
 import { ImpressionsModule } from './impressions/impressions.module';
@@ -54,6 +55,7 @@ import { AssistantModule } from './assistant/assistant.module';
     CandidaturesPersonnelModule,
     CorbeilleModule,
     AuditModule,
+    SuggestionsModule,
     HealthModule,
     DepensesModule,
     ImpressionsModule,
