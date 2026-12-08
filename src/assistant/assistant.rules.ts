@@ -50,6 +50,30 @@ const mots = (texte: string) =>
 const racine = (mot: string) =>
   mot.slice(0, Math.max(4, Math.min(6, mot.length - 1)));
 
+// Mots proches à une ou deux lettres près : « incriptions », « payement ».
+export function ecart(a: string, b: string, maximum: number): number {
+  if (Math.abs(a.length - b.length) > maximum) return maximum + 1;
+  let precedente = Array.from({ length: b.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= a.length; i += 1) {
+    const courante = [i];
+    let minimum = i;
+    for (let j = 1; j <= b.length; j += 1) {
+      const valeur = Math.min(
+        precedente[j] + 1,
+        courante[j - 1] + 1,
+        precedente[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
+      );
+      courante.push(valeur);
+      minimum = Math.min(minimum, valeur);
+    }
+    if (minimum > maximum) return maximum + 1;
+    precedente = courante;
+  }
+  return precedente[b.length];
+}
+const tolerance = (mot: string) =>
+  mot.length >= 8 ? 2 : mot.length >= 5 ? 1 : 0;
+
 export type Trouvaille<T> = { question: T; score: number };
 
 // Les questions les plus proches d'un texte libre, de la meilleure à la moins bonne.
@@ -73,6 +97,13 @@ export function rechercher<T extends Pick<Question, 'question' | 'motsCles'>>(
       for (const mot of demande) {
         if (vocabulaire.has(mot)) score += 2;
         else if (mot.length >= 4 && racines.has(racine(mot))) score += 1;
+        else if (
+          tolerance(mot) &&
+          [...vocabulaire].some(
+            (connu) => ecart(mot, connu, tolerance(mot)) <= tolerance(mot),
+          )
+        )
+          score += 1;
       }
       // Une expression entière (« date limite », « mobile money ») compte davantage.
       for (const cle of cles)

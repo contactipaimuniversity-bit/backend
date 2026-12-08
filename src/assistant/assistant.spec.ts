@@ -10,7 +10,20 @@ import {
 import { DOMAINES } from './assistant.types';
 import { CATALOGUE } from './catalogue';
 import { AssistantService } from './assistant.service';
-import { ModeleLangage } from './assistant.modele';
+import { ModeleLangage, lirePeriode, reperesDates } from './assistant.modele';
+import {
+  droitsManquants,
+  lireRecherche,
+  memeLibelle,
+} from './assistant.recherche';
+
+// Questions personnelles : ouvertes à tous, limitées au dossier de la personne connectée.
+const PERSONNELLES = [
+  'mes-bulletins',
+  'mes-conges',
+  'mon-contrat',
+  'mon-evaluation',
+];
 
 // Le service s'appuie sur des services qui chargent le client Prisma : on les
 // remplace, les tests ne touchent à aucune base de données.
@@ -66,10 +79,6 @@ const ids = (personne: Acteur) =>
   new Set(
     questionsVisibles(personne, CATALOGUE).map((question) => question.id),
   );
-const domaines = (personne: Acteur) =>
-  new Set(
-    questionsVisibles(personne, CATALOGUE).map((question) => question.domaine),
-  );
 
 describe('catalogue de l’assistant', () => {
   it('compte plus de 100 questions, toutes distinctes', () => {
@@ -89,7 +98,7 @@ describe('catalogue de l’assistant', () => {
         expect(isAccessPermission(droit)).toBe(true);
       // Une question sans droit est ouverte à tous : elle doit le rester volontairement.
       if (!question.droits.length && !question.adminSeulement)
-        expect(['que-puis-je-demander', 'mon-evaluation']).toContain(
+        expect([...PERSONNELLES, 'que-puis-je-demander']).toContain(
           question.id,
         );
       if (question.ecran)
@@ -118,14 +127,17 @@ describe('filtrage des questions par habilitation', () => {
   });
 
   it('n’ouvre à un compte sans droit que les questions ouvertes à tous', () => {
-    expect([...ids(SANS_DROIT)].sort()).toEqual([
-      'mon-evaluation',
-      'que-puis-je-demander',
-    ]);
+    expect([...ids(SANS_DROIT)].sort()).toEqual(
+      [...PERSONNELLES, 'que-puis-je-demander'].sort(),
+    );
   });
 
   it('ferme les paiements, la caisse, la comptabilité et la paie au responsable académique', () => {
-    const vues = domaines(ACADEMIQUE);
+    const vues = new Set(
+      questionsVisibles(ACADEMIQUE, CATALOGUE)
+        .filter((question) => !PERSONNELLES.includes(question.id))
+        .map((question) => question.domaine),
+    );
     for (const domaine of [
       'Caisse et paiements',
       'Comptabilité',
@@ -184,7 +196,7 @@ describe('filtrage des questions par habilitation', () => {
       expect(
         questionsVisibles(ENSEIGNANT, CATALOGUE).filter(
           (question) =>
-            question.domaine === domaine && question.id !== 'mon-evaluation',
+            question.domaine === domaine && !PERSONNELLES.includes(question.id),
         ),
       ).toEqual([]);
     expect(ids(ENSEIGNANT).has('charge-enseignants')).toBe(false);
@@ -220,9 +232,58 @@ describe('service de l’assistant', () => {
   );
   const sansModele = {
     disponible: false,
+    comprendre: jest.fn(),
     choisir: jest.fn(),
     formuler: jest.fn(),
   };
+  // Les référentiels (classes, filières, niveaux, mois) aident le modèle à
+  // comprendre ; toute autre lecture est interdite.
+  const referentielsSeulement = () => {
+    const vide = {
+      findMany: () => Promise.resolve([]),
+      findFirst: () => Promise.resolve(null),
+      findUnique: () => Promise.resolve(null),
+    };
+    const permises: Record<string, unknown> = {
+      employe: vide,
+      anneeAcademique: vide,
+      classe: vide,
+      filiere: vide,
+      niveau: vide,
+      moisScolarite: vide,
+    };
+    return new Proxy(
+      {},
+      {
+        get: (_cible, table: string) =>
+          permises[table] ??
+          new Proxy(
+            {},
+            {
+              get: () => () => {
+                throw new Error(`Lecture interdite : ${table}`);
+              },
+            },
+          ),
+      },
+    );
+  };
+  const modeleQuiChoisit = (choix: object) => ({
+    disponible: true,
+    comprendre: jest.fn(() =>
+      Promise.resolve({ domaines: ['Paie'], demande: 'demande comprise' }),
+    ),
+    choisir: jest.fn(() =>
+      Promise.resolve({
+        id: null,
+        parametre: null,
+        recherche: null,
+        periode: null,
+        ...choix,
+      }),
+    ),
+    formuler: jest.fn(() => Promise.resolve(null)),
+  });
   const service = (prisma: unknown, modele: unknown = sansModele) =>
     new AssistantService(
       prisma as never,
@@ -263,44 +324,54 @@ describe('service de l’assistant', () => {
   });
 
   it('refuse, sans rien lire, un choix du modèle hors des droits', async () => {
-    const modele = {
-      disponible: true,
-      choisir: jest.fn(() =>
-        Promise.resolve({ id: 'derniere-paie', parametre: null }),
-      ),
-      formuler: jest.fn(),
-    };
-    const resultat = await service(baseInterdite, modele).demander(
+    const modele = modeleQuiChoisit({ id: 'derniere-paie' });
+    const resultat = await service(referentielsSeulement(), modele).demander(
       ENSEIGNANT,
       'combien coûte la paie',
     );
-    expect(modele.choisir).toHaveBeenCalledWith(
-      'combien coûte la paie',
-      CATALOGUE,
+    // Le modèle choisit parmi les questions des domaines compris, permises ou non.
+    const [[texte, candidates]] = modele.choisir.mock.calls as unknown as [
+      [string, Array<{ domaine: string }>],
+    ];
+    expect(texte).toBe('demande comprise');
+    expect(new Set(candidates.map((question) => question.domaine))).toEqual(
+      new Set(['Paie']),
     );
     expect(resultat).toMatchObject({ trouve: false, refus: true });
     expect(resultat).not.toHaveProperty('reponse');
   });
 
-  it('répond quand le modèle choisit une question permise', async () => {
-    const modele = {
-      disponible: true,
-      choisir: jest.fn(() =>
-        Promise.resolve({ id: 'que-puis-je-demander', parametre: null }),
-      ),
-      formuler: jest.fn(() => Promise.resolve(null)),
-    };
-    const prisma = {
-      employe: { findUnique: jest.fn(() => Promise.resolve(null)) },
-    };
-    const resultat = await service(prisma, modele).demander(
+  it('répond quand le modèle choisit une question permise, et renvoie la suite de l’échange', async () => {
+    const modele = modeleQuiChoisit({ id: 'que-puis-je-demander' });
+    const resultat = await service(referentielsSeulement(), modele).demander(
       ENSEIGNANT,
       'que sais-tu faire',
+      JSON.stringify({ demande: 'avant', traitement: 'question « x »' }),
     );
     expect(resultat).toMatchObject({
       trouve: true,
       question: { id: 'que-puis-je-demander' },
+      comprise: 'demande comprise',
+      suite: { demande: 'demande comprise' },
     });
+    const [[, , options]] = modele.comprendre.mock.calls as unknown as [
+      [string, unknown, { demande: string }],
+    ];
+    expect(options).toEqual({ demande: 'avant', traitement: 'question « x »' });
+  });
+
+  it('refuse une recherche d’étudiants hors des droits, sans rien lire', async () => {
+    const enseignant = await service(
+      referentielsSeulement(),
+      modeleQuiChoisit({ recherche: { niveaux: ['L1'], afficher: 'noms' } }),
+    ).demander(ENSEIGNANT, 'les L1');
+    expect(enseignant).toMatchObject({ refus: true });
+    const academique = await service(
+      referentielsSeulement(),
+      modeleQuiChoisit({ recherche: { fraisInscription: 'paye' } }),
+    ).demander(ACADEMIQUE, 'les L1 qui ont payé l’inscription');
+    expect(academique).toMatchObject({ refus: true });
+    expect(String(academique.message)).toContain('Caisse et paiements');
   });
 
   it('ne montre à un enseignant que ses propres cours', async () => {
@@ -426,28 +497,207 @@ describe('modèle de langage', () => {
     delete process.env.GROQ_API_KEY;
   });
 
+  const options = {
+    suite: null,
+    referentiels: { classes: [], filieres: [], niveaux: [], mois: [] },
+    aujourdhui: '2026-12-07',
+    recherche: true,
+    echeance: Date.now() + 60000,
+  };
+
   it('traduit le numéro choisi en question, et rejette un numéro inconnu', async () => {
-    global.fetch = repondPar('{"numero": 2, "parametre": null}') as never;
+    global.fetch = repondPar(
+      '{"numero": 2, "parametre": null, "periode": {"du": "2026-03-01", "au": "2026-03-31", "libelle": "en mars 2026"}}',
+    ) as never;
     await expect(
-      new ModeleLangage().choisir('demande', questions),
-    ).resolves.toEqual({ id: questions[1].id, parametre: null });
+      new ModeleLangage().choisir('demande', questions, options),
+    ).resolves.toEqual({
+      id: questions[1].id,
+      parametre: null,
+      recherche: null,
+      periode: { du: '2026-03-01', au: '2026-03-31', libelle: 'en mars 2026' },
+    });
     global.fetch = repondPar('{"numero": 99, "parametre": null}') as never;
     await expect(
-      new ModeleLangage().choisir('demande', questions),
-    ).resolves.toEqual({ id: null, parametre: null });
+      new ModeleLangage().choisir('demande', questions, options),
+    ).resolves.toMatchObject({ id: null, recherche: null });
+  });
+
+  it('lit des critères de recherche et ne garde que les valeurs permises', async () => {
+    global.fetch = repondPar(
+      '{"recherche": {"niveaux": ["l1"], "mode": "directe", "fraisInscription": "paye", "sexe": "X", "regrouper": "filiere", "afficher": "noms"}}',
+    ) as never;
+    await expect(
+      new ModeleLangage().choisir('demande', questions, options),
+    ).resolves.toMatchObject({
+      id: null,
+      recherche: {
+        niveaux: ['L1'],
+        mode: 'directe',
+        fraisInscription: 'paye',
+        regrouper: 'filiere',
+        afficher: 'noms',
+      },
+    });
   });
 
   it('ne redemande pas la même chose, et se met en pause après une limite atteinte', async () => {
     const modele = new ModeleLangage();
     const fetch = repondPar('{"numero": 1, "parametre": null}');
     global.fetch = fetch as never;
-    await modele.choisir('même demande', questions);
-    await modele.choisir('même demande', questions);
+    await modele.choisir('même demande', questions, options);
+    await modele.choisir('même demande', questions, options);
     expect(fetch).toHaveBeenCalledTimes(1);
     const limite = repondPar('', 429);
     global.fetch = limite as never;
-    await expect(modele.choisir('autre', questions)).resolves.toBeNull();
-    await expect(modele.choisir('encore une', questions)).resolves.toBeNull();
-    expect(limite).toHaveBeenCalledTimes(1);
+    await expect(
+      modele.choisir('autre', questions, options),
+    ).resolves.toBeNull();
+    await expect(
+      modele.choisir('encore une', questions, options),
+    ).resolves.toBeNull();
+    // Le principal puis le rapide atteignent leur limite ; ensuite, les
+    // deux restent en pause.
+    expect(limite).toHaveBeenCalledTimes(2);
+  });
+
+  it('choisit avec le modèle rapide quand le principal est en pause', async () => {
+    const modele = new ModeleLangage();
+    const fetch = jest.fn((_url: string, requete: { body: string }) => {
+      const principal =
+        (JSON.parse(requete.body) as { model: string }).model ===
+        'openai/gpt-oss-120b';
+      return Promise.resolve({
+        ok: !principal,
+        status: principal ? 429 : 200,
+        headers: new Headers({ 'retry-after': '30' }),
+        json: () =>
+          Promise.resolve({
+            choices: [
+              { message: { content: '{"numero": 1, "parametre": null}' } },
+            ],
+          }),
+      });
+    });
+    global.fetch = fetch as never;
+    await expect(
+      modele.choisir('demande', questions, options),
+    ).resolves.toMatchObject({ id: questions[0].id });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('comprend avec le modèle rapide, puis le principal si le rapide est en pause', async () => {
+    const modele = new ModeleLangage();
+    const domaines = [{ nom: 'Paie', description: 'salaires' }];
+    // Le modèle rapide atteint sa limite ; le principal répond.
+    const fetch = jest.fn((_url: string, requete: { body: string }) => {
+      const rapide =
+        (JSON.parse(requete.body) as { model: string }).model ===
+        'openai/gpt-oss-20b';
+      return Promise.resolve({
+        ok: !rapide,
+        status: rapide ? 429 : 200,
+        headers: new Headers({ 'retry-after': '30' }),
+        json: () =>
+          Promise.resolve({
+            choices: [
+              {
+                message: {
+                  content:
+                    '{"domaines": ["Paie", "Inconnu"], "demande": "La paie du mois"}',
+                },
+              },
+            ],
+          }),
+      });
+    });
+    global.fetch = fetch as never;
+    await expect(
+      modele.comprendre('la paye du mois', domaines, null, Date.now() + 60000),
+    ).resolves.toEqual({ domaines: ['Paie'], demande: 'La paie du mois' });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    // Le rapide est maintenant en pause : seul le principal est appelé.
+    await modele.comprendre('autre chose', domaines, null, Date.now() + 60000);
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('donne au modèle les dates usuelles déjà calculées', () => {
+    expect(reperesDates('2026-12-07')).toBe(
+      'lundi 2026-12-07. Repères (bornes incluses) : hier 2026-12-06 ; ' +
+        'cette semaine du 2026-12-07 au 2026-12-13 ; ' +
+        'la semaine dernière du 2026-11-30 au 2026-12-06 ; ' +
+        'ce mois du 2026-12-01 au 2026-12-31 ; ' +
+        'le mois dernier du 2026-11-01 au 2026-11-30',
+    );
+    expect(reperesDates('2027-01-03')).toContain(
+      'cette semaine du 2026-12-28 au 2027-01-03',
+    );
+  });
+
+  it('ne fait aucun appel quand le temps est écoulé', async () => {
+    const fetch = repondPar('{"numero": 1}');
+    global.fetch = fetch as never;
+    await expect(
+      new ModeleLangage().choisir('demande', questions, {
+        ...options,
+        echeance: Date.now() + 500,
+      }),
+    ).resolves.toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe('compréhension des demandes libres', () => {
+  it('rapproche les classes et filières écrites librement', () => {
+    expect(memeLibelle('IA1', 'IA L1')).toBe(true);
+    expect(memeLibelle('licence 1 IA', 'IA L1')).toBe(true);
+    expect(memeLibelle('ia première année', 'IA L1')).toBe(true);
+    expect(memeLibelle('genie log', 'Génie logiciel')).toBe(true);
+    expect(memeLibelle('IA L2', 'IA L1')).toBe(false);
+  });
+
+  it('ne garde que des critères et des périodes valides', () => {
+    expect(
+      lireRecherche({ statuts: ['EN_COURS', 'PIRATE'], nom: '  ' }),
+    ).toEqual({
+      statuts: ['EN_COURS'],
+      afficher: 'nombre',
+    });
+    expect(lireRecherche('texte')).toBeNull();
+    expect(lirePeriode({ du: '2026-03-01', au: '2026-02-01' })).toBeNull();
+    expect(lirePeriode({ du: '2026-03-05' })).toEqual({
+      du: '2026-03-05',
+      au: '2026-03-05',
+      libelle: 'le 05/03/2026',
+    });
+  });
+
+  it('exige les droits de la caisse pour un critère sur les paiements', () => {
+    expect(
+      droitsManquants({ acteur: CAISSE }, { fraisInscription: 'paye' }),
+    ).toBeNull();
+    expect(
+      droitsManquants({ acteur: ACADEMIQUE }, { niveaux: ['L1'] }),
+    ).toBeNull();
+    expect(
+      droitsManquants({ acteur: ACADEMIQUE }, { scolarite: 'en_retard' }),
+    ).toBe('Caisse et paiements');
+    expect(droitsManquants({ acteur: ENSEIGNANT }, {})).toBe('Inscriptions');
+  });
+
+  it('retrouve une question malgré les fautes de frappe', () => {
+    expect(
+      rechercher('combien on a encaisé aujourdhui', CATALOGUE)[0]?.question.id,
+    ).toBe('encaisse-aujourdhui');
+  });
+
+  it('offre plus de 300 questions, dont une partie accepte une période libre', () => {
+    expect(CATALOGUE.length).toBeGreaterThan(340);
+    expect(
+      CATALOGUE.filter((question) => question.periode).length,
+    ).toBeGreaterThan(80);
+    expect(
+      CATALOGUE.filter((question) => question.periode).length,
+    ).toBeGreaterThan(60);
   });
 });

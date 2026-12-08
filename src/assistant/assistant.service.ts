@@ -8,8 +8,20 @@ import { FinancesService } from '../depenses/finances.service';
 import { lireSituationsScolarite } from '../frais-scolarite/frais-scolarite.situation';
 import { PrismaService } from '../prisma/prisma.service';
 import { SuiviFinancesService } from '../rapports/suivi-finances.service';
+import { bornesLocales, jourLocal } from '../rapports/suivi-finances.rules';
 import { anneeAcademiqueCourante, date, nomClasse } from './assistant.outils';
-import { ModeleLangage } from './assistant.modele';
+import {
+  ModeleLangage,
+  type Choix,
+  type Periode,
+  type Referentiels,
+  type Suite,
+} from './assistant.modele';
+import {
+  chercherEtudiants,
+  droitsManquants,
+  memeLibelle,
+} from './assistant.recherche';
 import {
   normaliser,
   peutPoser,
@@ -17,7 +29,13 @@ import {
   rechercher,
   reformulationFidele,
 } from './assistant.rules';
-import type { Contexte, Question, Reponse } from './assistant.types';
+import {
+  DESCRIPTIONS_DOMAINES,
+  DOMAINES,
+  type Contexte,
+  type Question,
+  type Reponse,
+} from './assistant.types';
 import { CATALOGUE } from './catalogue';
 
 export type Option = { valeur: string; libelle: string };
@@ -66,6 +84,7 @@ export class AssistantService {
   private async contexte(
     acteur: Acteur,
     parametre: string | null,
+    periode: Periode | null = null,
   ): Promise<Contexte> {
     const employe = await this.prisma.employe.findUnique({
       where: { utilisateurId: acteur.id },
@@ -83,6 +102,9 @@ export class AssistantService {
       parametre,
       enseignantId: restreint ? employe!.id : null,
       employeId: employe?.id ?? null,
+      periode: periode
+        ? { ...bornesLocales(periode.du, periode.au), libelle: periode.libelle }
+        : null,
       situations: () => lireSituationsScolarite(this.prisma),
       suivi: this.suivi,
       finances: this.finances,
@@ -137,48 +159,174 @@ export class AssistantService {
     }
   }
 
-  async repondre(acteur: Acteur, id: string, parametre?: string | null) {
+  async repondre(
+    acteur: Acteur,
+    id: string,
+    parametre?: string | null,
+    periode: Periode | null = null,
+    echeance = Date.now() + 10000,
+  ) {
     const question = this.question(acteur, id);
     const valeur = parametre?.trim().slice(0, 80) || null;
-    const contexte = await this.contexte(acteur, valeur);
+    const retenue = question.periode ? periode : null;
+    const contexte = await this.contexte(acteur, valeur, retenue);
     const reponse = await question.repondre(contexte);
     return {
       question: fiche(question),
       parametre: valeur,
+      periode: retenue?.libelle ?? null,
       reponse,
-      formulation: await this.formuler(question, reponse),
+      formulation: await this.formuler(question, reponse, echeance),
     };
   }
 
   // La reformulation n'est gardée que fidèle aux chiffres ; jamais pour une
   // question sur une personne nommée, dont le nom ne doit pas sortir.
-  private async formuler(question: Question, reponse: Reponse) {
-    if (!this.modele.disponible || question.parametre?.type === 'nom')
+  private async formuler(
+    question: Pick<Question, 'question' | 'parametre'>,
+    reponse: Reponse,
+    echeance: number,
+  ) {
+    // La reformulation n'attend pas : sans assez de temps, la réponse part telle quelle.
+    if (
+      !this.modele.disponible ||
+      question.parametre?.type === 'nom' ||
+      echeance - Date.now() < 2500
+    )
       return null;
-    const texte = await this.modele.formuler(question, reponse);
+    const texte = await this.modele.formuler(question, reponse, echeance);
     return texte && reformulationFidele(reponse, texte) ? texte : null;
   }
 
-  // Une demande en texte libre : le modèle (ou, à défaut, la recherche par mots)
-  // reconnaît la question du catalogue, puis le serveur vérifie les droits et y
-  // répond. Le modèle ne voit que les intitulés, jamais de données.
-  async demander(acteur: Acteur, texteBrut: string) {
-    const texte = texteBrut.trim().slice(0, 300);
-    if (texte.length < 3)
+  // Les libellés réels (classes, filières, niveaux, mois) que le modèle peut
+  // recopier ; relus toutes les cinq minutes.
+  private referentielsLus: { valeur: Referentiels; jusqua: number } | null =
+    null;
+  private async referentiels(contexte: Contexte): Promise<Referentiels> {
+    if (this.referentielsLus && this.referentielsLus.jusqua > Date.now())
+      return this.referentielsLus.valeur;
+    const annee = await anneeAcademiqueCourante(contexte);
+    const [classes, filieres, niveaux, mois] = await Promise.all([
+      annee
+        ? this.prisma.classe.findMany({
+            where: { anneeAcademiqueId: annee.id },
+            include: { filiere: { select: { code: true } } },
+          })
+        : Promise.resolve([]),
+      this.prisma.filiere.findMany({
+        where: { actif: true },
+        select: { code: true, nom: true },
+      }),
+      this.prisma.niveau.findMany({
+        where: { actif: true },
+        orderBy: [{ cycle: 'asc' }, { rang: 'asc' }],
+        select: { code: true, libelle: true },
+      }),
+      this.prisma.moisScolarite.findMany({
+        where: annee ? { anneeScolaire: annee.libelle } : {},
+        orderBy: { dateLimite: 'asc' },
+        select: { libelle: true, anneeScolaire: true },
+      }),
+    ]);
+    const valeur: Referentiels = {
+      classes: classes.map(nomClasse).sort().slice(0, 80),
+      filieres: filieres
+        .map((filiere) => `${filiere.code} (${filiere.nom})`)
+        .slice(0, 60),
+      niveaux: niveaux.map((niveau) => `${niveau.code} (${niveau.libelle})`),
+      mois: mois.map((item) => `${item.libelle} ${item.anneeScolaire}`),
+    };
+    this.referentielsLus = { valeur, jusqua: Date.now() + 5 * 60 * 1000 };
+    return valeur;
+  }
+
+  // Une demande écrite librement : le modèle la comprend (fautes, mots du
+  // quotidien, suite de l'échange) et la traduit en une question du catalogue
+  // ou en critères de recherche ; le serveur vérifie les droits et calcule.
+  // Sans modèle, la recherche par mots prend le relais.
+  async demander(acteur: Acteur, texteBrut: string, suiteBrute?: string) {
+    const echeance = Date.now() + BUDGET_MS;
+    const texte = texteBrut.trim().slice(0, 400);
+    if (texte.length < 2)
       return {
         trouve: false,
-        message: 'Écrivez votre question en quelques mots.',
+        message: 'Écrivez votre question, avec vos propres mots.',
         suggestions: [],
       };
+    const suite = lireSuite(suiteBrute);
     const visibles = questionsVisibles(acteur, CATALOGUE);
-    const proches = rechercher(texte, visibles);
-    // Le modèle choisit dans tout le catalogue : une demande qui relève d'un
-    // domaine fermé à ce poste est ainsi reconnue, et refusée poliment plutôt
-    // que rapprochée à tort d'une question permise.
-    const choix = this.modele.disponible
-      ? await this.modele.choisir(texte, CATALOGUE)
-      : null;
+    // Lu seulement s'il sert : une demande refusée ne lit rien de la base.
+    let lu: Contexte | null = null;
+    const contexte = async () => (lu ??= await this.contexte(acteur, null));
+
+    let comprise = texte;
+    let choix: Choix | null = null;
+    if (this.modele.disponible) {
+      const comprehension = await this.modele.comprendre(
+        texte,
+        DOMAINES.map((nom) => ({
+          nom,
+          description: DESCRIPTIONS_DOMAINES[nom],
+        })),
+        suite,
+        echeance,
+      );
+      if (comprehension) comprise = comprehension.demande;
+      // Le modèle choisit parmi les questions des domaines compris, permises
+      // ou non : une demande hors des droits du poste est ainsi reconnue, et
+      // refusée poliment plutôt que rapprochée à tort d'une question permise.
+      const domaines = comprehension?.domaines.length
+        ? comprehension.domaines
+        : domainesProches(`${texte} ${comprise}`);
+      const candidates = CATALOGUE.filter((question) =>
+        domaines.includes(question.domaine),
+      );
+      choix = await this.modele.choisir(comprise, candidates, {
+        suite,
+        referentiels: await this.referentiels(await contexte()),
+        aujourdhui: jourLocal(new Date()),
+        recherche: true,
+        echeance,
+      });
+    }
     const source = choix ? 'modele' : 'recherche';
+    const proches = rechercher(
+      comprise === texte ? texte : `${texte} ${comprise}`,
+      visibles,
+    );
+
+    // Des critères de recherche sur les étudiants.
+    if (choix?.recherche) {
+      const manque = droitsManquants({ acteur }, choix.recherche);
+      if (manque)
+        return {
+          trouve: false,
+          source,
+          refus: true,
+          message: `${REFUS} (domaine : ${manque})`,
+          suggestions: [],
+        };
+      const reponse = await chercherEtudiants(
+        await contexte(),
+        choix.recherche,
+      );
+      return {
+        trouve: true,
+        source,
+        question: FICHE_RECHERCHE,
+        parametre: null,
+        periode: null,
+        reponse,
+        formulation: null,
+        comprise,
+        suggestions: [],
+        suite: {
+          demande: comprise,
+          traitement: `recherche d’étudiants ${JSON.stringify(choix.recherche)}`,
+        },
+      };
+    }
+
     let retenue: Question | undefined;
     let refusee: Question | undefined;
     if (choix) {
@@ -219,40 +367,108 @@ export class AssistantService {
         trouve: false,
         source,
         message: suggestions.length
-          ? 'Je ne suis pas certain de la question. Choisissez parmi celles-ci :'
-          : "Je n'ai trouvé aucune question correspondante dans le catalogue. Essayez d'autres mots, ou parcourez les questions par domaine.",
+          ? "Je n'ai pas bien compris. Vouliez-vous dire l'une de ces questions ?"
+          : "Je n'ai pas compris cette demande, ou elle sort de ce que l'assistant sait calculer. Reformulez-la autrement, ou parcourez les questions par domaine.",
         suggestions,
       };
     }
 
     // Le paramètre trouvé dans la demande : un nom se cherche tel quel, une
-    // classe ou un mois doit correspondre à l'un des choix permis.
+    // classe, une filière ou un mois doit correspondre à l'un des choix permis.
     let parametre: string | null = null;
     const type = retenue.parametre?.type;
     if (type === 'nom') parametre = choix?.parametre ?? null;
-    else if (type) {
-      const options = await this.options(acteur, retenue.id);
-      const cherche = normaliser(choix?.parametre ?? texte);
-      parametre =
-        options.find((option) => normaliser(option.libelle) === cherche)
-          ?.valeur ??
-        options.find((option) => cherche.includes(normaliser(option.libelle)))
-          ?.valeur ??
-        null;
-    }
+    else if (type)
+      parametre = trouverOption(
+        await this.options(acteur, retenue.id),
+        choix?.parametre ?? null,
+        `${texte} ${comprise}`,
+      );
     if (type && !parametre && !retenue.parametre?.facultatif)
       return {
         trouve: true,
         source,
         question: fiche(retenue),
         besoinParametre: true,
+        comprise,
         suggestions,
       };
+    const resultat = await this.repondre(
+      acteur,
+      retenue.id,
+      parametre,
+      choix?.periode ?? null,
+      echeance,
+    );
     return {
       trouve: true,
       source,
-      ...(await this.repondre(acteur, retenue.id, parametre)),
+      ...resultat,
+      comprise,
       suggestions,
+      suite: {
+        demande: comprise,
+        traitement: `question « ${retenue.question} »${resultat.periode ? `, période ${resultat.periode}` : ''}${parametre && type !== 'nom' ? `, ${retenue.parametre?.libelle.toLowerCase()} choisie` : ''}`,
+      },
     };
   }
+}
+
+// Une question libre a vingt-deux secondes en tout : l'écran attend quarante.
+const BUDGET_MS = 22000;
+
+const FICHE_RECHERCHE = {
+  id: 'recherche-etudiants',
+  domaine: 'Inscriptions',
+  question: 'Recherche d’étudiants',
+  parametre: null,
+  ecran: { libelle: 'Inscriptions', chemin: '/inscriptions' },
+};
+
+// L'échange précédent, renvoyé par l'écran : du texte, jamais une autorisation.
+function lireSuite(brut?: string): Suite | null {
+  if (!brut) return null;
+  try {
+    const lu = JSON.parse(brut.slice(0, 1500)) as Record<string, unknown>;
+    return typeof lu.demande === 'string' && typeof lu.traitement === 'string'
+      ? {
+          demande: lu.demande.slice(0, 400),
+          traitement: lu.traitement.slice(0, 700),
+        }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+// Sans domaine reconnu par le modèle : ceux des questions les plus proches.
+function domainesProches(texte: string): string[] {
+  const domaines = rechercher(texte, CATALOGUE, 20).map(
+    (trouvaille) => trouvaille.question.domaine as string,
+  );
+  const uniques = [...new Set(domaines)].slice(0, 3);
+  return uniques.length ? uniques : ['Pilotage', 'Inscriptions'];
+}
+
+// Le choix (classe, filière, mois) qui correspond à la valeur comprise.
+function trouverOption(
+  options: Option[],
+  valeur: string | null,
+  texte: string,
+): string | null {
+  const cherche = valeur ? normaliser(valeur) : null;
+  if (cherche) {
+    const trouvee =
+      options.find((option) => normaliser(option.libelle) === cherche) ??
+      options.find((option) =>
+        normaliser(option.libelle).startsWith(cherche),
+      ) ??
+      options.find((option) => memeLibelle(valeur!, option.libelle));
+    if (trouvee) return trouvee.valeur;
+  }
+  const phrase = normaliser(texte);
+  return (
+    options.find((option) => phrase.includes(normaliser(option.libelle)))
+      ?.valeur ?? null
+  );
 }

@@ -5,6 +5,12 @@ import { QUESTIONS_ACADEMIQUES } from './academique';
 import { QUESTIONS_ADMISSIONS } from './admissions';
 import { QUESTIONS_FINANCES } from './finances';
 import { QUESTIONS_PILOTAGE } from './pilotage';
+import { QUESTIONS_PLUS_ACADEMIQUES } from './plus-academique';
+import { QUESTIONS_PLUS_ADMISSIONS } from './plus-admissions';
+import { QUESTIONS_PLUS_CAISSE } from './plus-caisse';
+import { QUESTIONS_PLUS_COMPLEMENTS } from './plus-complements';
+import { QUESTIONS_PLUS_GESTION } from './plus-gestion';
+import { QUESTIONS_PLUS_RH } from './plus-rh';
 import { QUESTIONS_RH } from './rh';
 
 const AIDE: Question = {
@@ -45,6 +51,12 @@ export const CATALOGUE: Question[] = [
   ...QUESTIONS_FINANCES,
   ...QUESTIONS_ACADEMIQUES,
   ...QUESTIONS_RH,
+  ...QUESTIONS_PLUS_ADMISSIONS,
+  ...QUESTIONS_PLUS_CAISSE,
+  ...QUESTIONS_PLUS_GESTION,
+  ...QUESTIONS_PLUS_ACADEMIQUES,
+  ...QUESTIONS_PLUS_RH,
+  ...QUESTIONS_PLUS_COMPLEMENTS,
 ].sort(
   (premier, second) =>
     DOMAINES.indexOf(premier.domaine) - DOMAINES.indexOf(second.domaine),

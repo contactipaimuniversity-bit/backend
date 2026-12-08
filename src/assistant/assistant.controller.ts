@@ -19,9 +19,14 @@ export class AssistantController {
   @Get('demander')
   demander(
     @Query('texte') texte: string | undefined,
+    @Query('suite') suite: string | undefined,
     @Req() request: AuthenticatedRequest,
   ) {
-    return this.assistant.demander(acteurDe(request), String(texte ?? ''));
+    return this.assistant.demander(
+      acteurDe(request),
+      String(texte ?? ''),
+      suite,
+    );
   }
 
   @Get('questions/:id/options')
