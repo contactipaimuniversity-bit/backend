@@ -19,7 +19,7 @@ export function lireVocabulaire(contenu: string): Vocabulaire {
   const morceaux = new Map<string, { id: number; score: number }>();
   let longueurMax = 0;
   let scoreMin = 0;
-  contenu.split('\n').forEach((ligne, id) => {
+  contenu.split(/\r?\n/).forEach((ligne, id) => {
     const tab = ligne.indexOf('\t');
     if (tab < 0) return;
     const score = Number(ligne.slice(0, tab));
