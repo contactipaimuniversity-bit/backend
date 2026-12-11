@@ -322,6 +322,8 @@ export class AssistantService {
   // pas. Les mots exacts départagent les questions de sens voisin ; une
   // période citée (« en novembre ») fait préférer une question qui en accepte.
   private async parLeSens(acteur: Acteur, texte: string) {
+    // Modèle pas encore chargé (ou désactivé) : la recherche par mots, sans rien lire.
+    if (!this.vecteurs.pret) return null;
     // Une période citée oriente vers les questions qui en acceptent une
     // (formulées « sur une période ») plutôt que vers « ce mois-ci ».
     const periode = lirePeriodeTexte(texte, jourLocal(new Date()));
