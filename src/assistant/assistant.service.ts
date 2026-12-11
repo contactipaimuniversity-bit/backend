@@ -248,6 +248,35 @@ export class AssistantService {
     return valeur;
   }
 
+  // « Cite-les », « lesquels ? » juste après un chiffre : la question qui
+  // donne les noms derrière ce chiffre, sans modèle de langage.
+  private detailDemande(acteur: Acteur, texte: string, suite: Suite | null) {
+    if (!suite || texte.length > 60) return null;
+    const phrase = ` ${normaliser(texte)} `;
+    if (
+      !/ (cite|citer|cites|liste|lister|listes|donne|donner|montre|affiche|nomme|nommer|detaille|detail|lesquels|lesquelles|lesquel) | qui sont | leurs? noms? | quels? sont /.test(
+        phrase,
+      )
+    )
+      return null;
+    const precedente = CATALOGUE.find((question) =>
+      suite.traitement.includes(`« ${question.question} »`),
+    );
+    const details = (precedente?.details ?? [])
+      .map((id) => CATALOGUE.find((question) => question.id === id))
+      .filter(
+        (question): question is Question =>
+          Boolean(question) && peutPoser(acteur, question!),
+      );
+    if (!details.length) return null;
+    return {
+      retenue: details[0],
+      refusee: undefined,
+      periode: null,
+      proches: details,
+    };
+  }
+
   // La question au sens le plus proche, quand le modèle de langage ne répond
   // pas. Les mots exacts départagent les questions de sens voisin ; une
   // période citée (« en novembre ») fait préférer une question qui en accepte.
@@ -353,7 +382,10 @@ export class AssistantService {
       });
     }
     // Sans modèle de langage : la recherche par le sens (embeddings locaux).
-    const sens = choix ? null : await this.parLeSens(acteur, texte);
+    const sens = choix
+      ? null
+      : (this.detailDemande(acteur, texte, suite) ??
+        (await this.parLeSens(acteur, texte)));
     const source = choix ? 'modele' : sens ? 'sens' : 'recherche';
     const proches = rechercher(
       comprise === texte ? texte : `${texte} ${comprise}`,

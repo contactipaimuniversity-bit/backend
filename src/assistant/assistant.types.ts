@@ -96,6 +96,8 @@ export type Question = {
   parametre?: { type: TypeParametre; libelle: string; facultatif?: boolean };
   // La question accepte une période citée dans la demande.
   periode?: boolean;
+  // Les questions qui citent les noms derrière ce chiffre : « cite-les » y mène.
+  details?: string[];
   // L'écran où retrouver le détail, avec les droits qui l'ouvrent.
   ecran?: { libelle: string; chemin: string };
   repondre: (contexte: Contexte) => Promise<Reponse>;

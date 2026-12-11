@@ -1104,6 +1104,7 @@ const inscriptions: Question[] = [
     ],
     droits: ['view:people', 'view:enrollments'],
     ecran: { libelle: "Fiches d'accès", chemin: '/acces-etudiants' },
+    details: ['acces-non-actives', 'inscrits-sans-acces'],
     async repondre({ prisma }) {
       const [comptes, actives, desactives] = await Promise.all([
         prisma.compteEtudiant.count(),

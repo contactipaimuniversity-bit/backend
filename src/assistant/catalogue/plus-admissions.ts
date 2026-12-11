@@ -1345,6 +1345,97 @@ const inscriptions: Question[] = [
     },
   },
   {
+    id: 'inscrits-sans-acces',
+    domaine: 'Inscriptions',
+    question:
+      'Quels inscrits n’ont pas encore reçu leur code d’accès à l’espace étudiant ?',
+    motsCles: [
+      'code d’accès',
+      'accès',
+      'espace étudiant',
+      'application',
+      'pas reçu',
+      'pas encore reçu',
+      'sans code',
+      'sans accès',
+      'aucun accès',
+      'fiche d’accès',
+      'code',
+    ],
+    droits: ['view:people', 'view:enrollments'],
+    ecran: { libelle: "Fiches d'accès", chemin: '/acces-etudiants' },
+    async repondre(contexte) {
+      const { lignes } = await inscritsAnnee(contexte, {
+        personne: { compteEtudiant: { is: null } },
+      });
+      // Le code d'accès s'appuie sur le matricule : sans lui, il ne peut pas être créé.
+      const sansMatricule = lignes.filter(
+        (ligne) => !ligne.personne.matricule,
+      ).length;
+      return {
+        texte: lignes.length
+          ? `${pluriel(lignes.length, 'inscrit n’a', 'inscrits n’ont')} pas encore reçu de code d’accès${sansMatricule ? `, dont ${nb(sansMatricule)} sans matricule (le code ne peut pas encore être créé)` : ''}.`
+          : 'Tous les inscrits ont reçu leur code d’accès.',
+        liste: liste(
+          ['Étudiant', 'Classe', 'Matricule'],
+          lignes.map((ligne) => [
+            nom(ligne.personne),
+            ligne.classe ? nomClasse(ligne.classe) : 'Sans classe',
+            ligne.personne.matricule ?? 'Pas de matricule',
+          ]),
+        ),
+      };
+    },
+  },
+  {
+    id: 'acces-non-actives',
+    domaine: 'Inscriptions',
+    question:
+      'Quels codes d’accès remis n’ont pas encore été activés par les étudiants ?',
+    motsCles: [
+      'code remis',
+      'pas activé',
+      'non activé',
+      'activation',
+      'espace étudiant',
+      'code d’accès',
+      'code expiré',
+    ],
+    droits: ['view:people', 'view:enrollments'],
+    ecran: { libelle: "Fiches d'accès", chemin: '/acces-etudiants' },
+    async repondre(contexte) {
+      const comptes = await contexte.prisma.compteEtudiant.findMany({
+        where: { activeLe: null, desactiveLe: null },
+        select: {
+          codeCreeLe: true,
+          codeExpireLe: true,
+          personne: { select: { nom: true, prenom: true, matricule: true } },
+        },
+        orderBy: { personne: { nom: 'asc' } },
+      });
+      const expires = comptes.filter(
+        (compte) =>
+          compte.codeExpireLe && compte.codeExpireLe < contexte.maintenant,
+      ).length;
+      return {
+        texte: comptes.length
+          ? `${pluriel(comptes.length, 'étudiant a', 'étudiants ont')} un code d’accès sans avoir encore activé leur espace${expires ? `, dont ${nb(expires)} au code expiré (à renouveler depuis les fiches d’accès)` : ''}.`
+          : 'Tous les codes remis ont été activés.',
+        liste: liste(
+          ['Étudiant', 'Matricule', 'Code remis le', 'Code'],
+          comptes.map((compte) => [
+            nom(compte.personne),
+            compte.personne.matricule ?? '—',
+            compte.codeCreeLe ? date(compte.codeCreeLe) : '—',
+            compte.codeExpireLe && compte.codeExpireLe < contexte.maintenant
+              ? 'Expiré'
+              : 'Valable',
+          ]),
+        ),
+      };
+    },
+  },
+  {
     id: 'inscrits-sans-naissance',
     domaine: 'Inscriptions',
     question:
