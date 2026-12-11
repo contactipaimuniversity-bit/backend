@@ -29,7 +29,9 @@ import {
   reponseSansNom,
   septDerniersJours,
   somme,
+  MOIS,
 } from '../assistant.outils';
+import { normaliser } from '../assistant.rules';
 import type { Contexte, Question, Reponse } from '../assistant.types';
 
 // Caisse et paiements, scolarité, dépenses et budget, comptabilité.
@@ -955,6 +957,119 @@ const scolarite: Question[] = [
       return {
         texte: `${nom(personne)} doit encore ${montant(total)}.`,
         liste: liste(['Année', 'Obligation', 'Date limite', 'Reste'], lignes),
+      };
+    },
+  },
+  {
+    id: 'mois-paye-etudiant',
+    domaine: 'Scolarité',
+    question: 'Un étudiant a-t-il payé son mois de scolarité ?',
+    motsCles: [
+      'a payé',
+      'a-t-il payé',
+      'a-t-elle payé',
+      'déjà payé',
+      'son mois',
+      'mensualité',
+      'mois de',
+      'est à jour',
+      'scolarité',
+    ],
+    droits: [...PAIEMENTS, 'view:tuition-adjustments'],
+    parametre: { type: 'nom', libelle: 'Nom ou matricule de l’étudiant' },
+    periode: true,
+    ecran: { libelle: 'Paiements', chemin: '/paiements' },
+    async repondre(contexte) {
+      const trouvees = await personnesTrouvees(contexte);
+      if (!trouvees) return reponseSansNom;
+      if (!trouvees.length) return aucunResultat(contexte.parametre ?? '');
+      if (trouvees.length > 1) return plusieursResultats(trouvees);
+      const personne = trouvees[0];
+      const inscriptions = await contexte.prisma.inscription.findMany({
+        where: { personneId: personne.id, statut: { not: 'ABANDONNEE' } },
+        select: { id: true, anneeScolaire: true },
+        orderBy: { anneeScolaire: 'desc' },
+      });
+      const situations = new Map(
+        (await contexte.situations()).map((item) => [item.inscriptionId, item]),
+      );
+      const mois = inscriptions.flatMap((inscription) =>
+        (situations.get(inscription.id)?.lignes ?? [])
+          .filter((ligne) => ligne.type === 'MENSUALITE')
+          .map((ligne) => ({ ...ligne, annee: inscription.anneeScolaire })),
+      );
+      if (!mois.length)
+        return {
+          texte: `${nom(personne)} n’a pas encore d’échéancier de scolarité : aucun mois n’est attendu.`,
+        };
+      const etat = (ligne: (typeof mois)[number]) =>
+        ligne.reste <= 0
+          ? 'Payé'
+          : ligne.paye > 0
+            ? `Partiel (reste ${montant(ligne.reste)})`
+            : ligne.dateLimite && ligne.dateLimite < contexte.maintenant
+              ? 'Non payé, en retard'
+              : 'Non payé';
+      // Le mois demandé (« novembre ») : celui de la période citée.
+      let cible: (typeof mois)[number] | undefined;
+      if (contexte.periode) {
+        const milieu = new Date(contexte.periode.gte.getTime() + 12 * 3600_000);
+        const libelleMois = `${MOIS[milieu.getUTCMonth() + 1]} ${milieu.getUTCFullYear()}`;
+        // Sans année dite (« janvier »), le mois du même nom dans l'échéancier.
+        cible =
+          mois.find(
+            (ligne) => normaliser(ligne.libelle) === normaliser(libelleMois),
+          ) ??
+          mois.find((ligne) =>
+            normaliser(ligne.libelle).startsWith(
+              normaliser(MOIS[milieu.getUTCMonth() + 1]),
+            ),
+          );
+        if (!cible)
+          return {
+            texte: `${nom(personne)} n’a pas de mensualité « ${libelleMois} » dans son échéancier.`,
+            liste: liste(
+              ['Mois', 'Date limite', 'Montant', 'État'],
+              mois.map((ligne) => [
+                ligne.libelle,
+                ligne.dateLimite ? date(ligne.dateLimite) : '—',
+                montant(ligne.montant),
+                etat(ligne),
+              ]),
+            ),
+          };
+      }
+      const payes = mois.filter((ligne) => ligne.reste <= 0).length;
+      const texte = cible
+        ? cible.reste <= 0
+          ? `Oui : ${nom(personne)} a payé ${cible.libelle} (${montant(cible.montant)}).`
+          : cible.paye > 0
+            ? `En partie : ${nom(personne)} a versé ${montant(cible.paye)} sur ${montant(cible.montant)} pour ${cible.libelle}, il reste ${montant(cible.reste)}${cible.dateLimite ? ` (date limite ${date(cible.dateLimite)})` : ''}.`
+            : `Non : ${nom(personne)} n’a pas encore payé ${cible.libelle} (${montant(cible.montant)}${cible.dateLimite ? `, date limite ${date(cible.dateLimite)}${cible.dateLimite < contexte.maintenant ? ', dépassée' : ''}` : ''}).`
+        : `${nom(personne)} a payé ${pluriel(payes, 'mois')} sur ${nb(mois.length)}.`;
+      return {
+        texte,
+        chiffres: [
+          {
+            libelle: 'Mois payés',
+            valeur: `${nb(payes)} / ${nb(mois.length)}`,
+          },
+          {
+            libelle: 'Reste sur les mensualités',
+            valeur: montant(
+              mois.reduce((total, ligne) => total + ligne.reste, 0),
+            ),
+          },
+        ],
+        liste: liste(
+          ['Mois', 'Date limite', 'Montant', 'État'],
+          mois.map((ligne) => [
+            ligne === cible ? `▶ ${ligne.libelle}` : ligne.libelle,
+            ligne.dateLimite ? date(ligne.dateLimite) : '—',
+            montant(ligne.montant),
+            etat(ligne),
+          ]),
+        ),
       };
     },
   },

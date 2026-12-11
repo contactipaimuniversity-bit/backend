@@ -248,6 +248,46 @@ export class AssistantService {
     return valeur;
   }
 
+  // Sans modèle de langage : les mots de la demande qui sont le nom ou le
+  // prénom d'une personne enregistrée (« Ngolo Elise a-t-elle payé… »).
+  private async nomDansTexte(texte: string): Promise<string | null> {
+    const mots = [
+      ...new Set(
+        normaliser(texte)
+          .split(' ')
+          .filter((mot) => mot.length >= 3),
+      ),
+    ].slice(0, 12);
+    if (!mots.length) return null;
+    const personnes = await this.prisma.personne.findMany({
+      where: {
+        OR: mots.flatMap((mot) => [
+          { nom: { equals: mot, mode: 'insensitive' as const } },
+          mot.length >= 4
+            ? { prenom: { startsWith: mot, mode: 'insensitive' as const } }
+            : { prenom: { equals: mot, mode: 'insensitive' as const } },
+        ]),
+      },
+      select: { nom: true, prenom: true },
+      take: 60,
+    });
+    // La personne qui reprend le plus de mots de la demande ; seuls ses mots servent.
+    let meilleurs: string[] = [];
+    for (const personne of personnes) {
+      const siens = [
+        ...normaliser(personne.nom).split(' '),
+        ...normaliser(personne.prenom).split(' '),
+      ];
+      const repris = mots.filter((mot) =>
+        siens.some(
+          (sien) => sien === mot || (mot.length >= 4 && sien.startsWith(mot)),
+        ),
+      );
+      if (repris.length > meilleurs.length) meilleurs = repris;
+    }
+    return meilleurs.length ? meilleurs.join(' ') : null;
+  }
+
   // « Cite-les », « lesquels ? » juste après un chiffre : la question qui
   // donne les noms derrière ce chiffre, sans modèle de langage.
   private detailDemande(acteur: Acteur, texte: string, suite: Suite | null) {
@@ -273,6 +313,7 @@ export class AssistantService {
       retenue: details[0],
       refusee: undefined,
       periode: null,
+      nom: null,
       proches: details,
     };
   }
@@ -284,8 +325,18 @@ export class AssistantService {
     // Une période citée oriente vers les questions qui en acceptent une
     // (formulées « sur une période ») plutôt que vers « ce mois-ci ».
     const periode = lirePeriodeTexte(texte, jourLocal(new Date()));
+    // Un nom propre éloigne la demande de toutes les questions : il est mis de
+    // côté (il servira de paramètre) et remplacé par « l'étudiant ».
+    const nom = await this.nomDansTexte(texte);
+    const sansNom = nom
+      ? texte
+          .split(/\s+/)
+          .filter((mot) => !nom.split(' ').includes(normaliser(mot)))
+          .join(' ')
+          .replace(/^/, "l'étudiant ")
+      : texte;
     const classees = await this.vecteurs.proches(
-      periode ? `${texte} sur une période` : texte,
+      periode ? `${sansNom} sur une période` : sansNom,
       CATALOGUE,
       12,
     );
@@ -322,6 +373,7 @@ export class AssistantService {
           ? meilleure.question
           : undefined,
       periode,
+      nom,
       proches: notees
         .filter(
           (item) =>
@@ -477,7 +529,9 @@ export class AssistantService {
     // classe, une filière ou un mois doit correspondre à l'un des choix permis.
     let parametre: string | null = null;
     const type = retenue.parametre?.type;
-    if (type === 'nom') parametre = choix?.parametre ?? null;
+    if (type === 'nom')
+      parametre =
+        choix?.parametre ?? sens?.nom ?? (await this.nomDansTexte(texte));
     else if (type)
       parametre = trouverOption(
         await this.options(acteur, retenue.id),
