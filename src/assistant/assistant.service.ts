@@ -37,6 +37,13 @@ import {
   type Reponse,
 } from './assistant.types';
 import { CATALOGUE } from './catalogue';
+import { lirePeriodeTexte } from './assistant.periode';
+import { RechercheVecteurs } from './assistant.vecteurs';
+
+// Similarité (cosinus) mesurée sur des demandes réelles et hors sujet : les
+// vraies questions dépassent 0,865, « bonjour » ou « une blague » restent dessous.
+const SEUIL_SENS_REPONSE = 0.865;
+const SEUIL_SENS_SUGGESTION = 0.85;
 
 export type Option = { valeur: string; libelle: string };
 
@@ -59,6 +66,7 @@ export class AssistantService {
     private readonly suivi: SuiviFinancesService,
     private readonly finances: FinancesService,
     private readonly modele: ModeleLangage,
+    private readonly vecteurs: RechercheVecteurs,
   ) {}
 
   catalogue(acteur: Acteur) {
@@ -240,6 +248,61 @@ export class AssistantService {
     return valeur;
   }
 
+  // La question au sens le plus proche, quand le modèle de langage ne répond
+  // pas. Les mots exacts départagent les questions de sens voisin ; une
+  // période citée (« en novembre ») fait préférer une question qui en accepte.
+  private async parLeSens(acteur: Acteur, texte: string) {
+    // Une période citée oriente vers les questions qui en acceptent une
+    // (formulées « sur une période ») plutôt que vers « ce mois-ci ».
+    const periode = lirePeriodeTexte(texte, jourLocal(new Date()));
+    const classees = await this.vecteurs.proches(
+      periode ? `${texte} sur une période` : texte,
+      CATALOGUE,
+      12,
+    );
+    if (!classees?.length) return null;
+    const mots = new Map(
+      rechercher(texte, CATALOGUE, 60).map((item) => [
+        item.question.id,
+        item.score,
+      ]),
+    );
+    const notees = classees
+      .map((item) => ({
+        ...item,
+        note: item.score + 0.004 * Math.min(mots.get(item.question.id) ?? 0, 8),
+      }))
+      .sort((premier, second) => second.note - premier.note);
+    let meilleure = notees[0];
+    if (periode && !meilleure.question.periode)
+      meilleure =
+        notees
+          .slice(0, 6)
+          .find(
+            (item) =>
+              item.question.periode && item.note >= meilleure.note - 0.02,
+          ) ?? meilleure;
+    const assezProche = meilleure.score >= SEUIL_SENS_REPONSE;
+    return {
+      retenue:
+        assezProche && peutPoser(acteur, meilleure.question)
+          ? meilleure.question
+          : undefined,
+      refusee:
+        assezProche && !peutPoser(acteur, meilleure.question)
+          ? meilleure.question
+          : undefined,
+      periode,
+      proches: notees
+        .filter(
+          (item) =>
+            item.score >= SEUIL_SENS_SUGGESTION &&
+            peutPoser(acteur, item.question),
+        )
+        .map((item) => item.question),
+    };
+  }
+
   // Une demande écrite librement : le modèle la comprend (fautes, mots du
   // quotidien, suite de l'échange) et la traduit en une question du catalogue
   // ou en critères de recherche ; le serveur vérifie les droits et calcule.
@@ -289,7 +352,9 @@ export class AssistantService {
         echeance,
       });
     }
-    const source = choix ? 'modele' : 'recherche';
+    // Sans modèle de langage : la recherche par le sens (embeddings locaux).
+    const sens = choix ? null : await this.parLeSens(acteur, texte);
+    const source = choix ? 'modele' : sens ? 'sens' : 'recherche';
     const proches = rechercher(
       comprise === texte ? texte : `${texte} ${comprise}`,
       visibles,
@@ -333,6 +398,9 @@ export class AssistantService {
       const choisie = CATALOGUE.find((question) => question.id === choix.id);
       if (choisie && peutPoser(acteur, choisie)) retenue = choisie;
       else refusee = choisie;
+    } else if (sens) {
+      retenue = sens.retenue;
+      refusee = sens.refusee;
     } else {
       // Sans modèle : une question interdite qui correspond mieux que toute
       // question permise signale, elle aussi, un domaine fermé.
@@ -349,8 +417,8 @@ export class AssistantService {
       )
         retenue = proches[0].question;
     }
-    const suggestions = proches
-      .map((trouvaille) => fiche(trouvaille.question))
+    const suggestions = (sens?.proches ?? proches.map((item) => item.question))
+      .map((question) => fiche(question))
       .filter((item) => item.id !== retenue?.id)
       .slice(0, 5);
 
@@ -397,7 +465,7 @@ export class AssistantService {
       acteur,
       retenue.id,
       parametre,
-      choix?.periode ?? null,
+      choix?.periode ?? sens?.periode ?? null,
       echeance,
     );
     return {

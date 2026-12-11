@@ -290,6 +290,8 @@ describe('service de l’assistant', () => {
       {} as never,
       {} as never,
       modele as never,
+      // Sans modèle d'embeddings : la recherche par mots, comme avant.
+      { proches: () => Promise.resolve(null) } as never,
     );
 
   it('refuse poliment, côté serveur, une question hors des droits sans rien lire', async () => {

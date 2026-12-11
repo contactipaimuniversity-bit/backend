@@ -6,6 +6,7 @@ import { SuiviFinancesService } from '../rapports/suivi-finances.service';
 import { AssistantController } from './assistant.controller';
 import { ModeleLangage } from './assistant.modele';
 import { AssistantService } from './assistant.service';
+import { RechercheVecteurs } from './assistant.vecteurs';
 
 @Module({
   imports: [AuthModule],
@@ -13,6 +14,7 @@ import { AssistantService } from './assistant.service';
   providers: [
     AssistantService,
     ModeleLangage,
+    RechercheVecteurs,
     SuiviFinancesService,
     FinancesService,
     ComptabiliteService,
