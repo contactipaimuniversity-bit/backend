@@ -24,6 +24,7 @@ import { DepensesModule } from './depenses/depenses.module';
 import { ImpressionsModule } from './impressions/impressions.module';
 import { AcademiqueModule } from './academique/academique.module';
 import { RhModule } from './rh/rh.module';
+import { EnseignantModule } from './enseignant/enseignant.module';
 import { ComptabiliteModule } from './comptabilite/comptabilite.module';
 import { DocumentsModule } from './documents/documents.module';
 import { SauvegardesModule } from './sauvegardes/sauvegardes.module';
@@ -61,6 +62,7 @@ import { AssistantModule } from './assistant/assistant.module';
     ImpressionsModule,
     AcademiqueModule,
     RhModule,
+    EnseignantModule,
     ComptabiliteModule,
     DocumentsModule,
     SauvegardesModule,

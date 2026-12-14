@@ -32,5 +32,7 @@ import { TableauAcademiqueService } from './tableau.service';
     // Les réinscriptions passent par le circuit normal d'inscription.
     InscriptionsService,
   ],
+  // L'application des enseignants déclare ses séances par le même circuit.
+  exports: [ScolariteService],
 })
 export class AcademiqueModule {}

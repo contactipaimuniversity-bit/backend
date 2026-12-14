@@ -1,3 +1,5 @@
+import { CartesPersonnelController } from './cartes-personnel.controller';
+import { CartesPersonnelService } from './cartes-personnel.service';
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { PaieService } from './paie.service';
@@ -8,7 +10,12 @@ import { RhService } from './rh.service';
 
 @Module({
   imports: [AuthModule],
-  controllers: [RhController, PaieController, PointageController],
-  providers: [RhService, PaieService, PointageService],
+  controllers: [
+    RhController,
+    PaieController,
+    PointageController,
+    CartesPersonnelController,
+  ],
+  providers: [RhService, PaieService, PointageService, CartesPersonnelService],
 })
 export class RhModule {}

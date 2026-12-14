@@ -1387,6 +1387,7 @@ model Employe {
   cours         Cours[]
   seances       SeanceCours[]
   pointages     PointagePersonnel[]
+  cartes        CarteEmploye[]
   absencesCours AbsenceEnseignant[]
 
   @@map("employes")
@@ -1717,6 +1718,25 @@ model CarteEtudiant {
 
   @@index([inscriptionId])
   @@map("cartes_etudiant")
+}
+
+// Carte professionnelle d'un employé (enseignant ou personnel). Comme la carte
+// d'étudiant, son QR code ne porte qu'un jeton tiré au hasard ; scannée par
+// l'administration, elle pointe l'arrivée et le départ.
+model CarteEmploye {
+  id                 String    @id @default(uuid())
+  employeId          String
+  employe            Employe   @relation(fields: [employeId], references: [id], onDelete: Cascade)
+  jeton              String    @unique
+  active             Boolean   @default(true)
+  valableJusquau     DateTime
+  creeLe             DateTime  @default(now())
+  creeParNom         String
+  desactiveeLe       DateTime?
+  motifDesactivation String?
+
+  @@index([employeId])
+  @@map("cartes_employe")
 }
 
 // Accès d'un étudiant à son espace (application mobile). L'administration

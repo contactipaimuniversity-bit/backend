@@ -21,6 +21,7 @@
     "prisma:seed": "prisma db seed",
     "test:depenses": "node test/run-e2e.js depenses",
     "test:gestion": "node test/run-e2e.js gestion",
+    "test:cartes": "node test/run-e2e.js cartes",
     "test:metier": "node test/run-e2e.js depenses gestion",
     "sauvegarde:creer": "ts-node src/sauvegardes/cli.ts creer",
     "sauvegarde:tester": "ts-node src/sauvegardes/cli.ts tester",

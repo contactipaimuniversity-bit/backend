@@ -7,6 +7,6 @@
     "declaration": false,
     "sourceMap": false
   },
-  "include": ["../src/**/*.ts", "../generated/**/*.ts", "./depenses.e2e-spec.ts", "./gestion.e2e-spec.ts"],
+  "include": ["../src/**/*.ts", "../generated/**/*.ts", "./depenses.e2e-spec.ts", "./gestion.e2e-spec.ts", "./cartes.e2e-spec.ts"],
   "exclude": ["../src/**/*.spec.ts"]
 }

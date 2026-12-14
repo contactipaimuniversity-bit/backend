@@ -270,6 +270,9 @@ export function requiredPermissionForRequest(
     return isRead
       ? ['view:deliberations', 'view:academics']
       : ['edit:deliberations'];
+  // Pointage par scan d'une carte professionnelle : accueil, RH ou scolarité.
+  if (normalizedPath === '/rh/pointage/scan')
+    return ['edit:hr', 'edit:teaching'];
   // L'émargement des enseignants se tient à la scolarité comme à la RH.
   if (sous('/rh/pointage/enseignants'))
     return isRead

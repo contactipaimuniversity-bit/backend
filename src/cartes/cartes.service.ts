@@ -14,14 +14,14 @@ export const PREFIXE_CARTE = 'IPAIM:C1:';
 const FORMAT_CARTE = /^IPAIM:C1:[A-Z2-7]{24}$/;
 const BASE32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
-function nouveauJeton(): string {
+export function nouveauJeton(prefixe = PREFIXE_CARTE): string {
   const octets = randomBytes(15);
   let bits = '';
   for (const octet of octets) bits += octet.toString(2).padStart(8, '0');
   let jeton = '';
   for (let index = 0; index < bits.length; index += 5)
     jeton += BASE32[Number.parseInt(bits.slice(index, index + 5), 2)];
-  return `${PREFIXE_CARTE}${jeton}`;
+  return `${prefixe}${jeton}`;
 }
 
 const PERSONNE = {
@@ -141,6 +141,7 @@ export class CartesService {
         carteId: carte.id,
         jeton: carte.jeton,
         valableJusquau: carte.valableJusquau,
+        creeLe: carte.creeLe,
         inscriptionId: inscription.id,
         personne: inscription.personne,
         annee:
