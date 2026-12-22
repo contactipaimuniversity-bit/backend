@@ -6,6 +6,11 @@ import {
 } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
 import type { Acteur } from '../common/acteur';
+import {
+  attribuerMatricules,
+  ceQuiManqueAuMatricule,
+  FRAIS_INSCRIPTION,
+} from '../inscriptions/matricules';
 import { PrismaService } from '../prisma/prisma.service';
 
 // Le QR code d'une carte : un préfixe propre à l'IPAIM et un jeton de 24
@@ -72,6 +77,9 @@ export class CartesService {
 
   // Éditer les cartes d'une ou plusieurs inscriptions. Une carte encore valable
   // est réimprimée telle quelle ; « renouveler » la remplace (carte perdue).
+  // Un étudiant sans matricule (ou dont l'inscription est abandonnée) n'en a
+  // pas : les autres ont la leur, et « sansCarte » dit pour chacun ce qui manque.
+  // Si personne ne peut en avoir, c'est un refus qui le dit.
   async generer(
     body: { inscriptionIds?: unknown; renouveler?: unknown },
     acteur: Acteur,
@@ -84,30 +92,43 @@ export class CartesService {
         'Indiquez entre 1 et 200 inscriptions pour lesquelles éditer une carte',
       );
     const renouveler = body.renouveler === true;
+    // Un étudiant qui remplit désormais les conditions (frais soldés, filière
+    // rattachée) reçoit son matricule tout de suite, donc sa carte.
+    await attribuerMatricules(this.prisma, ids);
     const inscriptions = await this.prisma.inscription.findMany({
       where: { id: { in: ids } },
-      include: INSCRIPTION,
+      include: { ...INSCRIPTION, elementsDossier: FRAIS_INSCRIPTION },
     });
     if (inscriptions.length !== ids.length)
       throw new NotFoundException('Inscription introuvable');
-    const sansMatricule = inscriptions.filter(
-      (item) => !item.personne.matricule,
+    const sansCarte = inscriptions.flatMap((item) => {
+      const raison =
+        item.statut === 'ABANDONNEE'
+          ? 'inscription abandonnée'
+          : item.personne.matricule
+            ? null
+            : `pas encore de matricule : ${ceQuiManqueAuMatricule(item).join(', et ') || 'à attribuer'}`;
+      return raison
+        ? [
+            {
+              inscriptionId: item.id,
+              nom: `${item.personne.prenom} ${item.personne.nom}`,
+              raison,
+            },
+          ]
+        : [];
+    });
+    const aEditer = inscriptions.filter(
+      (item) => !sansCarte.some((sans) => sans.inscriptionId === item.id),
     );
-    if (sansMatricule.length)
+    if (!aEditer.length)
       throw new ConflictException(
-        `Pas encore de matricule pour ${sansMatricule.map((item) => `${item.personne.prenom} ${item.personne.nom}`).join(', ')} : le matricule est attribué dès que les frais d'inscription sont payés`,
-      );
-    const abandons = inscriptions.filter(
-      (item) => item.statut === 'ABANDONNEE',
-    );
-    if (abandons.length)
-      throw new ConflictException(
-        `Inscription abandonnée : pas de carte pour ${abandons.map((item) => `${item.personne.prenom} ${item.personne.nom}`).join(', ')}`,
+        `Pas de carte pour ${sansCarte.map((sans) => `${sans.nom} (${sans.raison})`).join(' ; ')}`,
       );
 
     const maintenant = new Date();
     const cartes: Array<Record<string, unknown>> = [];
-    for (const inscription of inscriptions) {
+    for (const inscription of aEditer) {
       const valableJusquau = await this.validite(
         inscription.anneeScolaire,
         inscription.classe?.anneeAcademique.dateFin,
@@ -152,7 +173,10 @@ export class CartesService {
         niveau: inscription.classe?.niveau ?? inscription.niveau,
       });
     }
-    return cartes;
+    return {
+      cartes,
+      sansCarte: sansCarte.map(({ nom, raison }) => ({ nom, raison })),
+    };
   }
 
   // Ce qu'affiche le contrôle quand on scanne une carte. Un code étranger est

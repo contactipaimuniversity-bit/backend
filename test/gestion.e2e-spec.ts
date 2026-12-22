@@ -2768,14 +2768,16 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
             typePaiement: 'FRAIS_INSCRIPTION',
           })
           .expect(201);
-    const cartes = (await editer([ids.a, ids.b]).expect(201)).body as Body[];
+    const cartes = (await editer([ids.a, ids.b]).expect(201)).body
+      .cartes as Body[];
     expect(cartes).toHaveLength(2);
     const carteA = cartes.find((item) => item.inscriptionId === ids.a)!;
     expect(carteA.jeton).toMatch(/^IPAIM:C1:[A-Z2-7]{24}$/);
     expect(carteA.personne.matricule).toMatch(/^\d{2}INFO000\d$/);
     expect(carteA.annee).toBe(libelleAnnee);
     // Réimprimer ne change pas la carte ; le QR code reste le même.
-    const reimprimee = (await editer([ids.a]).expect(201)).body as Body[];
+    const reimprimee = (await editer([ids.a]).expect(201)).body
+      .cartes as Body[];
     expect(reimprimee[0].jeton).toBe(carteA.jeton);
 
     // L'agent d'accueil scanne, mais n'édite ni ne consulte les cartes.
@@ -2800,7 +2802,7 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
 
     // Carte perdue : la nouvelle remplace l'ancienne, qui ne vaut plus rien.
     const nouvelle = (
-      (await editer([ids.a], true).expect(201)).body as Body[]
+      (await editer([ids.a], true).expect(201)).body.cartes as Body[]
     )[0];
     expect(nouvelle.jeton).not.toBe(carteA.jeton);
     expect((await scan(carteA.jeton).expect(200)).body.verdict).toBe(
@@ -2841,7 +2843,62 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
       })
       .expect(201);
     const refus = await editer([sansClasse.body.id]).expect(409);
-    expect(refus.body.message).toMatch(/matricule/);
+    expect(refus.body.message).toMatch(/pas encore de matricule/);
+    expect(refus.body.message).toMatch(/frais d'inscription/);
+    // Dans une liste, les autres ont leur carte ; l'absent est nommé, avec ce qui manque.
+    const partiel = (await editer([ids.a, sansClasse.body.id]).expect(201))
+      .body as { cartes: Body[]; sansCarte: Body[] };
+    expect(partiel.cartes.map((item) => item.inscriptionId)).toEqual([ids.a]);
+    expect(partiel.sansCarte).toEqual([
+      {
+        nom: 'Etu Sanscarte',
+        raison: expect.stringMatching(/^pas encore de matricule : /),
+      },
+    ]);
+
+    // Filière saisie à la main, frais soldés : le matricule attend que la
+    // filière soit rattachée au référentiel, et vient avec le rattachement.
+    const libre = await api('scolarite')
+      .post('/inscriptions', {
+        nouvellePersonne: { nom: 'Librefiliere', prenom: 'Etu' },
+        anneeScolaire: libelleAnnee,
+        niveau: 'L1',
+        filiere: 'Informatique de test',
+      })
+      .expect(201);
+    expect(libre.body.filiereId).toBeNull();
+    const financeLibre = await api('scolarite').get(
+      `/inscriptions/${libre.body.id}/finance`,
+    );
+    const fraisLibre = (financeLibre.body.obligations as Body[]).filter(
+      (obligation) =>
+        obligation.categorie === 'FRAIS' && Number(obligation.resteAPayer) > 0,
+    );
+    expect(fraisLibre.length).toBeGreaterThan(0);
+    for (const obligation of fraisLibre)
+      await api('scolarite')
+        .post('/paiements', {
+          inscriptionId: libre.body.id,
+          elementDossierId: obligation.id,
+          montant: obligation.resteAPayer,
+          typePaiement: 'FRAIS_INSCRIPTION',
+        })
+        .expect(201);
+    const attente = await editer([libre.body.id]).expect(409);
+    expect(attente.body.message).toMatch(
+      /filière « Informatique de test » à rattacher au référentiel/,
+    );
+    expect(attente.body.message).not.toMatch(/reste/);
+    await api('scolarite')
+      .post('/academique/filieres/rapprochement', {
+        texte: 'Informatique de test',
+        filiereId: ids.filiere,
+      })
+      .expect(201);
+    const carteLibre = (
+      (await editer([libre.body.id]).expect(201)).body.cartes as Body[]
+    )[0];
+    expect(carteLibre.personne.matricule).toMatch(/^\d{2}INFO\d{4}$/);
   });
 
   it('fait valider la remise des encaissements par la chargée des finances', async () => {

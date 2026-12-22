@@ -556,10 +556,18 @@ export class StructureService {
       where: { id: texteRequis(body.filiereId, 'La filière', 1, 60) },
     });
     if (!filiere) throw new NotFoundException('Filière introuvable');
-    const resultat = await this.prisma.inscription.updateMany({
+    const concernees = await this.prisma.inscription.findMany({
       where: { filiere: texte, filiereId: null },
+      select: { id: true },
+    });
+    const ids = concernees.map((item) => item.id);
+    const resultat = await this.prisma.inscription.updateMany({
+      where: { id: { in: ids }, filiereId: null },
       data: { filiereId: filiere.id, filiere: filiere.nom },
     });
+    // Le code de la filière entre dans le matricule : ceux qui ont déjà payé
+    // leurs frais d'inscription le reçoivent maintenant.
+    await attribuerMatricules(this.prisma, ids);
     return { rapprochees: resultat.count, filiere: filiere.nom };
   }
 

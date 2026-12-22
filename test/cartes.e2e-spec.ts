@@ -219,7 +219,7 @@ suite('Cartes, pointage par scan et appel des enseignants (e2e)', () => {
       await api('scolarite')
         .post('/cartes', { inscriptionIds: [ids.a] })
         .expect(201)
-    ).body as Body[];
+    ).body.cartes as Body[];
     await api('rh')
       .post('/rh/pointage/scan', { code: etudiant[0].jeton })
       .expect(400);

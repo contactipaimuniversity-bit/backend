@@ -38,6 +38,61 @@ export function fraisInscriptionPayes(
 export const prefixeMatricule = (anneeScolaire: string) =>
   anneeScolaire.slice(2, 4);
 
+// Frais d'inscription d'un dossier, tels que la règle du matricule les compte.
+export const FRAIS_INSCRIPTION = {
+  where: {
+    montantAttendu: { not: null },
+    elementRequis: { categorie: 'FRAIS' },
+  },
+  select: {
+    montantAttendu: true,
+    paiements: { select: { montant: true } },
+  },
+} as const;
+
+const montantFr = (valeur: number) =>
+  `${valeur.toLocaleString('fr-FR', { maximumFractionDigits: 2 })} F`;
+
+/**
+ * Ce qui manque encore à une inscription pour recevoir son matricule, dit
+ * pour qu'on sache quoi faire : le reste des frais d'inscription à encaisser,
+ * ou une filière saisie à la main à rattacher au référentiel (le code de la
+ * filière entre dans le matricule).
+ */
+export function ceQuiManqueAuMatricule(inscription: {
+  filiereId: string | null;
+  filiere: string;
+  elementsDossier: Candidat['elementsDossier'];
+}) {
+  const manques: string[] = [];
+  const frais = inscription.elementsDossier;
+  if (!frais.length) manques.push("aucun frais d'inscription à son dossier");
+  else {
+    const reste = frais.reduce(
+      (total, element) =>
+        total +
+        Math.max(
+          0,
+          Number(element.montantAttendu) -
+            element.paiements.reduce(
+              (paye, paiement) => paye + Number(paiement.montant),
+              0,
+            ),
+        ),
+      0,
+    );
+    if (reste > RESTE_TOLERE)
+      manques.push(
+        `reste ${montantFr(reste)} de frais d'inscription à encaisser`,
+      );
+  }
+  if (!inscription.filiereId)
+    manques.push(
+      `filière « ${inscription.filiere} » à rattacher au référentiel dans Académique › Structure académique › Filières`,
+    );
+  return manques;
+}
+
 // Sans liste, tous les dossiers en attente de matricule sont examinés : les
 // étudiants qui avaient déjà payé avant cette règle reçoivent le leur aussi.
 export async function attribuerMatricules(
@@ -56,16 +111,7 @@ export async function attribuerMatricules(
       personneId: true,
       anneeScolaire: true,
       filiereRef: { select: { code: true } },
-      elementsDossier: {
-        where: {
-          montantAttendu: { not: null },
-          elementRequis: { categorie: 'FRAIS' },
-        },
-        select: {
-          montantAttendu: true,
-          paiements: { select: { montant: true } },
-        },
-      },
+      elementsDossier: FRAIS_INSCRIPTION,
     },
     orderBy: { dateInscription: 'asc' },
   });
