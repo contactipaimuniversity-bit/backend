@@ -115,6 +115,15 @@ describe('requiredPermissionForRequest', () => {
     expect(requiredPermissionForRequest('/auth/me', 'GET')).toBeNull();
   });
 
+  it('opens the online courses list to those who manage the website', () => {
+    expect(requiredPermissionForRequest('/formations', 'GET')).toEqual([
+      'view:website',
+    ]);
+    expect(requiredPermissionForRequest('/formations/id', 'PATCH')).toEqual([
+      'edit:website',
+    ]);
+  });
+
   it('requires a dedicated permission to cancel a payment', () => {
     expect(
       requiredPermissionForRequest('/paiements/123/annulation', 'POST'),

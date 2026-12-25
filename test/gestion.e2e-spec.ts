@@ -4852,6 +4852,95 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
     ).toBe(personneIds.length);
   });
 
+  it('laisse l’école choisir les formations en ligne de l’application étudiant', async () => {
+    const admin = api('admin');
+    const serveur = app.getHttpServer();
+    const titres = (liste: Body[]) => liste.map((item) => item.titre);
+    const cours = {
+      titre: 'Notions de base sur les réseaux',
+      organisme: 'Cisco',
+      remarque: '22 heures',
+      lien: 'www.netacad.com/fr/courses/networking-basics',
+    };
+    // Les six cours de départ ; sans le droit « Site internet », rien.
+    const { body: depart } = await admin.get('/formations').expect(200);
+    expect(depart).toHaveLength(6);
+    expect(depart[0].organisme).toBe('Microsoft');
+    await api('rh').get('/formations').expect(403);
+    await api('rh').post('/formations', cours).expect(403);
+
+    // Une adresse sans son début se complète ; la nouvelle vient à la fin.
+    const { body: ajoutee } = await admin
+      .post('/formations', cours)
+      .expect(201);
+    expect(ajoutee).toHaveLength(7);
+    expect(ajoutee[6]).toMatchObject({
+      ...cours,
+      lien: `https://${cours.lien}`,
+    });
+    const id = ajoutee[6].id as string;
+
+    // Ni deux fois le même cours, ni une adresse qui n'est pas une page internet.
+    const refus: Array<[Body, RegExp]> = [
+      [{}, /déjà dans la liste/],
+      [{ lien: 'javascript:alert(1)' }, /page internet/],
+      [{ lien: 'mon cours' }, /page internet/],
+      [{ lien: 'https://nom:secret@exemple.org/cours' }, /page internet/],
+      [{ lien: '' }, /À remplir : l'adresse du cours/],
+      [{ lien: 'exemple.org/autre', titre: ' ' }, /À remplir : le titre/],
+    ];
+    for (const [champs, message] of refus) {
+      const { body } = await admin
+        .post('/formations', { ...cours, ...champs })
+        .expect(400);
+      expect(body.message).toMatch(message);
+    }
+
+    // Corriger un mot garde le reste, et la place choisie déplace les autres.
+    const { body: rangee } = await admin
+      .patch(`/formations/${id}`, { remarque: '', place: 1 })
+      .expect(200);
+    expect(rangee[0]).toMatchObject({ id, titre: cours.titre, remarque: null });
+    expect(titres(rangee).slice(1)).toEqual(titres(depart));
+
+    // L'étudiant lit la même liste, dans le même ordre, et ne peut pas y toucher.
+    const { body: etudiants } = await admin
+      .get(`/etudiants?annee=${libelleAnnee}`)
+      .expect(200);
+    const etudiant = (etudiants.etudiants as Body[]).find(
+      (item) => item.matricule && item.acces !== 'ACTIF',
+    )!;
+    const { body: codes } = await admin
+      .post('/comptes-etudiants/codes', {
+        personneIds: [etudiant.personneId],
+        remplacerCodesEnCours: true,
+      })
+      .expect(200);
+    const { body: session } = await request(serveur)
+      .post('/etudiant/auth/activation')
+      .send({
+        matricule: etudiant.matricule,
+        code: codes.fiches[0].codeActivation,
+        motDePasse: 'mot-de-passe-essai',
+      })
+      .expect(200);
+    const jeton = `Bearer ${session.access_token}`;
+    const { body: vues } = await request(serveur)
+      .get('/etudiant/moi/formations')
+      .set('Authorization', jeton)
+      .expect(200);
+    expect(vues).toEqual(rangee);
+    await request(serveur).get('/etudiant/moi/formations').expect(401);
+    await request(serveur)
+      .delete(`/formations/${id}`)
+      .set('Authorization', jeton)
+      .expect(401);
+
+    const { body: reste } = await admin.delete(`/formations/${id}`).expect(200);
+    expect(titres(reste)).toEqual(titres(depart));
+    await admin.patch(`/formations/${id}`, { titre: 'Retirée' }).expect(404);
+  });
+
   it('répond aux questions posées avec les mots de tous les jours', async () => {
     const demander = async (question: string, user = 'admin') =>
       (

@@ -37,6 +37,7 @@ import { EspaceEtudiantModule } from './espace-etudiant/espace-etudiant.module';
 import { AnnoncesModule } from './annonces/annonces.module';
 import { EvaluationsPersonnelModule } from './evaluations-personnel/evaluations-personnel.module';
 import { VitrineModule } from './vitrine/vitrine.module';
+import { FormationsModule } from './formations/formations.module';
 import { AssistantModule } from './assistant/assistant.module';
 
 @Module({
@@ -72,6 +73,7 @@ import { AssistantModule } from './assistant/assistant.module';
     EspaceEtudiantModule,
     AnnoncesModule,
     VitrineModule,
+    FormationsModule,
     EvaluationsPersonnelModule,
     AssistantModule,
   ],

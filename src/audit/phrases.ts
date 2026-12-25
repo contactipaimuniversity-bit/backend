@@ -744,6 +744,9 @@ const REGLES: Record<Rubrique, Regle[]> = {
     ['POST', '/sauvegardes/:sauvegarde/test', 'Copie de sécurité vérifiée'],
     ['POST', '/suggestions', 'Idée envoyée'],
     ['PATCH', '/suggestions/:suggestion/lue', 'Idée lue'],
+    ['POST', '/formations', 'Formation des étudiants ajoutée'],
+    ['PATCH', '/formations/:formation', 'Formation des étudiants modifiée'],
+    ['DELETE', '/formations/:formation', 'Formation des étudiants retirée'],
     ['POST', '/vitrine/gestion/diapositives', 'Image du site ajoutée'],
     ['PATCH', '/vitrine/gestion/diapositives/:image', 'Image du site modifiée'],
     [

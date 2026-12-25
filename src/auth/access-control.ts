@@ -357,8 +357,8 @@ export function requiredPermissionForRequest(
     return ['edit:finance-settings'];
   }
 
-  // Carrousel de la vitrine publique.
-  if (sous('/vitrine/gestion'))
+  // Le site internet, et les cours en ligne montrés aux étudiants.
+  if (sous('/vitrine/gestion') || sous('/formations'))
     return [isRead ? 'view:website' : 'edit:website'];
 
   // Annonces aux étudiants.

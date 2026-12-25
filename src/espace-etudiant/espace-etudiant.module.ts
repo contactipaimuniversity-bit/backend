@@ -4,6 +4,7 @@ import { StructureService } from '../academique/structure.service';
 import { AnnoncesModule } from '../annonces/annonces.module';
 import { AuthModule } from '../auth/auth.module';
 import { CloudinaryService } from '../fichiers/cloudinary.service';
+import { FormationsModule } from '../formations/formations.module';
 import { InscriptionsService } from '../inscriptions/inscriptions.service';
 import {
   ComptesEtudiantsController,
@@ -16,7 +17,7 @@ import { EtudiantGuard } from './etudiant.guard';
 
 // Espace étudiant (application mobile installable).
 @Module({
-  imports: [AuthModule, AnnoncesModule],
+  imports: [AuthModule, AnnoncesModule, FormationsModule],
   controllers: [
     EtudiantAuthController,
     EtudiantController,

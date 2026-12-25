@@ -15,6 +15,7 @@ import type { AuthenticatedRequest } from '../auth/authenticated-request';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { NotificationsPushService } from '../annonces/notifications-push.service';
 import { acteurDe } from '../common/acteur';
+import { FormationsService } from '../formations/formations.service';
 import { EspaceEtudiantService } from './espace-etudiant.service';
 import { EtudiantGuard, type RequeteEtudiant } from './etudiant.guard';
 
@@ -56,6 +57,7 @@ export class EtudiantController {
   constructor(
     private readonly service: EspaceEtudiantService,
     private readonly push: NotificationsPushService,
+    private readonly formationsEnLigne: FormationsService,
   ) {}
 
   // Notifications push : l'adresse d'abonnement passe dans le corps, jamais dans l'URL.
@@ -121,6 +123,12 @@ export class EtudiantController {
   @Get('annonces')
   annonces(@Req() request: RequeteEtudiant) {
     return this.service.annoncesPour(request.etudiant.personneId);
+  }
+
+  // Les cours en ligne choisis par l'école : les mêmes pour tous.
+  @Get('formations')
+  formations() {
+    return this.formationsEnLigne.liste();
   }
 
   @Get('emploi-du-temps')
