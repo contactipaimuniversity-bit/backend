@@ -66,7 +66,7 @@ describe('PaiementsService.create', () => {
         montant: '20000.01',
         typePaiement: 'FRAIS_INSCRIPTION',
       }),
-    ).rejects.toThrow('depasse le montant restant');
+    ).rejects.toThrow("C'est trop");
     expect(createMock).not.toHaveBeenCalled();
   });
 
@@ -93,7 +93,7 @@ describe('PaiementsService.create', () => {
         typePaiement: 'FRAIS_INSCRIPTION',
         modePaiement: 'TROC',
       }),
-    ).rejects.toThrow('modePaiement');
+    ).rejects.toThrow("comment c'est payé");
     expect(createMock).not.toHaveBeenCalled();
   });
 
@@ -106,7 +106,7 @@ describe('PaiementsService.create', () => {
         montant: '100000000',
         typePaiement: 'FRAIS_INSCRIPTION',
       }),
-    ).rejects.toThrow('limite');
+    ).rejects.toThrow('trop grand');
   });
 });
 
@@ -178,7 +178,7 @@ describe('PaiementsService.annuler', () => {
 
     await expect(
       service.annuler('paiement-id', { motif: ' no ' }, 'Awa Koné'),
-    ).rejects.toThrow('motif');
+    ).rejects.toThrow('pourquoi vous annulez');
     expect(createMock).not.toHaveBeenCalled();
   });
 
@@ -202,7 +202,7 @@ describe('PaiementsService.annuler', () => {
 
     await expect(
       service.annuler('paiement-id', { motif: 'Erreur de saisie' }, 'Awa Koné'),
-    ).rejects.toThrow('Seul un encaissement');
+    ).rejects.toThrow('Seul un paiement reçu');
     expect(createMock).not.toHaveBeenCalled();
   });
 
@@ -214,7 +214,7 @@ describe('PaiementsService.annuler', () => {
 
     await expect(
       service.annuler('paiement-id', { motif: 'Erreur de saisie' }, 'Awa Koné'),
-    ).rejects.toThrow('reportée ou remboursée');
+    ).rejects.toThrow('déjà été rendue');
     expect(createMock).not.toHaveBeenCalled();
   });
 });

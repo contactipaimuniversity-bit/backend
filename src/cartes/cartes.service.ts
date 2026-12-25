@@ -70,7 +70,7 @@ export class CartesService {
     const seconde = anneeScolaire.match(/^\d{4}-(\d{4})$/)?.[1];
     if (!seconde)
       throw new BadRequestException(
-        `L'année scolaire « ${anneeScolaire} » ne permet pas de dater la validité de la carte`,
+        `L'année scolaire « ${anneeScolaire} » est mal écrite : elle doit ressembler à 2026-2027`,
       );
     return new Date(Date.UTC(Number(seconde), 8, 30, 22, 59, 59));
   }
@@ -89,7 +89,7 @@ export class CartesService {
       : [];
     if (!ids.length || ids.length > 200)
       throw new BadRequestException(
-        'Indiquez entre 1 et 200 inscriptions pour lesquelles éditer une carte',
+        'Choisissez au moins un étudiant, et 200 au plus à la fois',
       );
     const renouveler = body.renouveler === true;
     // Un étudiant qui remplit désormais les conditions (frais soldés, filière
@@ -100,11 +100,11 @@ export class CartesService {
       include: { ...INSCRIPTION, elementsDossier: FRAIS_INSCRIPTION },
     });
     if (inscriptions.length !== ids.length)
-      throw new NotFoundException('Inscription introuvable');
+      throw new NotFoundException("Cette inscription n'existe plus");
     const sansCarte = inscriptions.flatMap((item) => {
       const raison =
         item.statut === 'ABANDONNEE'
-          ? 'inscription abandonnée'
+          ? "a quitté l'école"
           : item.personne.matricule
             ? null
             : `pas encore de matricule : ${ceQuiManqueAuMatricule(item).join(', et ') || 'à attribuer'}`;
@@ -175,7 +175,7 @@ export class CartesService {
     }
     return {
       cartes,
-      sansCarte: sansCarte.map(({ nom, raison }) => ({ nom, raison })),
+      sansCarte,
     };
   }
 
@@ -185,7 +185,7 @@ export class CartesService {
     const code = (rawCode ?? '').trim().toUpperCase();
     if (!FORMAT_CARTE.test(code))
       throw new BadRequestException(
-        "Ce code n'est pas une carte d'étudiant IPAIM",
+        "Ce n'est pas une carte d'étudiant de l'école",
       );
     const carte = await this.prisma.carteEtudiant.findUnique({
       where: { jeton: code },
@@ -206,9 +206,7 @@ export class CartesService {
       },
     });
     if (!carte)
-      throw new NotFoundException(
-        'Carte inconnue : elle ne figure pas dans le registre des cartes IPAIM',
-      );
+      throw new NotFoundException("Cette carte n'est pas connue de l'école");
     const { inscription } = carte;
     const resteDu = inscription.elementsDossier.reduce((total, element) => {
       const paye = element.paiements.reduce(
@@ -251,7 +249,7 @@ export class CartesService {
   }
 
   async liste(inscriptionId: string | undefined) {
-    if (!inscriptionId) throw new BadRequestException("Indiquez l'inscription");
+    if (!inscriptionId) throw new BadRequestException("Choisissez l'étudiant");
     return this.prisma.carteEtudiant.findMany({
       where: { inscriptionId },
       select: {
@@ -271,14 +269,16 @@ export class CartesService {
   async desactiver(id: string, body: { motif?: unknown }) {
     const motif = typeof body.motif === 'string' ? body.motif.trim() : '';
     if (motif.length < 3)
-      throw new BadRequestException('Indiquez le motif de la désactivation');
+      throw new BadRequestException(
+        'Dites pourquoi cette carte ne doit plus marcher',
+      );
     const carte = await this.prisma.carteEtudiant.findUnique({
       where: { id },
       select: { active: true },
     });
-    if (!carte) throw new NotFoundException('Carte introuvable');
+    if (!carte) throw new NotFoundException("Cette carte n'existe plus");
     if (!carte.active)
-      throw new ConflictException('Cette carte est déjà désactivée');
+      throw new ConflictException('Cette carte ne marche déjà plus');
     return this.prisma.carteEtudiant.update({
       where: { id },
       data: {

@@ -13,6 +13,7 @@ import {
   parseDate,
   parseHeure,
   parseNombre,
+  parseNote,
   texteOptionnel,
   texteRequis,
 } from '../common/saisie';
@@ -49,6 +50,12 @@ const tirerCode = () =>
 const CONSERVATION_CODES_JOURS = 180;
 
 // Évaluations d'un cours et saisie des notes, jusqu'à leur verrouillage.
+// Dans l'ordre des noms, puis des prénoms.
+const parNom = (
+  a: { nom: string; prenom: string },
+  b: { nom: string; prenom: string },
+) => a.nom.localeCompare(b.nom, 'fr') || a.prenom.localeCompare(b.prenom, 'fr');
+
 @Injectable()
 export class EvaluationsService {
   constructor(
@@ -69,7 +76,7 @@ export class EvaluationsService {
     await this.structure.classeOuverte(cours.classeId);
     if (await this.semestreClos(cours.classeId, cours.matiere.ue.semestre))
       throw new ConflictException(
-        `La délibération du semestre ${cours.matiere.ue.semestre} est clôturée : les notes de cette matière sont définitives`,
+        `Les résultats du semestre ${cours.matiere.ue.semestre} sont validés : ces notes ne changent plus`,
       );
     return cours;
   }
@@ -175,7 +182,7 @@ export class EvaluationsService {
       });
       if (!examen)
         throw new ConflictException(
-          "Le rattrapage ne s'organise qu'après validation des notes de l'examen",
+          "Validez d'abord les notes de l'examen : on saura alors qui passe le rattrapage",
         );
     }
     const epreuve = {
@@ -194,7 +201,7 @@ export class EvaluationsService {
         coursId: cours.id,
         type,
         libelle: texteRequis(body.libelle, "L'intitulé", 2, 120),
-        bareme: parseNombre(body.bareme ?? 20, 'Le barème', 1, 100),
+        bareme: parseNombre(body.bareme ?? 20, 'La note la plus haute', 1, 100),
         ...planification,
         creeParNom: acteur.nom,
       },
@@ -228,13 +235,13 @@ export class EvaluationsService {
     if (vide(debut) && vide(fin)) return { heureDebut: null, heureFin: null };
     if (vide(debut) || vide(fin))
       throw new BadRequestException(
-        "Indiquez l'heure de début et l'heure de fin de l'épreuve",
+        "Mettez l'heure de début et l'heure de fin",
       );
     const heureDebut = parseHeure(debut, "L'heure de début");
     const heureFin = parseHeure(fin, "L'heure de fin");
     if (minutes(heureFin) <= minutes(heureDebut))
       throw new BadRequestException(
-        "L'heure de fin doit suivre l'heure de début",
+        "L'heure de fin doit être après l'heure de début",
       );
     return { heureDebut, heureFin };
   }
@@ -256,8 +263,8 @@ export class EvaluationsService {
   }
 
   // Raison pour laquelle deux épreuves du même jour ne peuvent pas se tenir
-  // ensemble : même classe, même salle ou même surveillant sur des horaires
-  // qui se chevauchent.
+  // ensemble (même classe, même salle ou même surveillant sur des horaires
+  // qui se chevauchent), et ce qu'il faut changer.
   private conflit(
     epreuve: Epreuve,
     autre: Epreuve & {
@@ -268,7 +275,7 @@ export class EvaluationsService {
         classe: { niveau: string; groupe: string; filiere: { code: string } };
       };
     },
-  ): string | null {
+  ): { raison: string; changer: string } | null {
     if (
       !epreuve.heureDebut ||
       !epreuve.heureFin ||
@@ -283,16 +290,26 @@ export class EvaluationsService {
       )
     )
       return null;
-    const quoi = `« ${autre.libelle} » de ${autre.cours.matiere.nom} (${this.structure.nomClasse(autre.cours.classe)}) de ${autre.heureDebut} à ${autre.heureFin}`;
-    if (autre.classeId === epreuve.classeId) return `La classe a déjà ${quoi}`;
+    const quoi = `« ${autre.libelle} » (${autre.cours.matiere.nom}, ${this.structure.nomClasse(autre.cours.classe)}) de ${autre.heureDebut} à ${autre.heureFin}`;
+    if (autre.classeId === epreuve.classeId)
+      return {
+        raison: `La classe a déjà ${quoi}`,
+        changer: 'une autre heure ou un autre jour',
+      };
     if (epreuve.salleId && autre.salleId === epreuve.salleId)
-      return `La salle ${autre.salle?.nom ?? ''} est prise par ${quoi}`;
+      return {
+        raison: `La salle « ${autre.salle?.nom ?? ''} » est prise par ${quoi}`,
+        changer: 'une autre salle ou une autre heure',
+      };
     if (
       epreuve.surveillant &&
       autre.surveillant &&
       normaliser(epreuve.surveillant) === normaliser(autre.surveillant)
     )
-      return `${epreuve.surveillant} surveille déjà ${quoi}`;
+      return {
+        raison: `${epreuve.surveillant} surveille déjà ${quoi}`,
+        changer: 'une autre personne ou une autre heure',
+      };
     return null;
   }
 
@@ -301,20 +318,30 @@ export class EvaluationsService {
       const salle = await this.prisma.salle.findUnique({
         where: { id: epreuve.salleId },
       });
-      if (!salle?.actif) throw new BadRequestException('Salle indisponible');
+      if (!salle?.actif)
+        throw new BadRequestException(
+          "Cette salle n'est plus utilisée : choisissez-en une autre",
+        );
     }
     if (!epreuve.date || !epreuve.heureDebut) return;
     for (const autre of await this.epreuvesDuJour(epreuve.date, epreuve.id)) {
-      const raison = this.conflit(epreuve, {
+      const conflit = this.conflit(epreuve, {
         ...autre,
         classeId: autre.cours.classeId,
       });
-      if (raison) throw new ConflictException(raison);
+      if (conflit)
+        throw new ConflictException(
+          `${conflit.raison} : choisissez ${conflit.changer}`,
+        );
     }
   }
 
   // Toutes les épreuves datées d'une année, dans l'ordre, avec leurs conflits.
-  async calendrier(query: { anneeId?: string; du?: string; au?: string }) {
+  /** Les examens et les devoirs de l'année. Un professeur sans autre fonction n'a que les siens. */
+  async calendrier(
+    query: { anneeId?: string; du?: string; au?: string },
+    acteur: Acteur,
+  ) {
     const annee = query.anneeId
       ? await this.prisma.anneeAcademique.findUnique({
           where: { id: query.anneeId },
@@ -323,7 +350,18 @@ export class EvaluationsService {
     const deLAnnee = {
       cours: { classe: { anneeAcademiqueId: annee?.id ?? '' } },
     };
-    const [evaluations, sansDate] = await Promise.all([
+    const detail = {
+      salle: true,
+      cours: {
+        include: {
+          matiere: true,
+          classe: { include: { filiere: true } },
+          enseignant: { select: { nom: true, prenom: true } },
+        },
+      },
+    } as const;
+    const [restreint, evaluations, nonDatees] = await Promise.all([
+      this.structure.enseignantRestreint(acteur),
       this.prisma.evaluation.findMany({
         where: {
           ...deLAnnee,
@@ -335,53 +373,62 @@ export class EvaluationsService {
             ...(query.au ? { lte: parseDate(query.au, 'La date de fin') } : {}),
           },
         },
-        include: {
-          salle: true,
-          cours: {
-            include: {
-              matiere: true,
-              classe: { include: { filiere: true } },
-              enseignant: { select: { nom: true, prenom: true } },
-            },
-          },
-        },
+        include: detail,
         orderBy: [{ date: 'asc' }, { heureDebut: 'asc' }],
       }),
-      this.prisma.evaluation.count({ where: { ...deLAnnee, date: null } }),
+      this.prisma.evaluation.findMany({
+        where: { ...deLAnnee, date: null },
+        include: detail,
+        orderBy: [{ cours: { matiere: { nom: 'asc' } } }, { type: 'asc' }],
+      }),
     ]);
     const epreuves = evaluations.map((evaluation) => ({
       ...evaluation,
       classeId: evaluation.cours.classeId,
     }));
+    const lesSiennes = <T extends { cours: { enseignantId: string | null } }>(
+      liste: T[],
+    ) =>
+      restreint
+        ? liste.filter(({ cours }) => cours.enseignantId === restreint)
+        : liste;
+    const ligne = (epreuve: (typeof evaluations)[number]) => ({
+      id: epreuve.id,
+      type: epreuve.type,
+      libelle: epreuve.libelle,
+      date: epreuve.date,
+      heureDebut: epreuve.heureDebut,
+      heureFin: epreuve.heureFin,
+      statut: epreuve.statut,
+      salle: epreuve.salle?.nom ?? null,
+      surveillant: epreuve.surveillant,
+      coursId: epreuve.coursId,
+      matiere: epreuve.cours.matiere.nom,
+      classeId: epreuve.cours.classeId,
+      classe: this.structure.nomClasse(epreuve.cours.classe),
+      enseignant: epreuve.cours.enseignant
+        ? `${epreuve.cours.enseignant.prenom} ${epreuve.cours.enseignant.nom}`
+        : null,
+    });
+    const sansDate = lesSiennes(nonDatees);
     return {
       annee,
-      // Épreuves sans date : elles n'apparaissent pas au calendrier.
-      sansDate,
-      epreuves: epreuves.map((epreuve) => ({
-        id: epreuve.id,
-        type: epreuve.type,
-        libelle: epreuve.libelle,
-        date: epreuve.date,
-        heureDebut: epreuve.heureDebut,
-        heureFin: epreuve.heureFin,
-        statut: epreuve.statut,
-        salle: epreuve.salle?.nom ?? null,
-        surveillant: epreuve.surveillant,
-        coursId: epreuve.coursId,
-        matiere: epreuve.cours.matiere.nom,
-        classeId: epreuve.classeId,
-        classe: this.structure.nomClasse(epreuve.cours.classe),
-        enseignant: epreuve.cours.enseignant
-          ? `${epreuve.cours.enseignant.prenom} ${epreuve.cours.enseignant.nom}`
-          : null,
+      sansDate: sansDate.length,
+      // Elles attendent leur date : l'écran les montre en premier.
+      aDater: sansDate.map((epreuve) => ({
+        ...ligne(epreuve),
+        conflits: [] as string[],
+        horaireManquant: false,
+      })),
+      epreuves: lesSiennes(epreuves).map((epreuve) => ({
+        ...ligne(epreuve),
         conflits: epreuves
           .filter(
             (autre) =>
               autre.id !== epreuve.id &&
               jourDe(autre.date!) === jourDe(epreuve.date!),
           )
-          .map((autre) => this.conflit(epreuve, autre))
-          .filter((raison): raison is string => raison !== null),
+          .flatMap((autre) => this.conflit(epreuve, autre)?.raison ?? []),
         // Sans horaire, les conflits ne peuvent pas être contrôlés.
         horaireManquant: !epreuve.heureDebut,
       })),
@@ -393,7 +440,8 @@ export class EvaluationsService {
       where: { id },
       include: { _count: { select: { notes: true } } },
     });
-    if (!evaluation) throw new NotFoundException('Évaluation introuvable');
+    if (!evaluation)
+      throw new NotFoundException("Ce devoir ou cet examen n'existe plus");
     const cours = await this.coursOuvert(evaluation.coursId, acteur);
     return { evaluation, cours };
   }
@@ -402,11 +450,11 @@ export class EvaluationsService {
     const { evaluation, cours } = await this.evaluationOuverte(id, acteur);
     if (evaluation.statut !== 'OUVERTE')
       throw new ConflictException(
-        'Cette évaluation est validée : elle ne se modifie plus',
+        'Ses notes sont validées : on ne peut plus rien changer',
       );
     if (body.bareme !== undefined && evaluation._count.notes > 0)
       throw new ConflictException(
-        'Le barème ne change plus une fois des notes saisies',
+        'Il y a déjà des notes : on ne peut plus changer sur combien elles sont',
       );
     const horaire =
       body.heureDebut !== undefined || body.heureFin !== undefined
@@ -446,7 +494,9 @@ export class EvaluationsService {
           ? { date: dateOptionnelle(body.date, 'La date') }
           : {}),
         ...(body.bareme !== undefined
-          ? { bareme: parseNombre(body.bareme, 'Le barème', 1, 100) }
+          ? {
+              bareme: parseNombre(body.bareme, 'La note la plus haute', 1, 100),
+            }
           : {}),
         ...horaire,
         ...(body.salleId !== undefined
@@ -467,7 +517,9 @@ export class EvaluationsService {
   async remove(id: string, acteur: Acteur) {
     const { evaluation } = await this.evaluationOuverte(id, acteur);
     if (evaluation.statut !== 'OUVERTE')
-      throw new ConflictException('Une évaluation validée ne se supprime pas');
+      throw new ConflictException(
+        'Ses notes sont validées : on ne peut plus le supprimer',
+      );
     await this.prisma.evaluation.delete({ where: { id } });
     return { supprime: true };
   }
@@ -476,18 +528,18 @@ export class EvaluationsService {
     const { evaluation, cours } = await this.evaluationOuverte(id, acteur);
     if (evaluation.statut !== 'OUVERTE')
       throw new ConflictException(
-        'Les notes de cette évaluation sont validées : demandez sa réouverture à la scolarité',
+        'Ces notes sont validées. Pour en corriger une, demandez au service de scolarité de les rouvrir',
       );
     if (evaluation.anonyme)
       throw new ConflictException(
-        "Cette évaluation est anonyme : les notes se saisissent par code d'anonymat",
+        'Cet examen est anonyme : les notes se mettent par numéro, pas par nom',
       );
     if ((await this.structure.regles()).anonymatObligatoire)
       throw new ConflictException(
-        "L'anonymat est obligatoire : la scolarité génère d'abord les fiches d'anonymat, puis les notes se saisissent par code",
+        "Cet examen se corrige sans voir les noms : l'administration de l'école prépare d'abord un code par copie, puis les notes se mettent par code",
       );
     if (!Array.isArray(body.notes))
-      throw new BadRequestException('Aucune note transmise');
+      throw new BadRequestException('Mettez au moins une note');
     const bareme = Number(evaluation.bareme);
     const notes = (body.notes as Body[]).map((item) => {
       const absent = item?.absent === true;
@@ -495,10 +547,7 @@ export class EvaluationsService {
         item?.valeur === null ||
         item?.valeur === undefined ||
         item?.valeur === '';
-      const valeur =
-        absent || vide ? null : parseNombre(item.valeur, 'La note', 0, bareme);
-      if (valeur !== null && Math.round(valeur * 100) !== valeur * 100)
-        throw new BadRequestException('Une note a au maximum deux décimales');
+      const valeur = absent || vide ? null : parseNote(item.valeur, bareme);
       return {
         inscriptionId: texteRequis(item?.inscriptionId, "L'étudiant"),
         valeur,
@@ -511,7 +560,7 @@ export class EvaluationsService {
     });
     if (inscrits !== ids.length)
       throw new BadRequestException(
-        "Une note concerne un étudiant qui n'est pas dans cette classe",
+        "Un des étudiants n'est plus dans cette classe : actualisez la page",
       );
     await this.prisma.$transaction(
       notes.map((note) =>
@@ -561,11 +610,11 @@ export class EvaluationsService {
   ) {
     if (!peut(acteur, 'edit:deliberations'))
       throw new ForbiddenException(
-        "Les fiches et la table d'anonymat sont réservées au service de scolarité",
+        'Seul le service de scolarité voit à qui est chaque numéro',
       );
     if (await this.estCorrecteur(cours, acteur))
       throw new ForbiddenException(
-        "Vous corrigez cette matière : ses fiches et sa table d'anonymat vous sont fermées",
+        'Vous corrigez cette matière : vous ne pouvez pas voir à qui est chaque numéro',
       );
   }
 
@@ -589,7 +638,7 @@ export class EvaluationsService {
     const { evaluation, cours } = await this.evaluationOuverte(id, acteur);
     await this.exigerGardienAnonymat(cours, acteur);
     if (evaluation.statut !== 'OUVERTE')
-      throw new ConflictException('Cette évaluation est déjà validée');
+      throw new ConflictException('Ces notes sont déjà validées');
     await this.purgerCodesPerimes();
     const [etudiants, notes] = await Promise.all([
       this.prisma.inscription.findMany({
@@ -603,7 +652,7 @@ export class EvaluationsService {
       notes.some((note) => note.absent || note.valeur !== null)
     )
       throw new ConflictException(
-        "Des notes sont déjà saisies au nom des étudiants : l'anonymat se décide avant la correction",
+        'Des notes sont déjà mises au nom des étudiants : cet examen ne peut plus devenir anonyme',
       );
     const numerotes = new Set(
       notes
@@ -657,7 +706,7 @@ export class EvaluationsService {
   private async evaluationAnonyme(id: string, acteur: Acteur) {
     const { evaluation, cours } = await this.evaluationOuverte(id, acteur);
     if (!evaluation.anonyme)
-      throw new ConflictException("Cette évaluation n'est pas anonyme");
+      throw new ConflictException("Cet examen n'est pas anonyme");
     return { evaluation, cours };
   }
 
@@ -687,15 +736,13 @@ export class EvaluationsService {
   async saisirCopies(id: string, body: Body, acteur: Acteur) {
     const { evaluation, cours } = await this.evaluationAnonyme(id, acteur);
     if (evaluation.statut !== 'OUVERTE')
-      throw new ConflictException(
-        'Les notes de cette évaluation sont validées',
-      );
+      throw new ConflictException('Ces notes sont déjà validées');
     // Épreuve rouverte après la levée de l'anonymat : les noms sont connus,
     // la correction des notes revient à la scolarité.
     if (evaluation.anonymatLeveLe)
       await this.exigerGardienAnonymat(cours, acteur);
     if (!Array.isArray(body.notes))
-      throw new BadRequestException('Aucune note transmise');
+      throw new BadRequestException('Mettez au moins une note');
     const bareme = Number(evaluation.bareme);
     const copies = await this.prisma.note.findMany({
       where: { evaluationId: id, codeAnonymat: { not: null } },
@@ -712,17 +759,14 @@ export class EvaluationsService {
         : parNumero.get(Number(item?.numero));
       if (!noteId)
         throw new BadRequestException(
-          `Le code d'anonymat ${code || String(item?.numero)} n'existe pas pour cette évaluation`,
+          `Le numéro ${code || String(item?.numero)} n'existe pas pour cet examen`,
         );
       const absent = item?.absent === true;
       const vide =
         item?.valeur === null ||
         item?.valeur === undefined ||
         item?.valeur === '';
-      const valeur =
-        absent || vide ? null : parseNombre(item.valeur, 'La note', 0, bareme);
-      if (valeur !== null && Math.round(valeur * 100) !== valeur * 100)
-        throw new BadRequestException('Une note a au maximum deux décimales');
+      const valeur = absent || vide ? null : parseNote(item.valeur, bareme);
       return { noteId, valeur, absent };
     });
     await this.prisma.$transaction(
@@ -765,7 +809,7 @@ export class EvaluationsService {
           prenom: note.inscription.personne.prenom,
           matricule: note.inscription.personne.matricule,
         }))
-        .sort((a, b) => a.nom.localeCompare(b.nom)),
+        .sort(parNom),
     };
   }
 
@@ -789,7 +833,7 @@ export class EvaluationsService {
           matricule: note.inscription.personne.matricule,
           absent: note.absent,
         }))
-        .sort((a, b) => a.nom.localeCompare(b.nom)),
+        .sort(parNom),
     };
   }
 
@@ -797,11 +841,9 @@ export class EvaluationsService {
     const { evaluation, cours } = await this.evaluationAnonyme(id, acteur);
     await this.exigerGardienAnonymat(cours, acteur);
     if (evaluation.statut !== 'OUVERTE')
-      throw new ConflictException(
-        'Les notes de cette évaluation sont validées',
-      );
+      throw new ConflictException('Ces notes sont déjà validées');
     if (!Array.isArray(body.inscriptionIds))
-      throw new BadRequestException("La liste d'appel est vide");
+      throw new BadRequestException("Il n'y a aucun étudiant dans la liste");
     const absents = new Set(
       (body.inscriptionIds as unknown[]).filter(
         (item): item is string => typeof item === 'string',
@@ -813,7 +855,7 @@ export class EvaluationsService {
     const connus = new Set(notes.map((note) => note.inscriptionId));
     if ([...absents].some((inscriptionId) => !connus.has(inscriptionId)))
       throw new BadRequestException(
-        "Un étudiant marqué absent n'a pas de fiche pour cette évaluation",
+        "Un étudiant noté absent n'a pas de numéro pour cet examen",
       );
     await this.prisma.$transaction([
       // Un absent n'a pas de copie : sa note éventuelle est effacée.
@@ -837,11 +879,11 @@ export class EvaluationsService {
   async valider(id: string, acteur: Acteur) {
     if (!peut(acteur, 'edit:deliberations'))
       throw new ForbiddenException(
-        'La validation des notes relève du service de scolarité',
+        "C'est le service de scolarité qui valide les notes",
       );
     const { evaluation, cours } = await this.evaluationOuverte(id, acteur);
     if (evaluation.statut !== 'OUVERTE')
-      throw new ConflictException('Cette évaluation est déjà validée');
+      throw new ConflictException('Ces notes sont déjà validées');
     // Valider lève l'anonymat : celui qui corrige ne le fait pas lui-même.
     if (evaluation.anonyme) await this.exigerGardienAnonymat(cours, acteur);
     const [inscrits, dispenses, notes] = await Promise.all([
@@ -868,7 +910,7 @@ export class EvaluationsService {
       );
       if (manquants.length)
         throw new ConflictException(
-          `Note manquante pour ${manquants.length} étudiant(s) : ${manquants
+          `Il manque ${manquants.length > 1 ? `la note de ${manquants.length} étudiants` : "la note d'un étudiant"} : ${manquants
             .slice(0, 5)
             .map(
               (etudiant) =>
@@ -876,10 +918,10 @@ export class EvaluationsService {
             )
             .join(
               ', ',
-            )}${manquants.length > 5 ? '…' : ''}. Saisissez une note ou marquez-les absents.`,
+            )}${manquants.length > 5 ? '…' : ''}. Mettez une note, ou touchez « Absent ».`,
         );
     } else if (!saisis.size) {
-      throw new ConflictException('Aucune note de rattrapage saisie');
+      throw new ConflictException('Mettez au moins une note de rattrapage');
     }
     await this.prisma.evaluation.update({
       where: { id },
@@ -899,13 +941,15 @@ export class EvaluationsService {
   async rouvrir(id: string, body: Body, acteur: Acteur) {
     if (!peut(acteur, 'edit:deliberations'))
       throw new ForbiddenException(
-        'La réouverture des notes relève du service de scolarité',
+        'Ces notes sont validées. Pour en corriger une, demandez au service de scolarité de les rouvrir',
       );
     // Le motif est conservé dans le journal d'audit.
-    texteRequis(body.motif, 'Le motif de la réouverture', 10, 500);
+    texteRequis(body.motif, 'La raison', 10, 500);
     const { evaluation, cours } = await this.evaluationOuverte(id, acteur);
     if (evaluation.statut !== 'VALIDEE')
-      throw new ConflictException("Cette évaluation n'est pas validée");
+      throw new ConflictException(
+        'Ces notes ne sont pas encore validées : vous pouvez les changer',
+      );
     await this.prisma.evaluation.update({
       where: { id },
       data: {

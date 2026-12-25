@@ -50,13 +50,14 @@ export class RhController {
       page?: string;
       limit?: string;
     },
+    @Req() request: AuthenticatedRequest,
   ) {
-    return this.rh.employes(query);
+    return this.rh.employes(query, acteurDe(request));
   }
 
   @Post('employes')
-  createEmploye(@Body() body: Body) {
-    return this.rh.createEmploye(body);
+  createEmploye(@Body() body: Body, @Req() request: AuthenticatedRequest) {
+    return this.rh.createEmploye(body, acteurDe(request));
   }
 
   @Get('employes/:id')
@@ -183,7 +184,7 @@ export class PaieController {
 
   @Get('periodes/:id')
   periode(@Param('id') id: string) {
-    return this.paie.periode(id);
+    return this.paie.ouvrir(id);
   }
 
   @Post('periodes/:id/recalculer')

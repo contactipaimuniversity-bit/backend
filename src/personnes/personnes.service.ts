@@ -15,7 +15,13 @@ import {
   toTrashSnapshot,
 } from '../corbeille/corbeille.utils';
 import { parseDateOrder } from '../common/date-order';
-import { personnesCorrespondantes } from '../common/recherche';
+import {
+  memeNom,
+  pageRangee,
+  parRessemblance,
+  personnesCorrespondantes,
+} from '../common/recherche';
+import { aRemplir, dateFausse } from '../common/champs';
 
 @Injectable()
 export class PersonnesService {
@@ -64,23 +70,18 @@ export class PersonnesService {
     const ordreDate = parseDateOrder(search.ordreDate);
 
     const where: {
-      OR?: Array<Record<string, unknown>>;
+      id?: { in: string[] };
       telephone?: { contains: string; mode: 'insensitive' };
       quartier?: { contains: string; mode: 'insensitive' };
     } = {};
-    // Recherche souple : ordre des mots, accents et fautes de frappe tolérés.
-    if (nom) {
-      where.OR = [
-        { id: { in: await personnesCorrespondantes(this.prisma, nom) } },
-      ];
-    }
-    if (query) {
-      where.OR = [
-        { id: { in: await personnesCorrespondantes(this.prisma, query) } },
-        { quartier: { contains: query, mode: 'insensitive' } },
-        { ville: { contains: query, mode: 'insensitive' } },
-      ];
-    }
+    // Nom, matricule, téléphone, quartier ou ville, même mal écrits.
+    const recherche = query ?? nom;
+    const trouves = recherche
+      ? await personnesCorrespondantes(this.prisma, recherche, {
+          voisins: true,
+        })
+      : null;
+    if (trouves) where.id = { in: trouves };
     if (telephone) {
       where.telephone = { contains: telephone, mode: 'insensitive' };
     }
@@ -88,19 +89,27 @@ export class PersonnesService {
       where.quartier = { contains: quartier, mode: 'insensitive' };
     }
 
+    // Une recherche montre d'abord ce qui ressemble le plus.
+    const choisies =
+      trouves &&
+      pageRangee(
+        await this.prisma.personne.findMany({ where, select: { id: true } }),
+        trouves,
+        (page - 1) * limit,
+        limit,
+      );
     const [total, data] = await this.prisma.$transaction([
       this.prisma.personne.count({ where }),
       this.prisma.personne.findMany({
-        where,
+        where: choisies ? { id: { in: choisies } } : where,
         orderBy: [{ dateEnregistrement: ordreDate }, { id: ordreDate }],
         select: this.personneSelect(),
-        skip: (page - 1) * limit,
-        take: limit,
+        ...(choisies ? {} : { skip: (page - 1) * limit, take: limit }),
       }),
     ]);
 
     return {
-      data,
+      data: choisies ? parRessemblance(data, choisies, ({ id }) => id) : data,
       meta: {
         page,
         limit,
@@ -117,9 +126,7 @@ export class PersonnesService {
   ): number {
     const parsed = Number(value ?? fallback);
     if (!Number.isInteger(parsed) || parsed < 1) {
-      throw new BadRequestException(
-        'Les paramètres de pagination sont invalides',
-      );
+      throw new BadRequestException("Cette page de la liste n'existe pas");
     }
     return Math.min(parsed, maximum);
   }
@@ -144,7 +151,7 @@ export class PersonnesService {
     });
 
     if (!personne) {
-      throw new NotFoundException('Personne introuvable');
+      throw new NotFoundException("Cette personne n'existe plus");
     }
 
     return personne;
@@ -191,7 +198,7 @@ export class PersonnesService {
     }
 
     if (Object.keys(data).length === 0) {
-      throw new BadRequestException('Aucune information a modifier');
+      throw new BadRequestException("Rien n'a changé");
     }
 
     return this.prisma.personne.update({
@@ -206,12 +213,10 @@ export class PersonnesService {
       where: { id },
       select: { photoPublicId: true },
     });
-    if (!personne) throw new NotFoundException('Personne introuvable');
+    if (!personne) throw new NotFoundException("Cette personne n'existe plus");
     const recu = this.cloudinary.verifier(fichier, 'Photo');
     if (!recu.mimetype.startsWith('image/'))
-      throw new BadRequestException(
-        'Photo : seules les images JPG, PNG ou WEBP sont acceptées',
-      );
+      throw new BadRequestException('Choisissez une photo (JPG, PNG ou WEBP)');
     const heberge = await this.cloudinary.envoyer(recu, `ipaim/photos/${id}`);
     const resultat = await this.prisma.personne.update({
       where: { id },
@@ -242,7 +247,7 @@ export class PersonnesService {
       where: { id },
       select: { photoPublicId: true },
     });
-    if (!personne) throw new NotFoundException('Personne introuvable');
+    if (!personne) throw new NotFoundException("Cette personne n'existe plus");
     const resultat = await this.prisma.personne.update({
       where: { id },
       data: { photoUrl: null, photoPublicId: null },
@@ -257,7 +262,8 @@ export class PersonnesService {
     const motif = requiredDeletionReason(rawReason);
     return this.prisma.$transaction(async (transaction) => {
       const personne = await transaction.personne.findUnique({ where: { id } });
-      if (!personne) throw new NotFoundException('Personne introuvable');
+      if (!personne)
+        throw new NotFoundException("Cette personne n'existe plus");
 
       const prospect = await transaction.prospect.findUnique({
         where: { personneId: id },
@@ -286,6 +292,9 @@ export class PersonnesService {
         },
         include: {
           demandeBourse: { include: { typeBourse: true } },
+          lignesScolarite: true,
+          exceptionsScolarite: true,
+          cartes: true,
           elementsDossier: {
             include: {
               elementRequis: true,
@@ -417,7 +426,7 @@ export class PersonnesService {
     });
 
     if (!personne) {
-      throw new NotFoundException('Personne introuvable');
+      throw new NotFoundException("Cette personne n'existe plus");
     }
 
     return {
@@ -450,11 +459,11 @@ export class PersonnesService {
     });
 
     if (!exists) {
-      throw new NotFoundException('Personne introuvable');
+      throw new NotFoundException("Cette personne n'existe plus");
     }
   }
 
-  // Même nom et même prénom, sans tenir compte de la casse. Quand la date de
+  // Même nom et même prénom, même écrits autrement. Quand la date de
   // naissance ou le téléphone sont connus des deux côtés, l'un des deux doit
   // concorder : deux homonymes nés à des dates différentes ne sont pas signalés.
   async doublons(criteres: {
@@ -472,11 +481,18 @@ export class PersonnesService {
     const jour = Number.isNaN(naissance.getTime())
       ? null
       : new Date(naissance.toISOString().slice(0, 10));
+    const connus = await this.prisma.personne.findMany({
+      where: criteres.exclure ? { id: { not: criteres.exclure } } : {},
+      select: { id: true, nom: true, prenom: true },
+    });
+    const saisi = `${prenom} ${nom}`;
     const candidats = await this.prisma.personne.findMany({
       where: {
-        nom: { equals: nom, mode: 'insensitive' },
-        prenom: { equals: prenom, mode: 'insensitive' },
-        ...(criteres.exclure ? { id: { not: criteres.exclure } } : {}),
+        id: {
+          in: connus
+            .filter((connu) => memeNom(saisi, `${connu.prenom} ${connu.nom}`))
+            .map((connu) => connu.id),
+        },
       },
       select: {
         id: true,
@@ -513,7 +529,7 @@ export class PersonnesService {
     const normalized = value?.trim();
 
     if (!normalized) {
-      throw new BadRequestException(`${field} est obligatoire`);
+      throw aRemplir(field);
     }
 
     return normalized;
@@ -542,7 +558,7 @@ export class PersonnesService {
 
     const date = new Date(value);
     if (Number.isNaN(date.getTime())) {
-      throw new BadRequestException(`${field} doit etre une date valide`);
+      throw dateFausse(field);
     }
 
     return date;

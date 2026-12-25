@@ -19,7 +19,7 @@ describe('règles comptables', () => {
         { compte: '571', debit: 1000, credit: 0 },
         { compte: '7062', debit: 0, credit: 900 },
       ]),
-    ).toMatch(/déséquilibrée/);
+    ).toMatch(/doivent être égaux/);
     expect(
       controleEcriture([{ compte: '571', debit: 1000, credit: 0 }]),
     ).toMatch(/deux lignes/);

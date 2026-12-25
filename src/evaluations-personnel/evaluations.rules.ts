@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { BadRequestException } from '@nestjs/common';
 import { parseEntier, texteOptionnel, texteRequis } from '../common/saisie';
-import type { Rubrique } from './modeles';
+import { MODELES, type Rubrique } from './modeles';
 
 // Règles des fiches et des notes : sans base de données, donc testables seules.
 
@@ -21,8 +21,7 @@ const objet = (value: unknown): Objet =>
 export function lireRubriques(value: unknown): Rubrique[] {
   if (!Array.isArray(value))
     throw new BadRequestException('Les rubriques sont attendues en liste');
-  if (value.length > 40)
-    throw new BadRequestException('40 rubriques au maximum');
+  if (value.length > 40) throw new BadRequestException('40 parties au maximum');
   const vus = new Set<string>();
   const identifiant = (brut: unknown) => {
     const id =
@@ -39,22 +38,42 @@ export function lireRubriques(value: unknown): Rubrique[] {
     const brut = objet(element);
     const lignes: unknown[] = Array.isArray(brut.lignes) ? brut.lignes : [];
     if (lignes.length > 60)
-      throw new BadRequestException('60 lignes par rubrique au maximum');
+      throw new BadRequestException('60 lignes par partie au maximum');
     const source = SOURCES.find((item) => item === brut.source);
     return {
       id: identifiant(brut.id),
-      titre: texteRequis(brut.titre, 'Le titre de la rubrique', 1, 160),
+      titre: texteRequis(brut.titre, 'Le titre de chaque partie', 1, 160),
       ...(source ? { source } : {}),
       lignes: lignes.map((item) => {
         const ligne = objet(item);
         return {
           id: identifiant(ligne.id),
-          texte: texteRequis(ligne.texte, 'Le texte de la ligne', 1, 500),
+          texte: texteRequis(ligne.texte, 'Le texte de chaque ligne', 1, 500),
           detail: texteOptionnel(ligne.detail, 500),
         };
       }),
     };
   });
+}
+
+const METIER_LIBRE = 'autre-metier';
+
+// Le modèle le plus proche de ce que fait une personne : celui dont le mot vient
+// en premier dans sa fonction. Un professeur part des questions communes.
+export function metierProche(employe: {
+  categorie: string;
+  fonction: string;
+}): string {
+  if (employe.categorie.startsWith('ENSEIGNANT')) return METIER_LIBRE;
+  const fonction = employe.fonction
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  const trouves = MODELES.flatMap((modele) => {
+    const mot = modele.mots?.exec(fonction);
+    return mot ? [{ cle: modele.cle, rang: mot.index, mot: mot[0] }] : [];
+  }).sort((a, b) => a.rang - b.rang || b.mot.length - a.mot.length);
+  return trouves[0]?.cle ?? METIER_LIBRE;
 }
 
 // La grille d'une personne : ses missions, ses objectifs, puis ses compétences.

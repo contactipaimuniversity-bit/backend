@@ -15,7 +15,7 @@ import { QUESTIONS_RH } from './rh';
 
 const AIDE: Question = {
   id: 'que-puis-je-demander',
-  domaine: 'Pilotage',
+  domaine: "L'école en bref",
   question: "Que puis-je demander à l'assistant ?",
   motsCles: [
     'aide',
@@ -29,9 +29,9 @@ const AIDE: Question = {
   repondre({ acteur }) {
     const visibles = questionsVisibles(acteur, CATALOGUE);
     return Promise.resolve({
-      texte: `Vous pouvez poser ${nb(visibles.length)} des ${nb(CATALOGUE.length)} questions du catalogue, selon les fonctionnalités attribuées à votre poste.`,
+      texte: `Je sais répondre à ${nb(visibles.length)} questions pour votre poste. Les voici par sujet.`,
       liste: liste(
-        ['Domaine', 'Questions'],
+        ['Sujet', 'Questions'],
         DOMAINES.map((domaine) => [
           domaine,
           nb(

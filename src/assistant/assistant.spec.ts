@@ -2,12 +2,18 @@ import { ForbiddenException } from '@nestjs/common';
 import { isAccessPermission } from '../auth/access-control';
 import type { Acteur } from '../common/acteur';
 import {
+  etudesCitees,
+  moisCite,
   peutPoser,
+  questionDirecte,
   questionsVisibles,
   rechercher,
   reformulationFidele,
+  relire,
+  seDetache,
 } from './assistant.rules';
 import { DOMAINES } from './assistant.types';
+import { ECRANS } from './ecrans';
 import { CATALOGUE } from './catalogue';
 import { AssistantService } from './assistant.service';
 import { ModeleLangage, lirePeriode, reperesDates } from './assistant.modele';
@@ -101,8 +107,7 @@ describe('catalogue de l’assistant', () => {
         expect([...PERSONNELLES, 'que-puis-je-demander']).toContain(
           question.id,
         );
-      if (question.ecran)
-        expect(question.ecran.chemin.startsWith('/')).toBe(true);
+      if (question.ecran) expect(ECRANS[question.ecran]).toBeTruthy();
     }
   });
 });
@@ -138,11 +143,7 @@ describe('filtrage des questions par habilitation', () => {
         .filter((question) => !PERSONNELLES.includes(question.id))
         .map((question) => question.domaine),
     );
-    for (const domaine of [
-      'Caisse et paiements',
-      'Comptabilité',
-      'Paie',
-    ] as const)
+    for (const domaine of ['Paiements', 'Comptabilité', 'Paie'] as const)
       expect(vues.has(domaine)).toBe(false);
     for (const id of [
       'reste-a-recouvrer',
@@ -187,10 +188,10 @@ describe('filtrage des questions par habilitation', () => {
     ])
       expect(ids(ENSEIGNANT).has(id)).toBe(true);
     for (const domaine of [
-      'Caisse et paiements',
-      'Scolarité',
+      'Paiements',
+      'Mois à payer',
       'Paie',
-      'Ressources humaines',
+      'Personnel',
       'Comptabilité',
     ] as const)
       expect(
@@ -300,20 +301,94 @@ describe('service de l’assistant', () => {
     ).rejects.toBeInstanceOf(ForbiddenException);
     await expect(
       service(baseInterdite).repondre(CAISSE, 'derniere-paie'),
-    ).rejects.toThrow(
-      'ne fait pas partie des fonctionnalités attribuées à votre poste',
-    );
+    ).rejects.toThrow('Votre poste ne permet pas de voir ça');
     await expect(
       service(baseInterdite).options(ENSEIGNANT, 'mois-a-jour'),
     ).rejects.toBeInstanceOf(ForbiddenException);
   });
 
-  it('ne renvoie au catalogue que les questions permises, sans leur calcul', () => {
-    const { questions, total } = service(baseInterdite).catalogue(CAISSE);
+  it('ne renvoie au catalogue que les questions permises, sans leur calcul', async () => {
+    const { questions, total } = await service({
+      employe: { findUnique: () => Promise.resolve(null) },
+    }).catalogue(CAISSE);
+    const personnelles = CATALOGUE.filter((question) => question.pour).map(
+      (question) => question.id,
+    );
     expect(total).toBe(CATALOGUE.length);
-    expect(questions.map((question) => question.id)).toEqual([...ids(CAISSE)]);
+    expect(questions.map((question) => question.id)).toEqual(
+      [...ids(CAISSE)].filter((id) => !personnelles.includes(id)),
+    );
     expect(questions[0]).not.toHaveProperty('repondre');
     expect(questions[0]).not.toHaveProperty('droits');
+  });
+
+  it('propose « mes congés » aux employés et « mes cours » aux professeurs', async () => {
+    const proposees = async (categorie: string) =>
+      (
+        await service({
+          employe: { findUnique: () => Promise.resolve({ categorie }) },
+        }).catalogue(ENSEIGNANT)
+      ).questions.map((question) => question.id);
+    const bureau = await proposees('ADMINISTRATIF');
+    expect(bureau).toContain('mes-conges');
+    expect(bureau).not.toContain('mes-cours');
+    const professeur = await proposees('ENSEIGNANT_VACATAIRE');
+    expect(professeur).toContain('mes-conges');
+    expect(professeur).toContain('mes-cours');
+  });
+
+  it('dit qui n’a pas payé un mois, pour le niveau demandé', async () => {
+    const mois = (id: string, libelle: string, dateLimite: string) => ({
+      id,
+      libelle,
+      anneeScolaire: '2026-2027',
+      dateLimite: new Date(`${dateLimite}T00:00:00Z`),
+    });
+    const inscrits = jest.fn(() => Promise.resolve([]));
+    const lue = (valeurs: unknown[]) => ({
+      findMany: () => Promise.resolve(valeurs),
+    });
+    const base = {
+      employe: { ...lue([]), findUnique: () => Promise.resolve(null) },
+      personne: lue([]),
+      niveau: lue([
+        { code: 'L1', libelle: 'Première année' },
+        { code: 'L2', libelle: 'Deuxième année' },
+      ]),
+      filiere: lue([{ id: 'gl', code: 'GL', nom: 'Génie logiciel' }]),
+      moisScolarite: lue([
+        mois('oct', 'Octobre', '2026-10-10'),
+        mois('nov', 'Novembre', '2026-11-10'),
+      ]),
+      inscription: { findMany: inscrits },
+    };
+    const demande = "Qui n'a pas payé novembre en GL L1 ?";
+    await expect(
+      service(base).demander(CAISSE, demande),
+    ).resolves.toMatchObject({
+      trouve: true,
+      question: { id: 'mois-a-jour' },
+      parametre: 'nov',
+      reponse: {
+        texte: expect.stringMatching(
+          /^En Génie logiciel L1, novembre 2026-2027/,
+        ) as string,
+      },
+    });
+    expect(inscrits).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          niveau: { in: ['L1'] },
+          filiereId: { in: ['gl'] },
+        }) as unknown,
+      }),
+    );
+    // Sans le droit de voir les paiements : un refus poli, sans rien compter.
+    inscrits.mockClear();
+    await expect(
+      service(base).demander(ACADEMIQUE, demande),
+    ).resolves.toMatchObject({ trouve: false, refus: true });
+    expect(inscrits).not.toHaveBeenCalled();
   });
 
   it('dit poliment qu’une demande libre relève d’un domaine fermé', async () => {
@@ -329,7 +404,7 @@ describe('service de l’assistant', () => {
     const modele = modeleQuiChoisit({ id: 'derniere-paie' });
     const resultat = await service(referentielsSeulement(), modele).demander(
       ENSEIGNANT,
-      'combien coûte la paie',
+      'la paie nous coûte-t-elle cher',
     );
     // Le modèle choisit parmi les questions des domaines compris, permises ou non.
     const [[texte, candidates]] = modele.choisir.mock.calls as unknown as [
@@ -373,7 +448,7 @@ describe('service de l’assistant', () => {
       modeleQuiChoisit({ recherche: { fraisInscription: 'paye' } }),
     ).demander(ACADEMIQUE, 'les L1 qui ont payé l’inscription');
     expect(academique).toMatchObject({ refus: true });
-    expect(String(academique.message)).toContain('Caisse et paiements');
+    expect(String(academique.message)).toContain('Paiements');
   });
 
   it('ne montre à un enseignant que ses propres cours', async () => {
@@ -683,14 +758,169 @@ describe('compréhension des demandes libres', () => {
     ).toBeNull();
     expect(
       droitsManquants({ acteur: ACADEMIQUE }, { scolarite: 'en_retard' }),
-    ).toBe('Caisse et paiements');
-    expect(droitsManquants({ acteur: ENSEIGNANT }, {})).toBe('Inscriptions');
+    ).toBe('Paiements');
+    expect(droitsManquants({ acteur: ENSEIGNANT }, {})).toBe('Étudiants');
   });
 
-  it('retrouve une question malgré les fautes de frappe', () => {
-    expect(
-      rechercher('combien on a encaisé aujourdhui', CATALOGUE)[0]?.question.id,
-    ).toBe('encaisse-aujourdhui');
+  it('retrouve une question écrite avec des fautes ou « comme ça se prononce »', () => {
+    const personnes = [{ nom: 'BEMBA', prenom: 'Jordan' }];
+    const lue = (texte: string) => relire(texte, CATALOGUE, personnes);
+    expect(lue('conbien on a encaisé en novenbre').phrase).toBe(
+      'combien on a encaissé en novembre',
+    );
+    expect(lue('conbien doi benba')).toEqual({
+      phrase: 'combien doit BEMBA',
+      nom: 'bemba',
+      employe: false,
+    });
+    const premiere = (texte: string) =>
+      rechercher(lue(texte).phrase, CATALOGUE)[0]?.question.id;
+    expect(premiere('conbien on a encaisé aujourdui')).toBe(
+      'encaisse-aujourdhui',
+    );
+    expect(premiere('ki a la meilleur note')).toBe('majors');
+    expect(premiere('nonbre dinscrit cete anné')).toBe('inscrits-annee');
+    expect(premiere('ki doit encor de largent')).toBe('retards-scolarite');
+  });
+
+  it('reconnaît sans hésiter « qui n’a pas payé ? », avec ou sans le mois', () => {
+    const directe = (texte: string) =>
+      questionDirecte(texte, CATALOGUE)?.id ?? null;
+    for (const texte of [
+      "qui n'a pas payé novembre en L1",
+      'liste des étudiants qui n’ont pas encore payé le mois de mars',
+      'qui a payé novembre',
+      'qui doit encore payer octobre',
+      "combien n'ont pas payé en novembre",
+    ])
+      expect([texte, directe(texte)]).toEqual([texte, 'mois-a-jour']);
+    for (const texte of [
+      "qui n'a pas payé",
+      "qui n'a rien payé en GL L1",
+      'étudiants en retard de paiement en L2',
+    ])
+      expect([texte, directe(texte)]).toEqual([texte, 'retards-scolarite']);
+    // L'argent reçu ce mois-là.
+    for (const texte of [
+      'qui a payé en novembre',
+      'qui a payé hier',
+      'liste des étudiants qui ont payé cette semaine',
+    ])
+      expect([texte, directe(texte)]).toEqual([texte, 'versements-periode']);
+    // Un autre argent, ou autre chose.
+    for (const texte of [
+      'combien doit-on encaisser en novembre',
+      'qui a encaissé combien en novembre',
+      'combien a-t-on encaissé par classe',
+      'combien de dépenses attendent un accord depuis novembre',
+      'combien paie un étudiant en L1',
+      'combien de professeurs attendent leur salaire',
+      "qui n'a pas payé l'inscription",
+      'les professeurs ont-ils été payés en novembre',
+      'quelles dépenses ne sont pas payées',
+      'combien doit chaque niveau',
+      'qui est absent en novembre',
+    ])
+      expect([texte, directe(texte)]).toEqual([texte, null]);
+    // Une question du catalogue, recopiée, répond toujours.
+    for (const question of CATALOGUE)
+      expect(directe(question.question)).toBe(question.id);
+  });
+
+  it('reconnaît sans hésiter l’argent encaissé et l’argent rendu', () => {
+    const directe = (texte: string) =>
+      questionDirecte(texte, CATALOGUE)?.id ?? null;
+    const attendu: Record<string, string[]> = {
+      'encaisse-par-type-periode': [
+        'le mois de novembre nous fait encaisser combien',
+        'combien novembre nous a fait encaisser',
+        'combien on a encaissé en novembre',
+        'total encaissé cette semaine',
+        "combien d'argent on a reçu hier",
+        "combien d'argent est rentré en novembre",
+        'combien encaissé en 2026',
+      ],
+      'encaisse-mois-par-mois': [
+        'combien a-t-on encaissé cette année',
+        "combien l'école a encaissé depuis la rentrée",
+        'combien on a encaissé depuis octobre',
+      ],
+      'encaisse-depuis-le-debut': ['total encaissé'],
+      'decaissements-liste': [
+        'combien on a dépensé en novembre',
+        "combien l'école a dépensé cette année",
+        'combien de dépenses ce mois-ci',
+        'total des dépenses',
+      ],
+      'derniere-paie': [
+        'combien on a payé de salaires en novembre',
+        'combien a coûté la paie de novembre',
+        'total des salaires',
+      ],
+      'masse-salariale-annee': ['combien coûtent les salaires cette année'],
+      'remboursements-mois': [
+        "combien d'argent a été rendu",
+        'argent rendu aux étudiants ce mois-ci',
+      ],
+      'remboursements-periode': [
+        "combien d'argent a été rendu en novembre",
+        'remboursements de cette année',
+      ],
+    };
+    for (const [id, textes] of Object.entries(attendu))
+      for (const texte of textes)
+        expect([texte, directe(texte)]).toEqual([texte, id]);
+  });
+
+  it('lit le mois, le niveau et la filière cités dans une demande', () => {
+    const calendrier = ['2026', '2027'].flatMap((annee) => [
+      {
+        id: `nov-${annee}`,
+        libelle: 'Novembre',
+        dateLimite: new Date(`${annee}-11-10T00:00:00Z`),
+      },
+      {
+        id: `jan-${annee}`,
+        libelle: 'Janvier',
+        dateLimite: new Date(`${annee}-01-10T00:00:00Z`),
+      },
+    ]);
+    const mois = (texte: string) =>
+      moisCite(texte, calendrier, new Date('2026-12-24T00:00:00Z'))?.id;
+    expect(mois("qui n'a pas payé novembre")).toBe('nov-2026');
+    expect(mois("qui n'a pas payé janvier")).toBe('jan-2027');
+    expect(mois("qui n'a pas payé novembre 2027")).toBe('nov-2027');
+    expect(mois("qui n'a pas payé")).toBeUndefined();
+
+    const niveaux = [
+      { code: 'L1', libelle: 'Première année' },
+      { code: 'L2', libelle: 'Deuxième année' },
+    ];
+    const filieres = [
+      { id: 'gl', code: 'GL', nom: 'Génie logiciel' },
+      { id: 'dr', code: 'DR', nom: 'Droit' },
+      { id: 'et', code: 'ET', nom: 'Électrotechnique' },
+    ];
+    const etudes = (texte: string) => etudesCitees(texte, niveaux, filieres);
+    expect(etudes("qui n'a pas payé en GL L1")).toEqual({
+      libelle: 'Génie logiciel L1',
+      niveaux: ['L1'],
+      filiereIds: ['gl'],
+    });
+    expect(etudes('les étudiants de genie logisiel')?.filiereIds).toEqual([
+      'gl',
+    ]);
+    expect(etudes('en deuxieme annee')?.niveaux).toEqual(['L2']);
+    // « Doit » n'est pas « Droit », et « et » n'est pas une filière.
+    expect(etudes('qui doit encore et combien')).toBeNull();
+    expect(etudes('les étudiants en ET')?.filiereIds).toEqual(['et']);
+  });
+
+  it("ne répond d'office que si une question se détache", () => {
+    const sur = (texte: string) => seDetache(rechercher(texte, CATALOGUE));
+    expect(sur('combien on a encaissé en novembre')).toBe(true);
+    expect(sur('étudiants')).toBe(false);
+    expect(sur('raconte une blague')).toBe(false);
   });
 
   it('offre plus de 300 questions, dont une partie accepte une période libre', () => {

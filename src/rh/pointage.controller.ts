@@ -57,8 +57,11 @@ export class PointageController {
   }
 
   @Get('enseignants')
-  enseignants(@Query('date') date?: string) {
-    return this.pointage.enseignants(date);
+  enseignants(
+    @Req() request: AuthenticatedRequest,
+    @Query('date') date?: string,
+  ) {
+    return this.pointage.enseignantsPour(date, acteurDe(request));
   }
 
   @Get('enseignants/recapitulatif')
@@ -73,8 +76,9 @@ export class PointageController {
   @Get('enseignants/fiche')
   ficheEnseignant(
     @Query() query: { employeId?: string; annee?: string; mois?: string },
+    @Req() request: AuthenticatedRequest,
   ) {
-    return this.pointage.ficheEnseignant(query);
+    return this.pointage.ficheEnseignant(query, acteurDe(request));
   }
 
   @Post('enseignants/presence')
@@ -90,8 +94,9 @@ export class PointageController {
   @Delete('enseignants/:creneauId')
   annulerEmargement(
     @Param('creneauId') creneauId: string,
+    @Req() request: AuthenticatedRequest,
     @Query('date') date?: string,
   ) {
-    return this.pointage.annulerEmargement(creneauId, date);
+    return this.pointage.annulerEmargement(creneauId, date, acteurDe(request));
   }
 }

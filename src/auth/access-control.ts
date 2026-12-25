@@ -99,7 +99,12 @@ export function requiredPermissionForRequest(
   if (isRead && normalizedPath === '/rapports/journal-operations')
     return ['view:accounting', 'view:payment-validation'];
   if (isRead && normalizedPath === '/rapports/mensualites')
-    return ['view:payments', 'view:reports', 'view:payment-validation'];
+    return [
+      'view:payments',
+      'view:reports',
+      'view:payment-validation',
+      'view:accounting',
+    ];
   if (isRead && normalizedPath === '/rapports/recouvrement')
     return ['view:accounting', 'view:reports', 'view:payments'];
   // La liste des personnes sert à choisir le candidat d'un nouveau dossier ;
@@ -132,11 +137,40 @@ export function requiredPermissionForRequest(
         'view:scholarships',
         'view:enrollments',
         'view:payments',
+        'view:certificates',
+        // La scolarité imprime les cartes, photo comprise.
+        'view:academics',
+        'view:deliberations',
         // L'agent d'accueil compare la photo au porteur de la carte.
         'view:card-scan',
       ];
     return ['edit:people', 'edit:scholarships', 'edit:enrollments'];
   }
+  // La liste des étudiants : le guichet, la caisse et la scolarité y cherchent
+  // chacun un étudiant ; le service n'y met l'argent que pour ceux qui le voient.
+  if (isRead && normalizedPath === '/etudiants')
+    return [
+      'view:enrollments',
+      'view:people',
+      'view:payments',
+      'view:certificates',
+      'view:academics',
+      'view:deliberations',
+    ];
+  // La fiche d'une personne, étudiante ou encore candidate à une bourse.
+  if (isRead && /^\/etudiants\/[^/]+$/.test(normalizedPath))
+    return [
+      'view:enrollments',
+      'view:people',
+      'view:payments',
+      'view:certificates',
+      'view:academics',
+      'view:deliberations',
+      'view:scholarships',
+    ];
+  // Mettre les inscrits dans leur classe : à l'inscription comme à la scolarité.
+  if (!isRead && normalizedPath === '/inscriptions/mise-en-classe')
+    return ['edit:enrollments', 'edit:academics'];
   if (
     isRead &&
     /^\/(demandes-bourse|inscriptions)\/[^/]+\/paiements$/.test(normalizedPath)
@@ -175,6 +209,12 @@ export function requiredPermissionForRequest(
       'view:scholarships',
       'view:payments',
     ];
+  // Les bourses se règlent avec les prix : le même droit les ajoute et les retire.
+  if (
+    normalizedPath === '/types-bourse' ||
+    normalizedPath.startsWith('/types-bourse/')
+  )
+    return ['edit:references', 'edit:tuition-settings'];
 
   if (
     normalizedPath === '/depenses' ||
@@ -230,10 +270,14 @@ export function requiredPermissionForRequest(
   }
   // Académique : la structure se règle par la scolarité, les séances et les
   // notes par les enseignants, la validation et les délibérations par le jury.
-  // Filières et niveaux servent aussi aux formulaires d'inscription et de bourse.
+  // Années, filières et niveaux servent aussi aux formulaires d'inscription et de bourse.
   if (
     isRead &&
-    ['/academique/filieres', '/academique/niveaux'].includes(normalizedPath)
+    [
+      '/academique/filieres',
+      '/academique/niveaux',
+      '/academique/annees',
+    ].includes(normalizedPath)
   )
     return [
       'view:academics',
@@ -241,6 +285,7 @@ export function requiredPermissionForRequest(
       'view:teaching',
       'view:grades',
       'view:deliberations',
+      'view:academic-stats',
       'view:enrollments',
       'view:scholarships',
     ];

@@ -6,7 +6,10 @@ import {
 } from '@nestjs/common';
 import type { Prisma } from '../../generated/prisma/client';
 import { niveauxConnus } from '../academique/niveaux';
+import { anneeDuJour } from '../common/annee-etudiants';
+import { minuscule } from '../common/champs';
 import { isUniqueConstraintViolation } from '../common/prisma-errors';
+import { francs } from '../common/saisie';
 import { verrouillerDossier } from '../paiements/encaissement';
 import { attribuerMatricules } from '../inscriptions/matricules';
 import { PrismaService } from '../prisma/prisma.service';
@@ -33,7 +36,7 @@ const VERIFICATIONS = ['SEMESTRE', 'ANNEE'];
 const texte = (value: unknown, champ: string, max = 120) => {
   const valeur = typeof value === 'string' ? value.trim() : '';
   if (!valeur || valeur.length > max)
-    throw new BadRequestException(`${champ} est obligatoire`);
+    throw new BadRequestException(`À remplir : ${minuscule(champ)}`);
   return valeur;
 };
 
@@ -43,16 +46,20 @@ const saisie = (value: unknown) =>
 const montantValide = (value: unknown, champ: string) => {
   const valeur = Number(saisie(value).replace(',', '.'));
   if (saisie(value).trim() === '' || !Number.isFinite(valeur) || valeur < 0)
-    throw new BadRequestException(`${champ} doit être un montant positif`);
+    throw new BadRequestException(`${champ} : écrivez un nombre, 0 ou plus`);
   if (valeur > 99_999_999.99)
-    throw new BadRequestException(`${champ} dépasse la limite autorisée`);
+    throw new BadRequestException(
+      `${champ} est trop grand : vérifiez les zéros`,
+    );
   return arrondir(valeur);
 };
 
 const pourcentage = (value: unknown, champ: string) => {
   const valeur = Number(saisie(value).replace(',', '.'));
   if (!Number.isFinite(valeur) || valeur < 0 || valeur > 100)
-    throw new BadRequestException(`${champ} doit être compris entre 0 et 100`);
+    throw new BadRequestException(
+      `${champ} : écrivez un nombre entre 0 et 100`,
+    );
   return arrondir(valeur);
 };
 
@@ -60,13 +67,15 @@ const dateOuNull = (value: unknown, champ: string) => {
   if (value === null || value === undefined || value === '') return null;
   const date = new Date(saisie(value));
   if (Number.isNaN(date.getTime()))
-    throw new BadRequestException(`${champ} doit être une date valide`);
+    throw new BadRequestException(
+      `${champ} n'est pas bonne : choisissez-la de nouveau`,
+    );
   return date;
 };
 
 const dateRequise = (value: unknown, champ: string) => {
   const date = dateOuNull(value, champ);
-  if (!date) throw new BadRequestException(`${champ} est obligatoire`);
+  if (!date) throw new BadRequestException(`À remplir : ${minuscule(champ)}`);
   return date;
 };
 
@@ -116,11 +125,7 @@ export class FraisScolariteService {
         }),
         this.boursesAConfirmer(),
       ]);
-    const annee =
-      rawAnnee?.trim() ||
-      annees.find((item) => item.statut === 'EN_COURS')?.libelle ||
-      annees[0]?.libelle ||
-      '';
+    const annee = rawAnnee?.trim() || anneeDuJour(annees)?.libelle || '';
     const [mois, annexes] = await Promise.all([
       this.prisma.moisScolarite.findMany({
         where: { anneeScolaire: annee },
@@ -166,7 +171,7 @@ export class FraisScolariteService {
 
   // Une case vide retire le tarif : la filière reprend le prix de son niveau.
   async enregistrerTarifs(body: Body) {
-    const tarifs = liste(body.tarifs, 'Les tarifs').flatMap((item) => {
+    const tarifs = liste(body.tarifs, 'Les prix').flatMap((item) => {
       if (item.montantMensuel === null || item.montantMensuel === '') return [];
       return [
         {
@@ -193,13 +198,17 @@ export class FraisScolariteService {
   private lireBourse(body: Body) {
     const modeScolarite = texte(body.modeScolarite, 'Le mode');
     if (!MODES_BOURSE.includes(modeScolarite))
-      throw new BadRequestException('Mode de bourse inconnu');
+      throw new BadRequestException(
+        'Ce choix est inconnu : actualisez la page',
+      );
     const verificationMoyenne =
       typeof body.verificationMoyenne === 'string'
         ? body.verificationMoyenne
         : 'SEMESTRE';
     if (!VERIFICATIONS.includes(verificationMoyenne))
-      throw new BadRequestException('Moment de vérification inconnu');
+      throw new BadRequestException(
+        'Ce choix est inconnu : actualisez la page',
+      );
     const moyenneVide =
       body.moyenneMinimale === null || body.moyenneMinimale === '';
     const moyenneMinimale = moyenneVide
@@ -212,25 +221,24 @@ export class FraisScolariteService {
         moyenneMinimale > 20)
     )
       throw new BadRequestException(
-        'La moyenne à conserver doit être comprise entre 0 et 20',
+        'La moyenne à garder doit être entre 0 et 20',
       );
-    const echeances = liste(body.echeances ?? [], 'Les échéances').map(
+    const echeances = liste(body.echeances ?? [], 'Les mois').map(
       (item, index) => ({
         ordre: index + 1,
-        libelle: texte(item.libelle, "Le nom de l'échéance"),
-        dateEcheance: dateRequise(item.dateEcheance, "La date de l'échéance"),
+        libelle: texte(item.libelle, 'Le nom du mois'),
+        dateEcheance: dateRequise(item.dateEcheance, 'La date limite'),
         montantAttendu:
           item.montantAttendu === null || item.montantAttendu === ''
             ? null
-            : montantValide(
-                item.montantAttendu,
-                "Le montant de l'échéance",
-              ).toFixed(2),
+            : montantValide(item.montantAttendu, 'Le montant du mois').toFixed(
+                2,
+              ),
       }),
     );
     if (modeScolarite === 'MOIS_FIXES' && !echeances.length)
       throw new BadRequestException(
-        'Indiquez au moins une échéance pour cette bourse',
+        'Écrivez au moins un mois à payer pour cette bourse',
       );
     return {
       nom: texte(body.nom, 'Le nom de la bourse'),
@@ -269,7 +277,7 @@ export class FraisScolariteService {
     try {
       const bourse = await this.prisma.$transaction(async (transaction) => {
         const type = await transaction.typeBourse.findUnique({ where: { id } });
-        if (!type) throw new NotFoundException('Bourse introuvable');
+        if (!type) throw new NotFoundException("Cette bourse n'existe plus");
         await transaction.typeBourse.update({ where: { id }, data });
         // Une échéance déjà encaissée par l'ancien système garde son historique.
         const encaissees = await transaction.echeanceBourse.findMany({
@@ -344,7 +352,7 @@ export class FraisScolariteService {
       const existant = await transaction.fraisAnnexe.findUnique({
         where: { id },
       });
-      if (!existant) throw new NotFoundException('Frais annexe introuvable');
+      if (!existant) throw new NotFoundException("Ce frais n'existe plus");
       const annexe = await transaction.fraisAnnexe.update({
         where: { id },
         data,
@@ -372,7 +380,7 @@ export class FraisScolariteService {
       const existant = await transaction.fraisAnnexe.findUnique({
         where: { id },
       });
-      if (!existant) throw new NotFoundException('Frais annexe introuvable');
+      if (!existant) throw new NotFoundException("Ce frais n'existe plus");
       const annexe = await transaction.fraisAnnexe.update({
         where: { id },
         data: { actif },
@@ -510,7 +518,9 @@ export class FraisScolariteService {
       });
     } catch (error) {
       if (isUniqueConstraintViolation(error))
-        throw new ConflictException('Une décision a déjà été prise');
+        throw new ConflictException(
+          'Un collègue vient déjà de décider pour cette bourse',
+        );
       throw error;
     }
   }
@@ -519,7 +529,8 @@ export class FraisScolariteService {
 
   async situation(id: string) {
     const situation = await situationScolarite(this.prisma, id);
-    if (!situation) throw new NotFoundException('Inscription introuvable');
+    if (!situation)
+      throw new NotFoundException("Cette inscription n'existe plus");
     const deja = situation.annexes.map((ligne) => ligne.fraisAnnexeId);
     const annexesDisponibles = await this.prisma.fraisAnnexe.findMany({
       where: {
@@ -535,7 +546,7 @@ export class FraisScolariteService {
 
   private async exigerInscription(id: string) {
     const existe = await this.prisma.inscription.count({ where: { id } });
-    if (!existe) throw new NotFoundException('Inscription introuvable');
+    if (!existe) throw new NotFoundException("Cette inscription n'existe plus");
   }
 
   async accorderReduction(id: string, body: Body) {
@@ -562,7 +573,7 @@ export class FraisScolariteService {
     await this.situation(id);
     const nombre = Number(body.nombre);
     if (!Number.isInteger(nombre) || nombre < 1)
-      throw new BadRequestException('Indiquez un nombre de mois valide');
+      throw new BadRequestException('Écrivez combien de mois sont à payer');
     await this.prisma.$transaction(async (transaction) => {
       await verrouillerDossier(transaction, id);
       const lignes = await transaction.ligneScolarite.findMany({
@@ -628,7 +639,10 @@ export class FraisScolariteService {
       where: { id: ligneId, inscriptionId: id },
       include: { paiements: { select: { montant: true } } },
     });
-    if (!ligne) throw new NotFoundException('Ligne introuvable');
+    if (!ligne)
+      throw new NotFoundException(
+        "Cette ligne n'existe plus : actualisez la page",
+      );
     return ligne;
   }
 
@@ -651,7 +665,7 @@ export class FraisScolariteService {
     ]);
     if (Number(autres._sum.montant ?? 0) + nouveauMontant < verse)
       throw new BadRequestException(
-        `L'étudiant a déjà versé ${verse} F : le total des mois ne peut pas être inférieur`,
+        `${francs(verse)} sont déjà payés : le total des mois ne peut pas être plus petit`,
       );
   }
 
@@ -667,7 +681,7 @@ export class FraisScolariteService {
       );
       if (montant < paye)
         throw new BadRequestException(
-          `${paye} F ont déjà été payés sur ce frais`,
+          `${francs(paye)} sont déjà payés pour ce frais : il ne peut pas coûter moins`,
         );
     }
     await this.prisma.$transaction([
@@ -742,7 +756,7 @@ export class FraisScolariteService {
     const annexe = await this.prisma.fraisAnnexe.findFirst({
       where: { id: texte(body.fraisAnnexeId, 'Le frais'), actif: true },
     });
-    if (!annexe) throw new NotFoundException('Frais annexe introuvable');
+    if (!annexe) throw new NotFoundException("Ce frais n'existe plus");
     try {
       await this.prisma.ligneScolarite.create({
         data: {
@@ -768,7 +782,9 @@ export class FraisScolariteService {
   private lireException(body: Body) {
     const mode = texte(body.mode, 'Le type d’exception');
     if (!MODES_EXCEPTION.includes(mode))
-      throw new BadRequestException('Type d’exception inconnu');
+      throw new BadRequestException(
+        'Ce choix est inconnu : actualisez la page',
+      );
     const valeur =
       mode === 'POURCENTAGE'
         ? pourcentage(body.valeur, 'La réduction')
@@ -776,8 +792,8 @@ export class FraisScolariteService {
           ? montantValide(body.valeur, 'Le montant')
           : null;
     if (mode === 'POURCENTAGE' && !valeur)
-      throw new BadRequestException('Indiquez une réduction supérieure à 0 %');
-    return { mode, valeur, motif: texte(body.motif, 'Le motif', 300) };
+      throw new BadRequestException('Écrivez une réduction plus grande que 0');
+    return { mode, valeur, motif: texte(body.motif, 'La raison', 300) };
   }
 
   // Sur un mois (désigné par son nom) ou sur un frais d'inscription du dossier.
@@ -790,18 +806,18 @@ export class FraisScolariteService {
       : await this.moisDe(id, texte(body.mois, 'Le mois'));
     if (cible.exception)
       throw new ConflictException(
-        'Cette ligne a déjà une exception : retirez-la d’abord',
+        "Il y a déjà un arrangement ici : enlevez-le d'abord",
       );
     if (cible.paye > 0 && cible.reste === 0)
-      throw new BadRequestException('Cette ligne est déjà entièrement payée');
+      throw new BadRequestException("C'est déjà entièrement payé");
     const montant = montantApresException(cible.montant, exception);
     if (montant > cible.montant)
       throw new BadRequestException(
-        `Le montant fixé dépasse ce qui est dû (${cible.montant} F)`,
+        `C'est plus que le prix : ${francs(cible.montant)}`,
       );
     if (montant < cible.paye)
       throw new BadRequestException(
-        `${cible.paye} F ont déjà été versés sur cette ligne : le montant ne peut pas descendre en dessous`,
+        `${francs(cible.paye)} sont déjà payés : le montant ne peut pas être plus petit`,
       );
     try {
       await this.prisma.$transaction(async (transaction) => {
@@ -824,7 +840,7 @@ export class FraisScolariteService {
     } catch (error) {
       if (isUniqueConstraintViolation(error))
         throw new ConflictException(
-          'Cette ligne a déjà une exception : retirez-la d’abord',
+          "Il y a déjà un arrangement ici : enlevez-le d'abord",
         );
       throw error;
     }
@@ -837,13 +853,14 @@ export class FraisScolariteService {
     const exception = await this.prisma.exceptionScolarite.findFirst({
       where: { id: exceptionId, inscriptionId: id },
     });
-    if (!exception) throw new NotFoundException('Exception introuvable');
+    if (!exception)
+      throw new NotFoundException("Cet arrangement n'existe plus");
     const cible = exception.elementDossierId
       ? await this.fraisInscriptionDe(id, exception.elementDossierId)
       : await this.moisDe(id, exception.mois ?? '', false);
     if (cible.paye > 0)
       throw new BadRequestException(
-        'Un paiement a déjà été reçu sur cette ligne : l’exception ne peut plus être retirée',
+        'Un paiement a déjà été reçu avec cet arrangement : il ne peut plus être enlevé',
       );
     await this.prisma.$transaction(async (transaction) => {
       await verrouillerDossier(transaction, id);
@@ -865,7 +882,8 @@ export class FraisScolariteService {
     const ligne = situation.mensualites.find(
       (item) => item.libelle === libelle,
     );
-    if (!ligne && obligatoire) throw new NotFoundException('Mois introuvable');
+    if (!ligne && obligatoire)
+      throw new NotFoundException("Ce mois n'existe plus");
     return {
       type: 'MOIS' as const,
       id: ligne?.id ?? null,
@@ -883,7 +901,7 @@ export class FraisScolariteService {
     const frais = situation.fraisInscription.find(
       (item) => item.id === elementDossierId,
     );
-    if (!frais) throw new NotFoundException('Frais introuvable');
+    if (!frais) throw new NotFoundException("Ce frais n'existe plus");
     return {
       type: 'FRAIS' as const,
       ...frais,

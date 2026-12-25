@@ -12,6 +12,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { CreateElementRequisDto } from './dto/create-element-requis.dto';
 import { SearchElementsRequisDto } from './dto/search-elements-requis.dto';
 import { UpdateElementRequisDto } from './dto/update-element-requis.dto';
+import { aChoisir, aRemplir } from '../common/champs';
 
 const CATEGORIES = ['DOCUMENT', 'FOURNITURE', 'FRAIS'] as const;
 const CONTEXTES = ['BOURSE', 'INSCRIPTION_DIRECTE', 'TOUS'] as const;
@@ -158,7 +159,7 @@ export class ElementsRequisService {
     }
 
     if (Object.keys(data).length === 0) {
-      throw new BadRequestException('Aucune information a modifier');
+      throw new BadRequestException('Rien à changer');
     }
 
     return this.prisma.elementRequis.update({
@@ -182,7 +183,7 @@ export class ElementsRequisService {
         },
       });
       if (!element) {
-        throw new NotFoundException('Element requis introuvable');
+        throw new NotFoundException("Cette pièce n'existe plus");
       }
       const {
         elementsDossier,
@@ -240,7 +241,7 @@ export class ElementsRequisService {
       select: { id: true },
     });
     if (!element) {
-      throw new NotFoundException('Element requis introuvable');
+      throw new NotFoundException("Cette pièce n'existe plus");
     }
   }
 
@@ -253,7 +254,7 @@ export class ElementsRequisService {
     }
     if (currentId && currentId === substituteId) {
       throw new BadRequestException(
-        'Un element ne peut pas etre son propre substitut',
+        'Une pièce ne peut pas se remplacer elle-même',
       );
     }
 
@@ -262,7 +263,7 @@ export class ElementsRequisService {
       select: { id: true },
     });
     if (!substitute) {
-      throw new NotFoundException('Element substitut introuvable');
+      throw new NotFoundException("La pièce de remplacement n'existe plus");
     }
   }
 
@@ -273,9 +274,7 @@ export class ElementsRequisService {
   ): T[number] {
     const normalized = value?.trim().toUpperCase();
     if (!normalized || !allowed.includes(normalized)) {
-      throw new BadRequestException(
-        `${field} doit etre parmi: ${allowed.join(', ')}`,
-      );
+      throw aChoisir(field);
     }
     return normalized;
   }
@@ -283,7 +282,7 @@ export class ElementsRequisService {
   private requiredString(value: string | undefined, field: string): string {
     const normalized = value?.trim();
     if (!normalized) {
-      throw new BadRequestException(`${field} est obligatoire`);
+      throw aRemplir(field);
     }
     return normalized;
   }
@@ -304,11 +303,11 @@ export class ElementsRequisService {
     }
     const parsed = Number(value);
     if (!Number.isFinite(parsed) || parsed < 0) {
-      throw new BadRequestException('montantAttendu doit etre positif');
+      throw new BadRequestException('Le montant doit être 0 ou plus');
     }
     if (!/^\d+(\.\d{1,2})?$/.test(String(value))) {
       throw new BadRequestException(
-        'montantAttendu doit avoir au maximum 2 decimales',
+        'Le montant a deux chiffres au plus après la virgule',
       );
     }
     return parsed.toFixed(2);

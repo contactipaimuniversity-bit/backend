@@ -5,12 +5,14 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { parRessemblance, rechercheSouple } from '../common/recherche';
 import { CloudinaryService, FichierRecu } from '../fichiers/cloudinary.service';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   Acteur,
   actionsPossibles,
   blocageAnnulation,
+  blocageEtape,
   blocageFacture,
   blocagePaiement,
   blocageReception,
@@ -25,6 +27,7 @@ import {
   ReglesFinance,
   roundMoney,
   STATUTS_A_EXECUTER,
+  STATUTS_RESERVES,
   texteOptionnel,
   texteRequis,
   voitTout,
@@ -67,6 +70,8 @@ const STATUTS: StatutDepense[] = [
 ];
 const PIECES_DEMANDE: TypePiece[] = ['LETTRE_DEMANDE', 'DEVIS', 'AUTRE'];
 const MODES = ['ESPECES', 'MOBILE_MONEY', 'VIREMENT', 'CHEQUE'] as const;
+const CATEGORIE_ARRETEE =
+  "Cette catégorie n'est plus utilisée : choisissez-en une autre";
 
 const DETAIL = {
   categorie: true,
@@ -94,6 +99,14 @@ type DepenseResume = {
   montantFacture: unknown;
   categorie: { livraisonRequise: boolean };
   decaissements: Array<{ montant: unknown }>;
+};
+
+// Ce qui empêche encore d'envoyer une demande : l'écran le dit avant, avec de
+// quoi le régler sur place.
+export type ManqueDepense = {
+  quoi: 'FOURNISSEUR' | 'CATEGORIE' | 'DEVIS' | 'LETTRE' | 'ANNEE' | 'BUDGET';
+  texte: string;
+  budget?: { exerciceId: string; exercice: string; disponible: string };
 };
 
 export type DepenseBody = {
@@ -162,40 +175,59 @@ export class DepensesService {
   ) {
     const page = Math.max(1, Number(query.page) || 1);
     const limit = Math.min(100, Math.max(1, Number(query.limit) || 20));
-    const statut = STATUTS.find((item) => item === query.statut);
+    // Un ou plusieurs états, séparés par des virgules.
+    const demandes = (query.statut ?? '').split(',').map((item) => item.trim());
+    const statuts = STATUTS.filter((item) => demandes.includes(item));
     const q = query.q?.trim();
-    const where = {
+    const visibles = {
       // Sans rôle de contrôle, on ne voit que ses propres demandes.
       ...(query.vue === 'mes' || !voitTout(acteur)
         ? { initiateurId: acteur.id }
         : {}),
-      ...(statut ? { statut } : {}),
-      ...(q
-        ? {
-            OR: [
-              { numero: { contains: q, mode: 'insensitive' as const } },
-              { objet: { contains: q, mode: 'insensitive' as const } },
-              { initiateurNom: { contains: q, mode: 'insensitive' as const } },
-              {
-                fournisseur: {
-                  nom: { contains: q, mode: 'insensitive' as const },
-                },
-              },
-            ],
-          }
-        : {}),
+      ...(statuts.length ? { statut: { in: statuts } } : {}),
     };
-    const [total, depenses, regles] = await Promise.all([
+    // Ce qu'on achète, son numéro, le demandeur ou le fournisseur, même mal écrits.
+    const trouvees = q
+      ? rechercheSouple(
+          (
+            await this.prisma.depense.findMany({
+              where: visibles,
+              select: {
+                id: true,
+                numero: true,
+                objet: true,
+                initiateurNom: true,
+                fournisseur: { select: { nom: true } },
+              },
+              orderBy: { dateCreation: 'desc' },
+            })
+          ).map((depense) => ({
+            id: depense.id,
+            textes: [
+              depense.objet,
+              depense.numero,
+              depense.initiateurNom,
+              depense.fournisseur?.nom,
+            ],
+          })),
+          q,
+        )
+      : null;
+    const where = trouvees ? { id: { in: trouvees } } : visibles;
+    const choisies = trouvees?.slice((page - 1) * limit, page * limit);
+    const [total, lignes, regles] = await Promise.all([
       this.prisma.depense.count({ where }),
       this.prisma.depense.findMany({
-        where,
+        where: choisies ? { id: { in: choisies } } : where,
         include: RESUME,
         orderBy: [{ dateCreation: 'desc' }, { numero: 'desc' }],
-        skip: (page - 1) * limit,
-        take: limit,
+        ...(choisies ? {} : { skip: (page - 1) * limit, take: limit }),
       }),
       this.finances.regles(),
     ]);
+    const depenses = choisies
+      ? parRessemblance(lignes, choisies, ({ id }) => id)
+      : lignes;
     return {
       data: depenses.map((depense) => this.presenter(depense, acteur, regles)),
       meta: {
@@ -229,7 +261,11 @@ export class DepensesService {
   async aExecuter(acteur: Acteur) {
     const [depenses, regles] = await Promise.all([
       this.prisma.depense.findMany({
-        where: { statut: { in: [...STATUTS_A_EXECUTER] } },
+        where: {
+          statut: { in: [...STATUTS_A_EXECUTER] },
+          // Sans rôle de contrôle, on ne suit que ses propres demandes.
+          ...(voitTout(acteur) ? {} : { initiateurId: acteur.id }),
+        },
         include: RESUME,
         orderBy: { dateBonCommande: 'asc' },
       }),
@@ -276,7 +312,7 @@ export class DepensesService {
       where: { id },
       include: DETAIL,
     });
-    if (!depense) throw new NotFoundException('Dépense introuvable');
+    if (!depense) throw new NotFoundException("Cette dépense n'existe plus");
     if (depense.initiateurId !== acteur.id && !voitTout(acteur))
       throw new ForbiddenException(
         'Cette dépense ne fait pas partie de vos demandes',
@@ -297,8 +333,12 @@ export class DepensesService {
           depense.id,
         )
       : null;
+    const aEnvoyer =
+      depense.statut === 'BROUILLON' && depense.initiateurId === acteur.id;
     return {
       ...this.presenter(depense, acteur, regles),
+      manques: aEnvoyer ? (await this.avantEnvoi(depense, regles)).manques : [],
+      attend: await this.quiPeutContinuer(this.circuit(depense), regles),
       // Budget restant de la catégorie avant cette dépense : aide à la décision.
       budget: budget
         ? {
@@ -307,6 +347,81 @@ export class DepensesService {
           }
         : null,
     };
+  }
+
+  // Ceux qui peuvent faire l'étape suivante, pour savoir à qui parler.
+  private async quiPeutContinuer(
+    circuit: DepenseCircuit,
+    regles: ReglesFinance,
+  ): Promise<string[]> {
+    if (
+      ![...STATUTS_RESERVES, ...STATUTS_A_EXECUTER].some(
+        (statut) => statut === circuit.statut,
+      )
+    )
+      return [];
+    return this.finances.nomsDeCeuxQui(
+      (compte) => blocageEtape(circuit, compte, regles) === null,
+    );
+  }
+
+  private async avantEnvoi(
+    depense: {
+      id: string;
+      montant: unknown;
+      fournisseurId: string | null;
+      categorieId: string;
+      categorie: { nom: string; actif: boolean };
+      pieces: Array<{ type: string }>;
+    },
+    regles: ReglesFinance,
+    client: PrismaService | Transaction = this.prisma,
+  ) {
+    const manques: ManqueDepense[] = [];
+    const aPiece = (type: TypePiece) =>
+      depense.pieces.some((piece) => piece.type === type);
+    if (!depense.fournisseurId)
+      manques.push({
+        quoi: 'FOURNISSEUR',
+        texte: 'Il manque le fournisseur ou la personne à payer',
+      });
+    if (!depense.categorie.actif)
+      manques.push({ quoi: 'CATEGORIE', texte: CATEGORIE_ARRETEE });
+    if (!aPiece('DEVIS'))
+      manques.push({ quoi: 'DEVIS', texte: 'Il manque le devis' });
+    if (!aPiece('LETTRE_DEMANDE'))
+      manques.push({ quoi: 'LETTRE', texte: 'Il manque la lettre de demande' });
+
+    const exercice = await this.finances.exerciceOuvert(new Date(), client);
+    if (!exercice) {
+      manques.push({
+        quoi: 'ANNEE',
+        texte: "Aucune année de budget n'est ouverte aujourd'hui",
+      });
+      return { manques, exercice: null, horsBudget: false };
+    }
+    const montant = Number(depense.montant);
+    const { budget, disponible } = await this.finances.disponible(
+      exercice.id,
+      depense.categorieId,
+      client,
+      depense.id,
+    );
+    const horsBudget = montant > disponible;
+    if (horsBudget && regles.budgetBloquant)
+      manques.push({
+        quoi: 'BUDGET',
+        texte:
+          budget === 0
+            ? `Aucun argent n'est prévu pour « ${depense.categorie.nom} » dans le budget ${exercice.libelle}`
+            : `Il ne reste que ${Math.max(0, disponible).toLocaleString('fr-FR')} F pour « ${depense.categorie.nom} », et la demande est de ${montant.toLocaleString('fr-FR')} F`,
+        budget: {
+          exerciceId: exercice.id,
+          exercice: exercice.libelle,
+          disponible: disponible.toFixed(2),
+        },
+      });
+    return { manques, exercice, horsBudget };
   }
 
   // ---------- Outils ----------
@@ -358,7 +473,7 @@ export class DepensesService {
     });
     if (result.count !== 1)
       throw new ConflictException(
-        "Cette dépense vient d'être traitée par quelqu'un d'autre : actualisez la page",
+        "Quelqu'un d'autre vient de traiter cette dépense : rouvrez-la pour voir où elle en est",
       );
   }
 
@@ -366,7 +481,7 @@ export class DepensesService {
     const objet = texteRequis(body.objet, "L'objet de la dépense", 3, 200);
     const justification = texteRequis(
       body.justification,
-      "L'utilité de la dépense",
+      'La raison de la dépense',
       10,
       1000,
     );
@@ -381,30 +496,31 @@ export class DepensesService {
         ? this.prisma.fournisseur.findUnique({ where: { id: fournisseurId } })
         : null,
     ]);
-    if (!categorie?.actif)
-      throw new BadRequestException('Catégorie de dépense indisponible');
+    if (!categorie?.actif) throw new BadRequestException(CATEGORIE_ARRETEE);
     if (fournisseurId && !fournisseur?.actif)
-      throw new BadRequestException('Fournisseur indisponible');
+      throw new BadRequestException(
+        "Ce fournisseur n'est plus utilisé : choisissez-en un autre",
+      );
 
     if (!Array.isArray(body.lignes) || body.lignes.length === 0)
-      throw new BadRequestException('Ajoutez au moins une ligne à la demande');
+      throw new BadRequestException("Dites ce qu'il faut acheter ou payer");
     if (body.lignes.length > 50)
       throw new BadRequestException('Une demande est limitée à 50 lignes');
     const lignes = (body.lignes as Array<Record<string, unknown>>).map(
       (ligne, index) => ({
         designation: texteRequis(
           ligne?.designation,
-          `Ligne ${index + 1} · désignation`,
+          `Ligne ${index + 1} : ce qu'il faut acheter`,
           2,
           200,
         ),
         quantite: parseMontant(
           ligne?.quantite,
-          `Ligne ${index + 1} · quantité`,
+          `Ligne ${index + 1} : la quantité`,
         ),
         prixUnitaire: parseMontant(
           ligne?.prixUnitaire,
-          `Ligne ${index + 1} · prix unitaire`,
+          `Ligne ${index + 1} : le prix`,
         ),
         ordre: index + 1,
       }),
@@ -416,7 +532,9 @@ export class DepensesService {
       ),
     );
     if (montant > 9_999_999_999.99)
-      throw new BadRequestException('Le montant dépasse la limite autorisée');
+      throw new BadRequestException(
+        'Ce montant est trop grand : vérifiez les zéros',
+      );
     return {
       objet,
       justification,
@@ -461,10 +579,12 @@ export class DepensesService {
     const depense = await this.charger(id, acteur);
     if (depense.initiateurId !== acteur.id)
       throw new ForbiddenException(
-        'Seul le demandeur peut modifier sa demande',
+        'Seule la personne qui a fait la demande peut la changer',
       );
     if (depense.statut !== 'BROUILLON')
-      throw new ConflictException("Une demande soumise n'est plus modifiable");
+      throw new ConflictException(
+        'Cette demande est déjà envoyée : elle ne change plus',
+      );
     return depense;
   }
 
@@ -491,7 +611,7 @@ export class DepensesService {
     const typePiece = PIECES_DEMANDE.find((item) => item === type);
     if (!typePiece)
       throw new BadRequestException(
-        'Type de pièce attendu : lettre de demande, devis ou autre',
+        'Pièce inconnue : lettre de demande, devis ou autre',
       );
     const verifie = this.cloudinary.verifier(fichier, 'Pièce jointe');
     const heberge = await this.cloudinary.envoyer(
@@ -525,7 +645,7 @@ export class DepensesService {
   async removePiece(id: string, pieceId: string, acteur: Acteur) {
     const depense = await this.brouillonDe(id, acteur);
     const piece = depense.pieces.find((item) => item.id === pieceId);
-    if (!piece) throw new NotFoundException('Pièce introuvable');
+    if (!piece) throw new NotFoundException("Ce fichier n'existe plus");
     await this.prisma.depensePiece.delete({ where: { id: pieceId } });
     void this.cloudinary.supprimer(piece.publicId, piece.typeRessource);
     return this.findOne(id, acteur);
@@ -533,47 +653,19 @@ export class DepensesService {
 
   async soumettre(id: string, acteur: Acteur) {
     const depense = await this.brouillonDe(id, acteur);
-    if (!depense.fournisseurId)
-      throw new BadRequestException(
-        'Indiquez le fournisseur ou le bénéficiaire avant de soumettre',
-      );
-    for (const [type, libelle] of [
-      ['LETTRE_DEMANDE', "la lettre de demande d'achat"],
-      ['DEVIS', 'le devis'],
-    ] as const)
-      if (!depense.pieces.some((piece) => piece.type === type))
-        throw new BadRequestException(
-          `Joignez ${libelle} avant de soumettre la demande`,
-        );
-    if (!depense.categorie.actif)
-      throw new BadRequestException('Catégorie de dépense indisponible');
-
     const regles = await this.finances.regles();
-    const montant = Number(depense.montant);
     await this.prisma.$transaction(async (transaction) => {
-      const exercice = await this.finances.exerciceOuvert(
-        new Date(),
+      const { manques, exercice, horsBudget } = await this.avantEnvoi(
+        depense,
+        regles,
         transaction,
       );
-      if (!exercice)
+      if (manques.length || !exercice)
         throw new BadRequestException(
-          'Aucun exercice budgétaire ouvert ne couvre la date du jour : la direction financière doit en ouvrir un',
-        );
-      const { budget, disponible } = await this.finances.disponible(
-        exercice.id,
-        depense.categorieId,
-        transaction,
-        id,
-      );
-      const horsBudget = montant > disponible;
-      if (horsBudget && regles.budgetBloquant)
-        throw new BadRequestException(
-          budget === 0
-            ? `Aucun budget n'est prévu pour « ${depense.categorie.nom} » sur l'exercice ${exercice.libelle}`
-            : `Budget insuffisant pour « ${depense.categorie.nom} » : ${Math.max(0, disponible).toLocaleString('fr-FR')} F disponibles pour une demande de ${montant.toLocaleString('fr-FR')} F`,
+          manques.map((manque) => manque.texte).join('. '),
         );
       const niveaux = niveauxRequis(
-        montant,
+        Number(depense.montant),
         regles.seuilDoubleValidation,
         horsBudget,
       );
@@ -588,15 +680,15 @@ export class DepensesService {
       await this.tracer(
         transaction,
         id,
-        'Soumission pour validation',
+        'Demande envoyée',
         'SOUMISE',
         acteur,
         [
-          niveaux === 2 ? 'Double validation exigée' : null,
-          horsBudget ? 'Dépassement du budget de la catégorie' : null,
+          niveaux === 2 ? 'Il faut deux accords' : null,
+          horsBudget ? 'Dépasse le budget prévu' : null,
         ]
           .filter(Boolean)
-          .join(' · '),
+          .join('. '),
       );
     });
     return this.findOne(id, acteur);
@@ -612,7 +704,7 @@ export class DepensesService {
     await this.prisma.$transaction(async (transaction) => {
       if (depense.exercice?.cloture)
         throw new ConflictException(
-          "L'exercice de cette dépense est clôturé : elle doit être annulée puis représentée",
+          "L'année de budget de cette dépense est terminée : annulez-la, puis refaites la demande",
         );
       const premier = depense.statut === 'SOUMISE';
       const finale = !premier || depense.niveauxRequis === 1;
@@ -643,9 +735,9 @@ export class DepensesService {
         id,
         premier
           ? finale
-            ? 'Validation · bon de commande émis'
-            : 'Première validation'
-          : 'Validation finale · bon de commande émis',
+            ? 'Acceptée, bon de commande prêt'
+            : 'Premier accord donné'
+          : 'Deuxième accord donné, bon de commande prêt',
         statut,
         acteur,
         note,
@@ -657,7 +749,7 @@ export class DepensesService {
   async rejeter(id: string, motif: unknown, acteur: Acteur) {
     const depense = await this.charger(id, acteur);
     exiger(blocageValidation(this.circuit(depense), acteur));
-    const motifRejet = texteRequis(motif, 'Le motif du rejet', 10, 500);
+    const motifRejet = texteRequis(motif, 'La raison du refus', 10, 500);
     await this.prisma.$transaction(async (transaction) => {
       await this.transition(transaction, id, [depense.statut], {
         statut: 'REJETEE',
@@ -666,7 +758,7 @@ export class DepensesService {
       await this.tracer(
         transaction,
         id,
-        'Rejet de la demande',
+        'Refusée',
         'REJETEE',
         acteur,
         motifRejet,
@@ -681,7 +773,7 @@ export class DepensesService {
     const depense = await this.charger(id, acteur);
     if (depense.initiateurId !== acteur.id)
       throw new ForbiddenException(
-        'Seul le demandeur peut reprendre sa demande',
+        'Seule la personne qui a fait la demande peut la reprendre',
       );
     await this.prisma.$transaction(async (transaction) => {
       await this.transition(transaction, id, ['REJETEE'], {
@@ -700,7 +792,7 @@ export class DepensesService {
       await this.tracer(
         transaction,
         id,
-        'Reprise pour correction',
+        'Reprise pour être corrigée',
         'BROUILLON',
         acteur,
       );
@@ -713,7 +805,7 @@ export class DepensesService {
     exiger(blocageAnnulation(this.circuit(depense), acteur));
     const motifAnnulation = texteRequis(
       motif,
-      "Le motif de l'annulation",
+      "La raison de l'annulation",
       10,
       500,
     );
@@ -725,7 +817,7 @@ export class DepensesService {
       await this.tracer(
         transaction,
         id,
-        'Annulation',
+        'Annulée',
         'ANNULEE',
         acteur,
         motifAnnulation,
@@ -750,15 +842,18 @@ export class DepensesService {
       1,
       80,
     );
-    const dateReception = parseDate(body.dateReception, 'La date de réception');
+    const dateReception = parseDate(
+      body.dateReception,
+      'La date de la livraison',
+    );
     if (estDansLeFutur(dateReception))
       throw new BadRequestException(
-        'La date de réception ne peut pas être dans le futur',
+        "La date de la livraison n'est pas encore passée",
       );
     const conforme = String(body.conforme) === 'true';
     const commentaire = conforme
       ? texteOptionnel(body.commentaire)
-      : texteRequis(body.commentaire, 'Les réserves sur la livraison', 10, 500);
+      : texteRequis(body.commentaire, 'Le problème de la livraison', 10, 500);
     const heberge = await this.cloudinary.envoyer(
       this.cloudinary.verifier(fichier, 'Bon de livraison'),
       `ipaim/depenses/${depense.numero}`,
@@ -795,8 +890,8 @@ export class DepensesService {
         transaction,
         id,
         conforme
-          ? `Réception conforme · BL ${numeroBonLivraison}`
-          : `Livraison refusée (non conforme) · BL ${numeroBonLivraison}`,
+          ? `Livraison reçue, bon n° ${numeroBonLivraison}`
+          : `Livraison refusée, bon n° ${numeroBonLivraison}`,
         statut,
         acteur,
         commentaire,
@@ -822,7 +917,7 @@ export class DepensesService {
     const dateFacture = parseDate(body.dateFacture, 'La date de la facture');
     if (estDansLeFutur(dateFacture))
       throw new BadRequestException(
-        'La date de la facture ne peut pas être dans le futur',
+        "La date de la facture n'est pas encore passée",
       );
     const montantFacture = parseMontant(
       body.montantFacture,
@@ -831,7 +926,7 @@ export class DepensesService {
     // On ne paie jamais plus que ce qui a été validé et commandé.
     if (montantFacture > Number(depense.montant))
       throw new BadRequestException(
-        `La facture dépasse le montant validé (${Number(depense.montant).toLocaleString('fr-FR')} F) : une nouvelle demande est nécessaire pour le complément`,
+        `La facture est plus grande que le montant accepté (${Number(depense.montant).toLocaleString('fr-FR')} F) : faites une autre demande pour le reste`,
       );
     const doublon = await this.prisma.depense.findFirst({
       where: {
@@ -844,7 +939,7 @@ export class DepensesService {
     });
     if (doublon)
       throw new ConflictException(
-        `Cette facture du fournisseur est déjà enregistrée sur la dépense ${doublon.numero}`,
+        `Cette facture est déjà utilisée pour la dépense ${doublon.numero}`,
       );
     const heberge = await this.cloudinary.envoyer(
       this.cloudinary.verifier(fichier, 'Facture'),
@@ -871,7 +966,7 @@ export class DepensesService {
       await this.tracer(
         transaction,
         id,
-        `Facture ${numeroFacture} enregistrée · ${montantFacture.toLocaleString('fr-FR')} F`,
+        `Facture n° ${numeroFacture} de ${montantFacture.toLocaleString('fr-FR')} F`,
         'FACTUREE',
         acteur,
       );
@@ -895,26 +990,26 @@ export class DepensesService {
     );
     if (montant > reste)
       throw new BadRequestException(
-        `Le paiement dépasse le reste à payer (${reste.toLocaleString('fr-FR')} F)`,
+        `Il ne reste que ${reste.toLocaleString('fr-FR')} F à payer`,
       );
     const mode = MODES.find((item) => item === body.mode);
     if (!mode)
       throw new BadRequestException(
-        'Mode de paiement attendu : espèces, mobile money, virement ou chèque',
+        'Dites comment la dépense est payée : espèces, mobile money, virement ou chèque',
       );
     const reference =
       mode === 'ESPECES'
         ? texteOptionnel(body.reference, 120)
         : texteRequis(
             body.reference,
-            'La référence du paiement (n° de transaction, de virement ou de chèque)',
+            'Le numéro de la transaction, du virement ou du chèque',
             2,
             120,
           );
     const datePaiement = parseDate(body.datePaiement, 'La date du paiement');
     if (estDansLeFutur(datePaiement))
       throw new BadRequestException(
-        'La date du paiement ne peut pas être dans le futur',
+        "La date du paiement n'est pas encore passée",
       );
     // La preuve (reçu, bordereau) est facultative mais conservée si fournie.
     const heberge = fichier?.buffer?.length
@@ -934,7 +1029,7 @@ export class DepensesService {
       });
       if (roundMoney(Number(dejaPaye._sum.montant ?? 0)) !== circuit.totalPaye)
         throw new ConflictException(
-          "Un paiement vient d'être enregistré sur cette dépense : actualisez la page",
+          "Quelqu'un vient de payer cette dépense : rouvrez-la pour voir ce qui reste",
         );
       const numero = await this.numero(transaction, 'DEC');
       await transaction.decaissement.create({
@@ -962,7 +1057,7 @@ export class DepensesService {
       await this.tracer(
         transaction,
         id,
-        `${solde ? 'Paiement soldé' : 'Paiement partiel'} · ${numero} · ${montant.toLocaleString('fr-FR')} F`,
+        `${solde ? 'Payée en entier' : 'Payée en partie'} : ${montant.toLocaleString('fr-FR')} F (${numero})`,
         statut,
         acteur,
         reference,

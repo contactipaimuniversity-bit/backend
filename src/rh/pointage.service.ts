@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Acteur, peut } from '../common/acteur';
+import { maintenantLocal } from '../common/heure-locale';
 import {
   estDansLeFutur,
   minutes,
@@ -52,9 +53,7 @@ export class PointageService {
       ),
     );
     if (estDansLeFutur(debut))
-      throw new BadRequestException(
-        "Le pointage d'un jour à venir n'est pas possible",
-      );
+      throw new BadRequestException("Ce jour n'est pas encore arrivé");
     return { debut, fin: new Date(debut.getTime() + JOUR_MS - 1) };
   }
 
@@ -87,7 +86,8 @@ export class PointageService {
 
   async personnel(rawDate: unknown) {
     const { debut, fin } = this.jour(rawDate);
-    const [horaires, employes] = await Promise.all([
+    const [payes, horaires, employes] = await Promise.all([
+      this.payesDuMois(debut.getUTCFullYear(), debut.getUTCMonth() + 1),
       this.rh.parametres(),
       this.prisma.employe.findMany({
         where: {
@@ -133,6 +133,8 @@ export class PointageService {
           pointage,
           absence,
           conge,
+          // Sa paie de ce mois est faite : une absence ne s'ajoute ni ne s'efface plus.
+          paieFaite: payes.has(employe.id),
           ...(pointage
             ? this.ecarts(pointage, horaires)
             : {
@@ -166,10 +168,13 @@ export class PointageService {
 
   private async employePointe(id: string) {
     const employe = await this.prisma.employe.findUnique({ where: { id } });
-    if (!employe) throw new NotFoundException('Employé introuvable');
+    if (!employe)
+      throw new NotFoundException(
+        "Cette personne n'est plus dans la liste du personnel",
+      );
     if (!CATEGORIES_POINTEES.includes(employe.categorie))
       throw new BadRequestException(
-        'Un enseignant émarge sur ses créneaux de cours, pas à la journée',
+        'Un professeur se note cours par cours, pas à la journée',
       );
     return employe;
   }
@@ -184,24 +189,23 @@ export class PointageService {
     const heureArrivee = heure(body.heureArrivee, "L'heure d'arrivée");
     const heureDepart = heure(body.heureDepart, "L'heure de départ");
     if (heureDepart && !heureArrivee)
-      throw new BadRequestException(
-        "L'heure d'arrivée se saisit avant l'heure de départ",
-      );
+      throw new BadRequestException("Mettez aussi l'heure d'arrivée");
     if (
       heureArrivee &&
       heureDepart &&
       minutes(heureDepart) <= minutes(heureArrivee)
     )
       throw new BadRequestException(
-        "L'heure de départ doit suivre l'heure d'arrivée",
+        "L'heure de départ doit être après l'heure d'arrivée",
       );
-    const absence = await this.prisma.absencePersonnel.findFirst({
-      where: { employeId, date: { gte: debut, lte: fin } },
-    });
-    if (absence && heureArrivee)
-      throw new ConflictException(
-        "Cette personne est notée absente ce jour-là : retirez d'abord l'absence",
-      );
+    // La personne est venue : l'absence notée ce jour-là était une erreur. Elle
+    // s'enlève par le dossier, qui refuse si la paie du mois est déjà validée.
+    if (heureArrivee)
+      for (const absence of await this.prisma.absencePersonnel.findMany({
+        where: { employeId, date: { gte: debut, lte: fin } },
+        select: { id: true },
+      }))
+        await this.rh.removeAbsence(absence.id);
     const observation = texteOptionnel(body.observation, 200);
     if (!heureArrivee && !observation)
       await this.prisma.pointagePersonnel.deleteMany({
@@ -339,7 +343,42 @@ export class PointageService {
 
   // ---------- Enseignants : émargement par créneau ----------
 
-  async enseignants(rawDate: unknown) {
+  /** Ce que la paie a déjà compté : les paies validées, et les professeurs de celle de ce mois. */
+  // Ceux dont la paie de ce mois est validée.
+  private async payesDuMois(annee: number, mois: number) {
+    const bulletins = await this.prisma.bulletinPaie.findMany({
+      where: { periode: { annee, mois, statut: { not: 'OUVERTE' } } },
+      select: { employeId: true },
+    });
+    return new Set(bulletins.map((bulletin) => bulletin.employeId));
+  }
+
+  private async paiesFaites(annee: number, mois: number) {
+    const [validees, professeurs] = await Promise.all([
+      this.prisma.periodePaie.findMany({
+        where: { statut: { not: 'OUVERTE' } },
+        select: { id: true },
+      }),
+      this.payesDuMois(annee, mois),
+    ]);
+    const paies = new Set(validees.map((paie) => paie.id));
+    // Un cours payé, ou d'un mois payé. Venu noté après la paie, sans appel : ses heures attendent la prochaine.
+    return (
+      enseignantId?: string | null,
+      seance?: { contenu: string; periodePaieId: string | null },
+    ) =>
+      Boolean(
+        (seance?.periodePaieId && paies.has(seance.periodePaieId)) ||
+        (enseignantId &&
+          professeurs.has(enseignantId) &&
+          seance?.contenu !== CAHIER_A_COMPLETER),
+      );
+  }
+
+  async enseignants(
+    rawDate: unknown,
+    paies?: ReturnType<PointageService['paiesFaites']>,
+  ) {
     const { debut, fin } = this.jour(rawDate);
     const creneaux = await this.prisma.creneau.findMany({
       where: {
@@ -368,7 +407,9 @@ export class PointageService {
       orderBy: [{ heureDebut: 'asc' }],
     });
     const jourDit = { date: { gte: debut, lte: fin } };
-    const [seances, absences] = await Promise.all([
+    const [heuresFigees, seances, absences] = await Promise.all([
+      paies ??
+        this.paiesFaites(debut.getUTCFullYear(), debut.getUTCMonth() + 1),
       this.prisma.seanceCours.findMany({
         where: jourDit,
         include: {
@@ -379,6 +420,7 @@ export class PointageService {
               classe: { include: { filiere: true } },
             },
           },
+          _count: { select: { absences: true } },
         },
         orderBy: { heureDebut: 'asc' },
       }),
@@ -395,12 +437,33 @@ export class PointageService {
         if (vus.has(creneau.regroupement)) return [];
         vus.add(creneau.regroupement);
       }
-      const classes = creneau.regroupement
-        ? creneaux
-            .filter((item) => item.regroupement === creneau.regroupement)
-            .map((item) => nomClasse(item.cours.classe))
-            .sort((first, second) => first.localeCompare(second, 'fr'))
-        : [nomClasse(creneau.cours.classe)];
+      // Une ligne par classe qui suit ce cours : chacune a son appel.
+      const parClasse = (
+        creneau.regroupement
+          ? creneaux.filter(
+              (item) => item.regroupement === creneau.regroupement,
+            )
+          : [creneau]
+      )
+        .map((item) => {
+          const tenue = seances.find(
+            (seance) =>
+              seance.coursId === item.coursId &&
+              seance.heureDebut === item.heureDebut,
+          );
+          return {
+            coursId: item.coursId,
+            classeId: item.cours.classeId,
+            classe: nomClasse(item.cours.classe),
+            seanceId: tenue?.id ?? null,
+            appelFait: tenue ? tenue.contenu !== CAHIER_A_COMPLETER : false,
+            absents: tenue?._count.absences ?? 0,
+          };
+        })
+        .sort((first, second) =>
+          first.classe.localeCompare(second.classe, 'fr'),
+        );
+      const classes = parClasse.map((item) => item.classe);
       const seance = seances.find(
         (item) =>
           item.coursId === creneau.coursId &&
@@ -418,10 +481,15 @@ export class PointageService {
           heureFin: creneau.heureFin,
           classe: classes.join(' · '),
           commun: classes.length > 1,
+          parClasse,
           matiere: creneau.cours.matiere.nom,
           salle: creneau.salle?.nom ?? null,
           enseignant: seance?.enseignant ?? creneau.cours.enseignant,
           etat: seance ? 'PRESENT' : absence ? 'ABSENT' : 'A_POINTER',
+          heuresFigees: heuresFigees(
+            (seance?.enseignant ?? creneau.cours.enseignant)?.id,
+            seance,
+          ),
           seance: seance
             ? {
                 id: seance.id,
@@ -470,31 +538,82 @@ export class PointageService {
         .filter((seance) => !prevus.has(cle(seance.coursId, seance.heureDebut)))
         .map((seance) => ({
           id: seance.id,
+          coursId: seance.coursId,
+          classeId: seance.cours.classeId,
           heureDebut: seance.heureDebut,
           dureeMinutes: seance.dureeMinutes,
+          appelFait: seance.contenu !== CAHIER_A_COMPLETER,
+          absents: seance._count.absences,
           classe: nomClasse(seance.cours.classe),
           matiere: seance.cours.matiere.nom,
           enseignant: seance.enseignant,
+          heuresFigees: heuresFigees(seance.enseignantId, seance),
         })),
     };
   }
 
+  // Le compte d'un enseignant sans autre fonction : il n'a affaire qu'à ses
+  // propres cours. Vide pour la scolarité, la RH et l'administration.
+  private async enseignantSeul(acteur: Acteur): Promise<string | null> {
+    if (
+      ['hr', 'academics', 'deliberations'].some((zone) =>
+        peut(acteur, `view:${zone}`),
+      )
+    )
+      return null;
+    const employe = await this.prisma.employe.findUnique({
+      where: { utilisateurId: acteur.id },
+      select: { id: true, categorie: true },
+    });
+    return employe?.categorie.startsWith('ENSEIGNANT') ? employe.id : null;
+  }
+
+  // Les cours d'un jour, tels que cette personne peut les voir.
+  async enseignantsPour(rawDate: unknown, acteur: Acteur) {
+    const [jour, seul] = await Promise.all([
+      this.enseignants(rawDate),
+      this.enseignantSeul(acteur),
+    ]);
+    if (!seul) return { ...jour, seulementLesSiens: false };
+    const lignes = jour.lignes.filter((ligne) => ligne.enseignant?.id === seul);
+    const compter = (etat: string) =>
+      lignes.filter((ligne) => ligne.etat === etat).length;
+    return {
+      ...jour,
+      seulementLesSiens: true,
+      synthese: {
+        creneaux: lignes.length,
+        presents: compter('PRESENT'),
+        absents: compter('ABSENT'),
+        aPointer: compter('A_POINTER'),
+      },
+      lignes,
+      exceptionnelles: jour.exceptionnelles.filter(
+        (seance) => seance.enseignant?.id === seul,
+      ),
+    };
+  }
+
   // Le créneau, à condition qu'il tombe bien le jour pointé.
-  private async creneauDuJour(creneauId: unknown, debut: Date) {
+  private async creneauDuJour(creneauId: unknown, debut: Date, acteur: Acteur) {
     const creneau = await this.prisma.creneau.findUnique({
-      where: { id: texteRequis(creneauId, 'Le créneau') },
+      where: { id: texteRequis(creneauId, 'Le cours') },
       include: {
         cours: { include: { classe: { include: { anneeAcademique: true } } } },
       },
     });
-    if (!creneau) throw new NotFoundException('Créneau introuvable');
+    if (!creneau)
+      throw new NotFoundException("Ce cours n'est plus dans l'emploi du temps");
+    const seul = await this.enseignantSeul(acteur);
+    if (seul && creneau.cours.enseignantId !== seul)
+      throw new NotFoundException("Ce cours n'est pas l'un des vôtres");
     if (creneau.jour !== debut.getUTCDay())
-      throw new BadRequestException(
-        "Ce créneau n'a pas lieu ce jour-là : l'émargement suit l'emploi du temps",
-      );
+      throw new BadRequestException("Ce cours n'a pas lieu ce jour-là");
     const annee = creneau.cours.classe.anneeAcademique;
     if (annee.statut === 'CLOTUREE')
-      throw new ConflictException('Cette année académique est clôturée');
+      throw new ConflictException(
+        'Cette année est terminée : plus rien ne peut y être changé',
+      );
     if (debut < annee.dateDebut || debut > annee.dateFin)
       throw new BadRequestException(
         `La date est en dehors de l'année ${annee.libelle}`,
@@ -519,7 +638,7 @@ export class PointageService {
 
   async marquerPresent(body: Body, acteur: Acteur) {
     const { debut } = this.jour(body.date);
-    const premier = await this.creneauDuJour(body.creneauId, debut);
+    const premier = await this.creneauDuJour(body.creneauId, debut, acteur);
     const heures = {
       arrivee:
         body.heureArrivee === undefined || body.heureArrivee === ''
@@ -543,14 +662,14 @@ export class PointageService {
   ) {
     if (minutes(heures.depart) <= minutes(heures.arrivee))
       throw new BadRequestException(
-        "L'heure de départ doit suivre l'heure d'arrivée",
+        "L'heure de départ doit être après l'heure d'arrivée",
       );
     const duree =
       Math.min(minutes(heures.depart), minutes(creneau.heureFin)) -
       Math.max(minutes(heures.arrivee), minutes(creneau.heureDebut));
     if (duree <= 0)
       throw new BadRequestException(
-        `Ces heures sont en dehors du créneau (${creneau.heureDebut} – ${creneau.heureFin}) : rien ne serait payé. Marquez plutôt l'enseignant absent.`,
+        `Ces heures sont en dehors du cours (${creneau.heureDebut} à ${creneau.heureFin}) : rien ne serait payé. Notez plutôt le professeur absent.`,
       );
     return duree;
   }
@@ -570,7 +689,7 @@ export class PointageService {
     const enseignantId = creneau.cours.enseignantId;
     if (!enseignantId)
       throw new BadRequestException(
-        "Aucun enseignant n'est affecté à ce cours : affectez-en un dans la classe",
+        "Cette matière n'a pas encore de professeur : choisissez-le, puis notez le cours",
       );
     const existante = await this.prisma.seanceCours.findFirst({
       where: {
@@ -587,7 +706,7 @@ export class PointageService {
         });
         if (paie && paie.statut !== 'OUVERTE')
           throw new ConflictException(
-            'Cette séance a déjà été payée à son enseignant : ses heures ne changent plus',
+            'Ce cours a déjà été payé au professeur : ses heures ne changent plus',
           );
       }
       await this.prisma.seanceCours.update({
@@ -627,7 +746,7 @@ export class PointageService {
 
   async marquerAbsent(body: Body, acteur: Acteur) {
     const { debut } = this.jour(body.date);
-    const premier = await this.creneauDuJour(body.creneauId, debut);
+    const premier = await this.creneauDuJour(body.creneauId, debut, acteur);
     for (const creneau of await this.creneauxLies(premier))
       await this.absentSurCreneau(creneau, debut, body, acteur);
     return this.enseignants(debut.toISOString());
@@ -647,7 +766,7 @@ export class PointageService {
     const enseignantId = creneau.cours.enseignantId;
     if (!enseignantId)
       throw new BadRequestException(
-        "Aucun enseignant n'est affecté à ce cours",
+        "Cette matière n'a pas encore de professeur : choisissez-le, puis notez le cours",
       );
     const seance = await this.prisma.seanceCours.findFirst({
       where: {
@@ -658,7 +777,7 @@ export class PointageService {
     });
     if (seance)
       throw new ConflictException(
-        "Cette séance est émargée comme tenue : annulez d'abord la présence",
+        'Ce cours est noté comme fait : effacez-le, puis notez l’absence',
       );
     const justifiee = body.justifiee === true;
     const donnees = {
@@ -666,7 +785,7 @@ export class PointageService {
       dureeMinutes: minutes(creneau.heureFin) - minutes(creneau.heureDebut),
       justifiee,
       motif: justifiee
-        ? texteRequis(body.motif, 'Le justificatif', 3, 300)
+        ? texteRequis(body.motif, 'La raison', 3, 300)
         : texteOptionnel(body.motif, 300),
       saisieParNom: acteur.nom,
     };
@@ -689,9 +808,9 @@ export class PointageService {
   }
 
   // Remet un créneau (et ceux du même cours commun) à « à pointer ».
-  async annulerEmargement(creneauId: string, rawDate: unknown) {
+  async annulerEmargement(creneauId: string, rawDate: unknown, acteur: Acteur) {
     const { debut } = this.jour(rawDate);
-    const premier = await this.creneauDuJour(creneauId, debut);
+    const premier = await this.creneauDuJour(creneauId, debut, acteur);
     for (const creneau of await this.creneauxLies(premier))
       await this.annulerSurCreneau(creneau, debut);
     return this.enseignants(debut.toISOString());
@@ -714,7 +833,7 @@ export class PointageService {
       // Un cahier de textes rempli ou un appel fait ne s'efface pas d'ici.
       if (seance.contenu !== CAHIER_A_COMPLETER || seance._count.absences)
         throw new ConflictException(
-          "Le cahier de textes ou l'appel de cette séance est déjà rempli : supprimez-la depuis « Enseignement »",
+          "L'appel de ce cours est déjà fait : ouvrez le cours, puis « Effacer ce cours »",
         );
       if (seance.periodePaieId) {
         const paie = await this.prisma.periodePaie.findUnique({
@@ -722,7 +841,7 @@ export class PointageService {
         });
         if (paie && paie.statut !== 'OUVERTE')
           throw new ConflictException(
-            'Cette séance a déjà été payée à son enseignant',
+            'Ce cours a déjà été payé au professeur : il ne change plus',
           );
       }
       await this.prisma.seanceCours.delete({ where: { id: seance.id } });
@@ -749,17 +868,21 @@ export class PointageService {
 
   // La feuille de pointage d'un enseignant : chacun de ses créneaux du mois,
   // jusqu'à aujourd'hui, avec ce qui a déjà été saisi.
-  async ficheEnseignant(query: {
-    employeId?: string;
-    annee?: string;
-    mois?: string;
-  }) {
-    const employeId = texteRequis(query.employeId, "L'enseignant");
+  async ficheEnseignant(
+    query: { employeId?: string; annee?: string; mois?: string },
+    acteur: Acteur,
+  ) {
+    const employeId =
+      (await this.enseignantSeul(acteur)) ??
+      texteRequis(query.employeId, 'Le professeur');
     const enseignant = await this.prisma.employe.findUnique({
       where: { id: employeId },
       select: { id: true, nom: true, prenom: true, matricule: true },
     });
-    if (!enseignant) throw new NotFoundException('Enseignant introuvable');
+    if (!enseignant)
+      throw new NotFoundException(
+        "Ce professeur n'est plus dans la liste du personnel",
+      );
     const { annee, moisNumero, mois } = this.moisDemande(query);
     const [creneaux, seances] = await Promise.all([
       this.prisma.creneau.findMany({
@@ -780,9 +903,10 @@ export class PointageService {
       seances.map((seance) => seance.date.toISOString().slice(0, 10)),
     );
     const dates: string[] = [];
+    const aujourdhui = maintenantLocal().jour;
     for (
       let jour = mois.debut;
-      jour <= mois.fin && !estDansLeFutur(jour);
+      jour <= mois.fin && jour <= aujourdhui;
       jour = new Date(jour.getTime() + JOUR_MS)
     ) {
       const date = jour.toISOString().slice(0, 10);
@@ -793,13 +917,14 @@ export class PointageService {
       date: string;
       jour: Awaited<ReturnType<PointageService['enseignants']>>;
     }> = [];
+    const paies = this.paiesFaites(annee, moisNumero);
     // Par paquets, pour ne pas prendre toutes les connexions à la base.
     for (let index = 0; index < dates.length; index += 5)
       jours.push(
         ...(await Promise.all(
           dates.slice(index, index + 5).map(async (date) => ({
             date,
-            jour: await this.enseignants(date),
+            jour: await this.enseignants(date, paies),
           })),
         )),
       );
@@ -857,8 +982,10 @@ export class PointageService {
       OR: [{ periodePaieId: null }, { periodePaieId: { notIn: versees } }],
     };
     const duMois = { date: { gte: mois.debut, lte: mois.fin } };
+    const seul = await this.enseignantSeul(acteur);
     const enseignants = await this.prisma.employe.findMany({
       where: {
+        ...(seul ? { id: seul } : {}),
         OR: [
           { seances: { some: duMois } },
           { absencesCours: { some: duMois } },
@@ -921,6 +1048,14 @@ export class PointageService {
             ? heuresAPayer(seances, contrats, contrat)
             : null;
           const du = contrat ? heuresAPayer(impayees, contrats, contrat) : null;
+          // Les cours des mois d'avant que la paie n'a pas encore pris.
+          const avant = contrat
+            ? heuresAPayer(
+                impayees.filter((seance) => seance.date < mois.debut),
+                contrats,
+                contrat,
+              )
+            : null;
           const absencesCours = seancesUniques(manquees);
           return {
             employe,
@@ -943,6 +1078,7 @@ export class PointageService {
                   montantMois: duMoisPaye?.montant ?? null,
                   heuresDues: du?.heures ?? null,
                   montantDu: du?.montant ?? null,
+                  montantAvant: avant?.montant ?? null,
                 }
               : null,
             absences: absencesCours.length,

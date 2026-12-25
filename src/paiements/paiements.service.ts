@@ -1,3 +1,4 @@
+import { francs } from '../common/saisie';
 import {
   BadRequestException,
   ConflictException,
@@ -7,8 +8,8 @@ import {
 import type { Prisma } from '../../generated/prisma/client';
 import { attribuerMatricules } from '../inscriptions/matricules';
 import { PrismaService } from '../prisma/prisma.service';
+import { paiementsCorrespondants } from './recherche-paiements';
 import { parseDateOrder } from '../common/date-order';
-import { personnesCorrespondantes } from '../common/recherche';
 import type { SaisieLocale } from '../common/saisie-locale';
 import { AnnulerPaiementDto } from './dto/annuler-paiement.dto';
 import { CreatePaiementDto } from './dto/create-paiement.dto';
@@ -81,10 +82,12 @@ export class PaiementsService {
         })
       : null;
     if (elementDossierId && !elementDossier) {
-      throw new NotFoundException('Obligation de dossier introuvable');
+      throw new NotFoundException(
+        "Ce frais n'existe plus. Rouvrez la fiche de l'étudiant.",
+      );
     }
     if (typePaiement === 'FRAIS_ANNEXE' && !ligneScolariteId)
-      throw new BadRequestException('Indiquez le frais annexe réglé');
+      throw new BadRequestException('Choisissez le frais payé.');
     const ligneAnnexe =
       typePaiement === 'FRAIS_ANNEXE'
         ? await this.prisma.ligneScolarite.findFirst({
@@ -92,13 +95,17 @@ export class PaiementsService {
           })
         : null;
     if (typePaiement === 'FRAIS_ANNEXE' && !ligneAnnexe)
-      throw new NotFoundException('Frais annexe introuvable');
+      throw new NotFoundException(
+        "Ce frais n'existe plus. Rouvrez la fiche de l'étudiant.",
+      );
     if (
       ligneAnnexe &&
       inscriptionId &&
       ligneAnnexe.inscriptionId !== inscriptionId
     )
-      throw new BadRequestException('Ce frais ne correspond pas au dossier');
+      throw new BadRequestException(
+        "Ce frais n'est pas celui de cet étudiant.",
+      );
     const resolvedDemandeBourseId =
       demandeBourseId ?? elementDossier?.demandeBourseId;
     const resolvedInscriptionId =
@@ -110,7 +117,7 @@ export class PaiementsService {
       (!resolvedInscriptionId || elementDossierId || echeanceId)
     )
       throw new BadRequestException(
-        'La scolarité et les frais annexes se règlent sur une inscription',
+        "La scolarité et les autres frais se paient une fois l'étudiant inscrit.",
       );
     if (typePaiement === 'MENSUALITE')
       await assurerEcheancier(this.prisma, resolvedInscriptionId as string);
@@ -120,7 +127,7 @@ export class PaiementsService {
       (!resolvedDemandeBourseId && !resolvedInscriptionId)
     ) {
       throw new BadRequestException(
-        'Un seul dossier doit etre renseigne: demandeBourseId ou inscriptionId',
+        "Choisissez une seule chose : la demande de bourse ou l'inscription.",
       );
     }
 
@@ -135,7 +142,7 @@ export class PaiementsService {
           elementDossier.inscriptionId !== resolvedInscriptionId))
     ) {
       throw new BadRequestException(
-        'Cette obligation ne correspond pas au dossier',
+        "Ce frais n'est pas celui de cet étudiant.",
       );
     }
 
@@ -143,33 +150,27 @@ export class PaiementsService {
     // (7061 frais de dépôt, 7062 frais d'inscription) en comptabilité.
     if (typePaiement === 'FRAIS_DEPOT' && resolvedInscriptionId) {
       throw new BadRequestException(
-        'Une inscription ne peut pas recevoir de frais de dépôt',
+        'Les frais de dépôt se paient sur la demande de bourse.',
       );
     }
     if (typePaiement === 'FRAIS_INSCRIPTION' && resolvedDemandeBourseId) {
       throw new BadRequestException(
-        "Une demande de bourse ne reçoit pas de frais d'inscription : choisissez « Frais de dépôt » (ou une échéance de bourse)",
+        "Sur une demande de bourse, on paie seulement les frais de dépôt. Les frais d'inscription se paient une fois l'étudiant inscrit.",
       );
     }
     if (typePaiement === 'ECHEANCE_BOURSE' && !echeanceId) {
-      throw new BadRequestException(
-        'echeanceId est obligatoire pour un paiement echeance bourse',
-      );
+      throw new BadRequestException('Choisissez le mois payé.');
     }
     if (echeanceId && typePaiement !== 'ECHEANCE_BOURSE') {
-      throw new BadRequestException(
-        'Une echeance ne peut etre reglee que par un paiement echeance bourse',
-      );
+      throw new BadRequestException('Un mois se paie comme de la scolarité.');
     }
     if (echeanceId && elementDossierId) {
       throw new BadRequestException(
-        'Un paiement concerne une echeance ou une obligation du dossier, pas les deux',
+        'Un paiement est pour un mois ou pour un frais, pas les deux.',
       );
     }
     if (echeanceId && !dossier.typeBourseId) {
-      throw new BadRequestException(
-        'Une echeance ne peut etre utilisee que pour un dossier avec bourse',
-      );
+      throw new BadRequestException("Cet étudiant n'a pas de bourse.");
     }
     const echeance = echeanceId
       ? await this.prisma.echeanceBourse.findUnique({
@@ -179,11 +180,13 @@ export class PaiementsService {
       : null;
     if (echeanceId) {
       if (!echeance) {
-        throw new NotFoundException('Echeance de bourse introuvable');
+        throw new NotFoundException(
+          "Ce mois n'existe plus. Rouvrez la fiche de l'étudiant.",
+        );
       }
       if (echeance.typeBourseId !== dossier.typeBourseId) {
         throw new BadRequestException(
-          'Cette echeance ne correspond pas au type de bourse du dossier',
+          "Ce mois n'est pas celui de la bourse de cet étudiant.",
         );
       }
     }
@@ -256,14 +259,14 @@ export class PaiementsService {
     const du = Number(lignes._sum.montant ?? 0);
     if (!du)
       throw new BadRequestException(
-        "Cet étudiant n'a pas d'échéancier : réglez le calendrier et les tarifs dans Frais de scolarité",
+        "Cet étudiant n'a pas encore de mois à payer : il faut d'abord écrire le prix de sa filière (Réglages, « Prix de la scolarité »).",
       );
     const reste = this.roundMoney(
       du - (await verseMensualites(transaction, inscriptionId)),
     );
     if (montant > reste)
       throw new BadRequestException(
-        `Le montant dépasse le reste à payer sur les mois (${reste} F)`,
+        `C'est trop : il reste ${francs(reste)} à payer sur les mois.`,
       );
   }
 
@@ -281,7 +284,7 @@ export class PaiementsService {
     );
     if (montant > reste)
       throw new BadRequestException(
-        `Le montant dépasse le reste à payer sur « ${ligne.libelle} » (${reste} F)`,
+        `C'est trop : il reste ${francs(reste)} à payer pour « ${ligne.libelle} ».`,
       );
   }
 
@@ -305,22 +308,25 @@ export class PaiementsService {
 
   // Sans recherche : tout le journal. Avec q : les opérations dont le numéro de
   // reçu ou le nom de la personne correspond (recherche rapide de l'en-tête).
-  async findAll(rawDateOrder?: string, rawQuery?: string, rawLimit?: string) {
+  // Le journal entier, une recherche, ou tout ce qu'une seule personne a payé.
+  async findAll(
+    rawDateOrder?: string,
+    rawQuery?: string,
+    rawLimit?: string,
+    personneId?: string,
+  ) {
     const ordreDate = parseDateOrder(rawDateOrder);
     const q = rawQuery?.trim().slice(0, 80);
-    const personnes = q ? await personnesCorrespondantes(this.prisma, q) : [];
-    const personne = (): Prisma.PersonneWhereInput => ({
-      id: { in: personnes },
-    });
     const where: Prisma.PaiementWhereInput | undefined = q
-      ? {
-          OR: [
-            { numeroRecu: { contains: q, mode: 'insensitive' } },
-            { demandeBourse: { personne: personne() } },
-            { inscription: { personne: personne() } },
-          ],
-        }
-      : undefined;
+      ? await paiementsCorrespondants(this.prisma, q)
+      : personneId
+        ? {
+            OR: [
+              { demandeBourse: { personneId } },
+              { inscription: { personneId } },
+            ],
+          }
+        : undefined;
     const limit = q
       ? Math.min(Math.max(Number.parseInt(rawLimit ?? '', 10) || 10, 1), 50)
       : undefined;
@@ -405,7 +411,7 @@ export class PaiementsService {
     const motif = dto.motif?.trim() ?? '';
     if (motif.length < 5 || motif.length > 300)
       throw new BadRequestException(
-        "Le motif de l'annulation doit contenir entre 5 et 300 caractères",
+        'Écrivez pourquoi vous annulez ce paiement (5 lettres au moins).',
       );
     try {
       return await this.prisma.$transaction(async (transaction) => {
@@ -413,7 +419,8 @@ export class PaiementsService {
           where: { id },
           include: { annulation: { select: { id: true } } },
         });
-        if (!paiement) throw new NotFoundException('Paiement introuvable');
+        if (!paiement)
+          throw new NotFoundException("Ce paiement n'existe plus.");
         await verrouillerDossier(
           transaction,
           paiement.demandeBourseId ?? paiement.inscriptionId,
@@ -422,10 +429,10 @@ export class PaiementsService {
           !TYPES_PAIEMENT.includes(paiement.typePaiement as TypePaiementValue)
         )
           throw new BadRequestException(
-            "Seul un encaissement s'annule : un report, un remboursement ou une annulation ne s'annule pas",
+            "Seul un paiement reçu s'annule. L'argent rendu, ou gardé pour un autre frais, ne s'annule pas.",
           );
         if (paiement.annulation)
-          throw new ConflictException('Ce paiement est déjà annulé');
+          throw new ConflictException('Ce paiement est déjà annulé.');
         const montant = Number(paiement.montant);
         if (paiement.elementDossierId) {
           const encaisse = await transaction.paiement.aggregate({
@@ -434,7 +441,7 @@ export class PaiementsService {
           });
           if (this.roundMoney(Number(encaisse._sum.montant ?? 0) - montant) < 0)
             throw new BadRequestException(
-              'Une partie de ce paiement a déjà été reportée ou remboursée : il ne peut plus être annulé',
+              'Une partie de cet argent a déjà été rendue, ou gardée pour un autre frais : ce paiement ne peut plus être annulé.',
             );
         }
         const annulation = await transaction.paiement.create({
@@ -464,7 +471,7 @@ export class PaiementsService {
     } catch (failure) {
       // Deux annulations simultanées : la base n'en accepte qu'une par paiement.
       if ((failure as { code?: string }).code === 'P2002')
-        throw new ConflictException('Ce paiement est déjà annulé');
+        throw new ConflictException('Ce paiement est déjà annulé.');
       throw failure;
     }
   }
@@ -489,7 +496,9 @@ export class PaiementsService {
         })
       : null;
     if (!obligation)
-      throw new NotFoundException('Obligation de dossier introuvable');
+      throw new NotFoundException(
+        "Ce frais n'existe plus. Rouvrez la fiche de l'étudiant.",
+      );
     const paye = obligation.paiements.reduce(
       (total, paiement) => total + Number(paiement.montant),
       0,
@@ -509,12 +518,12 @@ export class PaiementsService {
   ) {
     if (tropPercu <= 0)
       throw new BadRequestException(
-        `« ${nom} » n'a aucun trop-perçu : il n'y a rien à reporter ni à rembourser`,
+        `« ${nom} » n'a pas été payé en trop : il n'y a rien à rendre ni à garder.`,
       );
     const montant = Number(this.montant(value));
     if (montant > tropPercu)
       throw new BadRequestException(
-        `Le montant dépasse le trop-perçu de « ${nom} » (${tropPercu} F)`,
+        `C'est trop : « ${nom} » a été payé en trop de ${francs(tropPercu)}, pas plus.`,
       );
     return montant;
   }
@@ -539,7 +548,7 @@ export class PaiementsService {
         cible.obligation.inscriptionId !== source.obligation.inscriptionId
       )
         throw new BadRequestException(
-          'Le report se fait vers une autre obligation du même dossier',
+          'Choisissez un autre frais du même étudiant.',
         );
       const montant = this.montantDansTropPercu(
         dto.montant,
@@ -549,8 +558,8 @@ export class PaiementsService {
       if (montant > cible.reste)
         throw new BadRequestException(
           cible.reste > 0
-            ? `« ${nomCible} » n'attend plus que ${cible.reste} F : reportez au plus ce montant`
-            : `« ${nomCible} » est déjà soldée : choisissez une obligation qui a un reste à payer`,
+            ? `C'est trop : il reste ${francs(cible.reste)} à payer pour « ${nomCible} ».`
+            : `« ${nomCible} » est déjà payé : choisissez un frais qui reste à payer.`,
         );
       const dossier = {
         demandeBourseId: source.obligation.demandeBourseId,
@@ -564,13 +573,13 @@ export class PaiementsService {
             ...dossier,
             elementDossierId: source.obligation.id,
             montant: (-montant).toFixed(2),
-            motif: `Trop-perçu reporté vers « ${nomCible} »`,
+            motif: `Payé en trop, gardé pour « ${nomCible} »`,
           },
           {
             ...dossier,
             elementDossierId: cible.obligation.id,
             montant: montant.toFixed(2),
-            motif: `Trop-perçu reporté depuis « ${nomSource} »`,
+            motif: `Payé en trop sur « ${nomSource} »`,
           },
         ],
       });
@@ -585,7 +594,7 @@ export class PaiementsService {
     const motif = dto.motif?.trim() ?? '';
     if (motif.length < 5 || motif.length > 300)
       throw new BadRequestException(
-        'Le motif du remboursement doit contenir entre 5 et 300 caractères',
+        'Écrivez pourquoi vous rendez cet argent (5 lettres au moins).',
       );
     const modePaiement = parseModePaiement(dto.modePaiement);
     return this.prisma.$transaction(async (transaction) => {
@@ -662,17 +671,15 @@ export class PaiementsService {
         annulation: { select: { id: true } },
       },
     });
-    if (!payment) throw new NotFoundException('Paiement introuvable');
+    if (!payment) throw new NotFoundException("Ce paiement n'existe plus.");
     if (payment.annulation)
-      throw new ConflictException(
-        'Ce paiement est annulé et ne peut plus être affecté',
-      );
+      throw new ConflictException('Ce paiement est annulé.');
     if (payment.elementDossierId) {
-      throw new ConflictException('Ce paiement est deja affecte');
+      throw new ConflictException('Ce paiement est déjà compté pour un frais.');
     }
     if (payment.echeanceId) {
       throw new BadRequestException(
-        'Ce paiement regle une echeance de bourse et ne peut pas etre affecte a une obligation',
+        'Ce paiement est déjà compté pour un mois de scolarité.',
       );
     }
 
@@ -686,13 +693,15 @@ export class PaiementsService {
       },
     });
     if (!obligation)
-      throw new NotFoundException('Obligation de dossier introuvable');
+      throw new NotFoundException(
+        "Ce frais n'existe plus. Rouvrez la fiche de l'étudiant.",
+      );
     if (
       obligation.demandeBourseId !== payment.demandeBourseId ||
       obligation.inscriptionId !== payment.inscriptionId
     ) {
       throw new BadRequestException(
-        'Cette obligation ne correspond pas au dossier du paiement',
+        "Ce frais n'est pas celui de cet étudiant.",
       );
     }
     const result = await this.prisma.$transaction(async (transaction) => {
@@ -711,7 +720,7 @@ export class PaiementsService {
       });
     });
     if (result.count !== 1)
-      throw new ConflictException('Ce paiement a deja ete affecte');
+      throw new ConflictException('Ce paiement est déjà compté pour un frais.');
     if (payment.inscriptionId)
       await attribuerMatricules(this.prisma, [payment.inscriptionId]);
     return this.prisma.paiement.findUnique({
@@ -733,9 +742,7 @@ export class PaiementsService {
           : null;
 
     if (!dossier) {
-      throw new BadRequestException(
-        'dossierType doit etre demande-bourse ou inscription',
-      );
+      throw new BadRequestException('Dossier inconnu.');
     }
 
     const obligations = await this.prisma.elementDossier.findMany({
@@ -840,8 +847,8 @@ export class PaiementsService {
     if (montant > reste)
       throw new BadRequestException(
         reste > 0
-          ? `Le paiement depasse le montant restant de cette echeance (${reste} F)`
-          : 'Cette echeance est deja soldee',
+          ? `C'est trop : il reste ${francs(reste)} à payer pour ce mois.`
+          : 'Ce mois est déjà payé.',
       );
   }
 
@@ -851,9 +858,7 @@ export class PaiementsService {
     client: Transaction | PrismaService = this.prisma,
   ): Promise<void> {
     if (!obligation.montantAttendu) {
-      throw new BadRequestException(
-        'Cette obligation ne possède pas de montant attendu',
-      );
+      throw new BadRequestException("Ce frais n'a pas de prix.");
     }
     const allocated = await client.paiement.aggregate({
       where: { elementDossierId: obligation.id },
@@ -864,7 +869,9 @@ export class PaiementsService {
     );
     if (montant > remaining) {
       throw new BadRequestException(
-        'Le paiement depasse le montant restant de cette obligation',
+        remaining > 0
+          ? `C'est trop : il reste ${francs(remaining)} à payer pour ce frais.`
+          : 'Ce frais est déjà payé.',
       );
     }
   }
@@ -875,7 +882,7 @@ export class PaiementsService {
       select: { id: true, typeBourseId: true },
     });
     if (!demande) {
-      throw new NotFoundException('Demande de bourse introuvable');
+      throw new NotFoundException("Cette demande de bourse n'existe plus.");
     }
     return { ...demande, demandeBourseId: demande.id as string | null };
   }
@@ -890,7 +897,7 @@ export class PaiementsService {
       },
     });
     if (!inscription) {
-      throw new NotFoundException('Inscription introuvable');
+      throw new NotFoundException("Cette inscription n'existe plus.");
     }
     return {
       id: inscription.id,
@@ -905,29 +912,29 @@ export class PaiementsService {
       !normalized ||
       !TYPES_PAIEMENT.includes(normalized as TypePaiementValue)
     ) {
-      throw new BadRequestException(
-        `typePaiement doit etre parmi: ${TYPES_PAIEMENT.join(', ')}`,
-      );
+      throw new BadRequestException('Choisissez ce qui est payé.');
     }
     return normalized as TypePaiementValue;
   }
 
   private montant(value: string | number | undefined): string {
     if (value === undefined || value === null || value === '') {
-      throw new BadRequestException('montant est obligatoire');
+      throw new BadRequestException('Écrivez le montant.');
     }
     const normalized = String(value).trim().replace(',', '.');
     const parsed = Number(normalized);
     if (!Number.isFinite(parsed) || parsed <= 0) {
-      throw new BadRequestException('montant doit etre strictement positif');
+      throw new BadRequestException('Le montant doit être plus grand que 0.');
     }
     if (!/^\d+(\.\d{1,2})?$/.test(normalized)) {
       throw new BadRequestException(
-        'montant doit avoir au maximum 2 decimales',
+        'Écrivez le montant en chiffres, par exemple 25000.',
       );
     }
     if (parsed > 99_999_999.99) {
-      throw new BadRequestException('montant depasse la limite autorisee');
+      throw new BadRequestException(
+        'Ce montant est trop grand : vérifiez les zéros.',
+      );
     }
     return parsed.toFixed(2);
   }

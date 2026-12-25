@@ -86,7 +86,10 @@ export class RapportsController {
   }
 
   @Get('activite-journee')
-  activiteJournee(@Query('date') date: string) {
-    return this.rapportsService.activiteJournee(date);
+  activiteJournee(
+    @Query('date') date: string,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.rapportsService.activiteJournee(date, acteurDe(request));
   }
 }

@@ -1,8 +1,10 @@
+import { CHAMPS_RECETTE, recettes } from '../../common/recettes';
 import { peut } from '../../common/acteur';
 import {
-  ENCAISSEMENTS,
   aujourdhui,
   dateHeure,
+  ENCAISSEMENTS,
+  libelle,
   liste,
   montant,
   nb,
@@ -11,6 +13,8 @@ import {
   septDerniersJours,
   somme,
 } from '../assistant.outils';
+import { estPaiement, phraseRetraits } from './aides';
+import { mouvements } from './finances';
 import type { Chiffre, Question } from '../assistant.types';
 
 // Vue d'ensemble de l'établissement, et questions réservées aux administrateurs.
@@ -28,8 +32,8 @@ const resteObligation = (element: {
 export const QUESTIONS_PILOTAGE: Question[] = [
   {
     id: 'chiffres-cles',
-    domaine: 'Pilotage',
-    question: "Quels sont les chiffres clés de l'établissement ?",
+    domaine: "L'école en bref",
+    question: "Quels sont les chiffres importants de l'école ?",
     motsCles: [
       'chiffres',
       'clés',
@@ -37,6 +41,7 @@ export const QUESTIONS_PILOTAGE: Question[] = [
       'résumé',
       'tableau de bord',
       'situation générale',
+      'établissement',
     ],
     // Chacun ne reçoit que les cartes de la Vue d'ensemble attribuées à son poste.
     droits: [
@@ -48,14 +53,14 @@ export const QUESTIONS_PILOTAGE: Question[] = [
       'view:dashboard-collected',
       'view:dashboard-receivables',
     ],
-    ecran: { libelle: "Vue d'ensemble", chemin: '/' },
+    ecran: '/',
     async repondre(contexte) {
       const { prisma, acteur } = contexte;
       const voit = (zone: string) => peut(acteur, `view:dashboard-${zone}`);
       const chiffres: Chiffre[] = [];
       if (voit('prospects'))
         chiffres.push({
-          libelle: 'Prospects actifs',
+          libelle: 'Personnes intéressées à suivre',
           valeur: nb(
             await prisma.prospect.count({
               where: { statutRelance: { in: ['A_RELANCER', 'RELANCE'] } },
@@ -69,7 +74,7 @@ export const QUESTIONS_PILOTAGE: Question[] = [
         });
       if (voit('applications-open'))
         chiffres.push({
-          libelle: 'Demandes en cours',
+          libelle: 'Demandes sans réponse',
           valeur: nb(
             await prisma.demandeBourse.count({
               where: {
@@ -82,7 +87,7 @@ export const QUESTIONS_PILOTAGE: Question[] = [
         });
       if (voit('people'))
         chiffres.push({
-          libelle: 'Effectif total',
+          libelle: 'Étudiants',
           valeur: nb(
             await prisma.personne.count({
               where: {
@@ -101,11 +106,8 @@ export const QUESTIONS_PILOTAGE: Question[] = [
         });
       if (voit('collected'))
         chiffres.push({
-          libelle: 'Total encaissé',
-          valeur: montant(
-            (await prisma.paiement.aggregate({ _sum: { montant: true } }))._sum
-              .montant,
-          ),
+          libelle: 'Encaissé depuis le début',
+          valeur: montant((await mouvements(contexte)).total),
         });
       if (voit('receivables')) {
         const [obligations, situations] = await Promise.all([
@@ -118,7 +120,7 @@ export const QUESTIONS_PILOTAGE: Question[] = [
           contexte.situations(),
         ]);
         chiffres.push({
-          libelle: 'Reste à recouvrer',
+          libelle: 'Les étudiants doivent encore',
           valeur: montant(
             somme(obligations.map(resteObligation)) +
               somme(situations.map((item) => item.resteTotal)),
@@ -126,18 +128,25 @@ export const QUESTIONS_PILOTAGE: Question[] = [
         });
       }
       return {
-        texte: "Les chiffres de la Vue d'ensemble qui vous sont attribués.",
+        texte: "Les chiffres importants de l'école.",
         chiffres,
       };
     },
   },
   {
     id: 'activite-du-jour',
-    domaine: 'Pilotage',
-    question: "Qu'est-ce qui a été enregistré aujourd'hui ?",
-    motsCles: ['aujourd', 'journée', 'activité', 'résumé', 'bilan du jour'],
+    domaine: "L'école en bref",
+    question: "Qu'est-ce qui a été fait aujourd'hui ?",
+    motsCles: [
+      'aujourd',
+      'journée',
+      'activité',
+      'résumé',
+      'bilan du jour',
+      'enregistré',
+    ],
     droits: ['view:daily-summary'],
-    ecran: { libelle: 'Résumé de la journée', chemin: '/journee' },
+    ecran: '/journee',
     async repondre({ prisma, maintenant }) {
       const jour = aujourdhui(maintenant);
       const [
@@ -157,33 +166,41 @@ export const QUESTIONS_PILOTAGE: Question[] = [
         prisma.paiement.findMany({
           where: {
             datePaiement: jour,
-            typePaiement: { in: [...ENCAISSEMENTS] },
+            typePaiement: { in: [...ENCAISSEMENTS, 'ANNULATION'] },
           },
-          select: { montant: true },
+          select: CHAMPS_RECETTE,
         }),
         prisma.candidaturePersonnel.count({ where: { dateDepot: jour } }),
       ]);
+      const recus = recettes(paiements);
+      const nombre = recus.filter(estPaiement).length;
       return {
-        texte: `Aujourd'hui : ${pluriel(inscriptions, 'inscription')}, ${pluriel(demandes, 'demande')} de bourse et ${pluriel(paiements.length, 'encaissement')} pour ${montant(somme(paiements.map((item) => item.montant)))}.`,
+        texte: `Aujourd'hui : ${pluriel(inscriptions, 'inscription')}, ${pluriel(demandes, 'demande')} de bourse et ${pluriel(nombre, 'paiement')}${nombre ? ` pour ${montant(somme(recus.map((item) => item.montant)))}` : ''}.${phraseRetraits(recus)}`,
         chiffres: [
-          { libelle: 'Nouveaux prospects', valeur: nb(prospects) },
-          { libelle: 'Relances', valeur: nb(relances) },
+          { libelle: 'Nouvelles personnes intéressées', valeur: nb(prospects) },
+          { libelle: 'Appels', valeur: nb(relances) },
           { libelle: 'Demandes de bourse', valeur: nb(demandes) },
           { libelle: 'Inscriptions', valeur: nb(inscriptions) },
-          { libelle: 'Encaissements', valeur: nb(paiements.length) },
-          { libelle: 'Candidatures au recrutement', valeur: nb(candidatures) },
+          { libelle: 'Paiements', valeur: nb(nombre) },
+          { libelle: 'Candidatures', valeur: nb(candidatures) },
         ],
       };
     },
   },
   {
     id: 'tendance-6-mois',
-    domaine: 'Pilotage',
-    question:
-      'Comment évoluent les demandes de bourse et les inscriptions sur 6 mois ?',
-    motsCles: ['évolution', 'tendance', '6 mois', 'progression', 'courbe'],
+    domaine: "L'école en bref",
+    question: "Combien de demandes de bourse et d'inscriptions depuis 6 mois ?",
+    motsCles: [
+      'évolution',
+      'tendance',
+      '6 mois',
+      'progression',
+      'courbe',
+      'évoluent',
+    ],
     droits: ['view:dashboard-trend', 'view:reports'],
-    ecran: { libelle: "Vue d'ensemble", chemin: '/' },
+    ecran: '/',
     async repondre({ prisma, maintenant }) {
       const debut = new Date(
         Date.UTC(maintenant.getUTCFullYear(), maintenant.getUTCMonth() - 5, 1),
@@ -224,18 +241,26 @@ export const QUESTIONS_PILOTAGE: Question[] = [
   },
   {
     id: 'utilisateurs-par-poste',
-    domaine: 'Pilotage',
-    question: 'Combien de comptes utilisateurs y a-t-il, par poste ?',
-    motsCles: ['utilisateur', 'compte', 'poste', 'accès', 'connexion'],
+    domaine: "L'école en bref",
+    question: 'Combien de collègues ont un compte, par poste ?',
+    motsCles: [
+      'utilisateur',
+      'compte',
+      'poste',
+      'accès',
+      'connexion',
+      'comptes',
+      'utilisateurs',
+    ],
     droits: [],
     adminSeulement: true,
-    ecran: { libelle: 'Paramètres', chemin: '/parametres/utilisateurs' },
+    ecran: '/parametres/utilisateurs',
     async repondre({ prisma }) {
       const comptes = await prisma.utilisateur.findMany({
         select: { role: true, poste: { select: { nom: true } } },
       });
       return reponseRepartition(
-        `${pluriel(comptes.length, 'compte')} de gestion.`,
+        `${pluriel(comptes.length, 'collègue a', 'collègues ont')} un compte.`,
         'Poste',
         comptes.map((item) =>
           item.role === 'admin' ? 'Administrateur' : item.poste?.nom,
@@ -246,12 +271,19 @@ export const QUESTIONS_PILOTAGE: Question[] = [
   },
   {
     id: 'derniere-sauvegarde',
-    domaine: 'Pilotage',
-    question: 'Quand a eu lieu la dernière sauvegarde, et a-t-elle réussi ?',
-    motsCles: ['sauvegarde', 'backup', 'copie', 'restauration'],
+    domaine: "L'école en bref",
+    question: 'Quand a été faite la dernière copie de sécurité ?',
+    motsCles: [
+      'sauvegarde',
+      'backup',
+      'copie',
+      'restauration',
+      'lieu',
+      'réussi',
+    ],
     droits: [],
     adminSeulement: true,
-    ecran: { libelle: 'Sauvegardes', chemin: '/sauvegardes' },
+    ecran: '/sauvegardes',
     async repondre({ prisma }) {
       const [derniere, reussie] = await Promise.all([
         prisma.sauvegarde.findFirst({ orderBy: { date: 'desc' } }),
@@ -261,25 +293,25 @@ export const QUESTIONS_PILOTAGE: Question[] = [
         }),
       ]);
       if (!derniere)
-        return { texte: "Aucune sauvegarde n'a encore été faite." };
+        return { texte: "Aucune copie de sécurité n'a encore été faite." };
       return {
-        texte: `Dernière sauvegarde le ${dateHeure(derniere.date)} : ${derniere.statut === 'REUSSIE' ? 'réussie' : 'en échec'}.`,
+        texte: `Dernière copie le ${dateHeure(derniere.date)} : ${derniere.statut === 'REUSSIE' ? 'elle est bonne' : "elle n'a pas marché"}.`,
         chiffres: [
           {
-            libelle: 'Dernière sauvegarde réussie',
+            libelle: 'Dernière bonne copie',
             valeur: dateHeure(reussie?.date),
           },
           {
-            libelle: 'Copie hors du serveur',
+            libelle: 'Copie gardée ailleurs',
             valeur: reussie?.copieExterneLe
               ? dateHeure(reussie.copieExterneLe)
               : 'Aucune',
           },
           {
-            libelle: 'Dernier test de restauration',
+            libelle: 'Dernière vérification',
             valeur: reussie?.dateTest
-              ? `${dateHeure(reussie.dateTest)} (${reussie.resultatTest ?? '—'})`
-              : 'Jamais testée',
+              ? dateHeure(reussie.dateTest)
+              : 'Jamais vérifiée',
           },
         ],
       };
@@ -287,12 +319,20 @@ export const QUESTIONS_PILOTAGE: Question[] = [
   },
   {
     id: 'corbeille',
-    domaine: 'Pilotage',
+    domaine: "L'école en bref",
     question: 'Que contient la corbeille ?',
-    motsCles: ['corbeille', 'supprimé', 'suppression', 'restaurer'],
+    motsCles: [
+      'corbeille',
+      'supprimé',
+      'suppression',
+      'restaurer',
+      'qui a supprimé',
+      'effacé',
+      'supprimé un paiement',
+    ],
     droits: [],
     adminSeulement: true,
-    ecran: { libelle: 'Corbeille', chemin: '/corbeille' },
+    ecran: '/corbeille',
     async repondre({ prisma }) {
       const elements = await prisma.elementCorbeille.findMany({
         select: { type: true },
@@ -300,33 +340,42 @@ export const QUESTIONS_PILOTAGE: Question[] = [
       return reponseRepartition(
         `${pluriel(elements.length, 'élément supprimé', 'éléments supprimés')} dans la corbeille.`,
         'Type',
-        elements.map((item) => item.type),
+        elements.map((item) => libelle(item.type)),
       );
     },
   },
   {
     id: 'acces-refuses',
-    domaine: 'Pilotage',
-    question: 'Combien de tentatives d’accès refusées ces 7 derniers jours ?',
-    motsCles: ['accès refusé', 'sécurité', 'tentative', 'audit', 'interdit'],
+    domaine: "L'école en bref",
+    question:
+      'Combien de fois le système a-t-il refusé quelque chose ces 7 derniers jours ?',
+    motsCles: [
+      'accès refusé',
+      'sécurité',
+      'tentative',
+      'audit',
+      'interdit',
+      'tentatives',
+      'refusées',
+    ],
     droits: [],
     adminSeulement: true,
-    ecran: { libelle: 'Audit', chemin: '/audit' },
+    ecran: '/audit',
     async repondre({ prisma, maintenant }) {
       const refus = await prisma.journalActivite.findMany({
         where: { action: 'Accès refusé', date: septDerniersJours(maintenant) },
         select: { utilisateurNom: true },
       });
       return reponseRepartition(
-        `${pluriel(refus.length, 'accès refusé', 'accès refusés')} ces 7 derniers jours, par utilisateur.`,
-        'Utilisateur',
+        `${pluriel(refus.length, 'refus', 'refus')} ces 7 derniers jours.`,
+        'Nom',
         refus.map((item) => item.utilisateurNom),
       );
     },
   },
   {
     id: 'impressions-7-jours',
-    domaine: 'Pilotage',
+    domaine: "L'école en bref",
     question: 'Quels documents ont été imprimés ces 7 derniers jours ?',
     motsCles: [
       'impression',
@@ -338,16 +387,16 @@ export const QUESTIONS_PILOTAGE: Question[] = [
     ],
     droits: [],
     adminSeulement: true,
-    ecran: { libelle: 'Impressions', chemin: '/impressions' },
+    ecran: '/impressions',
     async repondre({ prisma, maintenant }) {
       const impressions = await prisma.impression.findMany({
         where: { date: septDerniersJours(maintenant) },
         select: { typeDocument: true },
       });
       return reponseRepartition(
-        `${pluriel(impressions.length, 'document imprimé ou exporté', 'documents imprimés ou exportés')} ces 7 derniers jours.`,
+        `${pluriel(impressions.length, 'document imprimé ou gardé en fichier', 'documents imprimés ou gardés en fichier')} ces 7 derniers jours.`,
         'Document',
-        impressions.map((item) => item.typeDocument),
+        impressions.map((item) => libelle(item.typeDocument)),
       );
     },
   },

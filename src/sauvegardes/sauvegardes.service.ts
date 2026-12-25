@@ -107,7 +107,9 @@ export class SauvegardesService implements OnModuleInit, OnModuleDestroy {
 
   async creer(declenchement: 'AUTO' | 'MANUEL', auteur: string) {
     if (this.enCours)
-      throw new ConflictException('Une sauvegarde est déjà en cours');
+      throw new ConflictException(
+        'Une copie est déjà en train de se faire. Attendez quelques instants.',
+      );
     this.enCours = true;
     const debut = Date.now();
     const horodatage = new Date()
@@ -152,7 +154,7 @@ export class SauvegardesService implements OnModuleInit, OnModuleDestroy {
         })
         .catch(() => undefined);
       throw new ServiceUnavailableException(
-        `La sauvegarde a échoué : ${message}`,
+        `La copie n'a pas marché : ${message}`,
       );
     } finally {
       this.enCours = false;
@@ -247,11 +249,11 @@ export class SauvegardesService implements OnModuleInit, OnModuleDestroy {
     const sauvegarde = await this.prisma.sauvegarde.findUnique({
       where: { id },
     });
-    if (!sauvegarde) throw new NotFoundException('Sauvegarde introuvable');
+    if (!sauvegarde) throw new NotFoundException("Cette copie n'existe plus.");
     const chemin = join(this.dossier, sauvegarde.fichier);
     if (sauvegarde.statut !== 'REUSSIE' || !existsSync(chemin))
       throw new NotFoundException(
-        "Le fichier de cette sauvegarde n'est plus disponible sur le serveur",
+        "Le fichier de cette copie n'est plus là. Faites une nouvelle copie.",
       );
     return { sauvegarde, chemin };
   }

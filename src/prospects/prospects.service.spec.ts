@@ -80,7 +80,7 @@ describe('ProspectsService.createRelance', () => {
 
     await expect(
       service.createRelance('prospect-id', { commentaire: '  ' }, 'user-id'),
-    ).rejects.toThrow('commentaire est obligatoire');
+    ).rejects.toThrow('À remplir : ce qui a été dit');
     expect(transactionMock).not.toHaveBeenCalled();
   });
 });

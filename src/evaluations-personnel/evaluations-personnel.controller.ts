@@ -24,8 +24,14 @@ export class EvaluationsPersonnelController {
 
   // Le personnel avec ses fiches, et les campagnes.
   @Get()
-  tableau() {
-    return this.service.tableau();
+  tableau(@Req() request: AuthenticatedRequest) {
+    return this.service.tableau(acteurDe(request));
+  }
+
+  // Ce qui attend le responsable, pour l'accueil.
+  @Get('compteur')
+  compteur(@Req() request: AuthenticatedRequest) {
+    return this.service.compteur(acteurDe(request));
   }
 
   @Patch('fiches/:employeId')
@@ -43,8 +49,12 @@ export class EvaluationsPersonnelController {
   }
 
   @Patch('campagnes/:id')
-  modifierDates(@Param('id') id: string, @Body() body: Corps) {
-    return this.service.modifierDates(id, body);
+  modifierDates(
+    @Param('id') id: string,
+    @Body() body: Corps,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.service.modifierDates(id, body, acteurDe(request));
   }
 
   @Post('campagnes/:id/cloturer')
@@ -53,8 +63,8 @@ export class EvaluationsPersonnelController {
   }
 
   @Post('campagnes/:id/rouvrir')
-  rouvrir(@Param('id') id: string) {
-    return this.service.rouvrir(id);
+  rouvrir(@Param('id') id: string, @Req() request: AuthenticatedRequest) {
+    return this.service.rouvrir(id, acteurDe(request));
   }
 
   @Get('campagnes/:id/evaluations')

@@ -27,7 +27,7 @@ export class AdminGuard implements CanActivate {
           request.user,
           'Réservé aux administrateurs',
         );
-      throw new ForbiddenException('Acces reserve aux administrateurs');
+      throw new ForbiddenException('Seul un administrateur peut faire cela');
     }
 
     return true;

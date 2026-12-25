@@ -15,6 +15,8 @@ type Brut = Array<[titre: string, lignes: string[]]>;
 export type Modele = {
   cle: string;
   fonction: string;
+  // Les fonctions qui y ressemblent, sans accents : elles le font proposer.
+  mots?: RegExp;
   poste: Brut;
   objectifs: Brut;
   competences: Brut;
@@ -44,6 +46,7 @@ export const MODELES: Modele[] = [
   {
     cle: 'direction-generale',
     fonction: 'Direction générale',
+    mots: /\b(direct\w+ general\w*|dg|recteur|rectrice|president\w*|fondat\w+|promot\w+)\b/,
     poste: [
       [
         "Pilotage de l'université",
@@ -96,13 +99,14 @@ export const MODELES: Modele[] = [
   {
     cle: 'responsable-academique',
     fonction: 'Responsable académique',
+    mots: /\b(academique|etudes|pedagog\w+|scolarite|doyen\w*|chef de (filiere|departement))\b/,
     poste: [
       [
         'Organisation des enseignements',
         [
           'Établir les emplois du temps et les tenir à jour',
-          "Affecter les enseignants aux cours et suivre l'avancement des programmes",
-          "Vérifier l'émargement et les heures faites par chaque enseignant",
+          "Affecter les professeurs aux cours et suivre l'avancement des programmes",
+          'Vérifier les cours et les heures faites par chaque professeur',
         ],
       ],
       [
@@ -116,7 +120,7 @@ export const MODELES: Modele[] = [
         'Suivi pédagogique',
         [
           "Suivre l'assiduité et la progression des étudiants",
-          'Coordonner et accompagner le corps enseignant',
+          'Coordonner et accompagner les professeurs',
           'Traiter les réclamations pédagogiques des étudiants',
         ],
       ],
@@ -137,7 +141,7 @@ export const MODELES: Modele[] = [
         'Compétences du poste',
         [
           'Organisation et planification des enseignements',
-          'Encadrement et animation du corps enseignant',
+          'Encadrement et animation des professeurs',
           'Connaissance du système LMD et des règles de délibération',
           'Maîtrise du logiciel de gestion',
         ],
@@ -148,6 +152,7 @@ export const MODELES: Modele[] = [
   {
     cle: 'responsable-administratif',
     fonction: 'Responsable administratif',
+    mots: /\b(administrat\w+|secretaire general\w*|logistique|gestionnaire)\b/,
     poste: [
       [
         'Administration générale',
@@ -200,6 +205,7 @@ export const MODELES: Modele[] = [
   {
     cle: 'secretaire-comptable',
     fonction: 'Secrétaire comptable',
+    mots: /\b(secretaire|comptab\w+|caiss\w+|financ\w+|tresor\w+)\b/,
     poste: [
       [
         'Caisse et encaissements',
@@ -220,7 +226,7 @@ export const MODELES: Modele[] = [
       [
         'Secrétariat',
         [
-          "Saisir le pointage des enseignants d'après les feuilles papier",
+          "Saisir les présences des professeurs d'après les feuilles papier",
           'Accueillir les familles et les renseigner sur les frais',
         ],
       ],
@@ -252,6 +258,7 @@ export const MODELES: Modele[] = [
   {
     cle: 'ressources-humaines',
     fonction: 'Responsable des ressources humaines',
+    mots: /\b(ressources humaines|rh|personnel)\b/,
     poste: [
       [
         'Dossiers et contrats',
@@ -303,6 +310,7 @@ export const MODELES: Modele[] = [
   {
     cle: 'responsable-informatique',
     fonction: 'Responsable informatique',
+    mots: /\b(informati\w+|reseaux?|developp\w+|web)\b/,
     poste: [
       [
         'Systèmes et applications',
@@ -347,5 +355,13 @@ export const MODELES: Modele[] = [
       ],
       ...COMMUNES,
     ],
+  },
+  {
+    // Un métier sans modèle part des questions valables pour tout le monde.
+    cle: 'autre-metier',
+    fonction: 'Autre métier',
+    poste: [],
+    objectifs: [],
+    competences: COMMUNES,
   },
 ];

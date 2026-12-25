@@ -33,7 +33,7 @@ describe('TypesBourseService.remove', () => {
 
     await expect(
       service.remove('type-id', 'Type en double', 'user'),
-    ).rejects.toThrow('déjà lié');
+    ).rejects.toThrow('sert déjà');
     expect(deleteSchedules).not.toHaveBeenCalled();
     expect(deleteType).not.toHaveBeenCalled();
   });

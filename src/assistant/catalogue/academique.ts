@@ -1,11 +1,12 @@
 import type { AccessPermission } from '../../auth/access-control';
 import { CAHIER_A_COMPLETER } from '../../rh/rh.rules';
 import {
-  JOURS,
-  aucunResultat,
   anneeAcademiqueCourante,
+  aucunResultat,
+  aujourdhui,
   date,
   jourDeLaSemaine,
+  JOURS,
   libelle,
   liste,
   moisEnCours,
@@ -18,9 +19,9 @@ import {
   pourcent,
   reponseRepartition,
   reponseSansNom,
+  SANS_FICHE,
   septDerniersJours,
   septProchainsJours,
-  aujourdhui,
 } from '../assistant.outils';
 import type { Contexte, Question, Reponse } from '../assistant.types';
 
@@ -86,7 +87,7 @@ async function classeChoisie(contexte: Contexte) {
   });
 }
 const classeManquante: Reponse = {
-  texte: 'Choisissez une classe parmi celles qui vous sont ouvertes.',
+  texte: 'Choisissez une classe.',
 };
 
 const heures = (minutes: number) =>
@@ -95,17 +96,17 @@ const heures = (minutes: number) =>
 const structure: Question[] = [
   {
     id: 'annee-en-cours',
-    domaine: 'Académique',
-    question: "Quelle est l'année académique en cours ?",
-    motsCles: ['année', 'académique', 'semestre', 'dates', 'rentrée'],
+    domaine: 'Classes et cours',
+    question: 'En quelle année scolaire sommes-nous ?',
+    motsCles: ['année', 'académique', 'semestre', 'dates', 'rentrée', 'cours'],
     droits: LECTURE,
-    ecran: { libelle: 'Structure académique', chemin: '/academique/structure' },
+    ecran: '/academique/structure?vue=annees',
     async repondre(contexte) {
       const annee = await anneeAcademiqueCourante(contexte);
       if (!annee)
         return { texte: "Aucune année académique n'est enregistrée." };
       return {
-        texte: `L'année en cours est ${annee.libelle}, du ${date(annee.dateDebut)} au ${date(annee.dateFin)}.`,
+        texte: `Nous sommes en ${annee.libelle}, du ${date(annee.dateDebut)} au ${date(annee.dateFin)}.`,
         chiffres: [
           { libelle: 'Statut', valeur: libelle(annee.statut) },
           {
@@ -118,16 +119,23 @@ const structure: Question[] = [
   },
   {
     id: 'classes-effectifs',
-    domaine: 'Académique',
-    question: 'Quelles sont les classes de cette année et leurs effectifs ?',
-    motsCles: ['classe', 'effectif', 'groupe', 'combien', 'étudiants'],
+    domaine: 'Classes et cours',
+    question: "Quelles sont les classes, et combien d'étudiants dans chacune ?",
+    motsCles: [
+      'classe',
+      'effectif',
+      'groupe',
+      'combien',
+      'étudiants',
+      'effectifs',
+    ],
     droits: [
       'view:academics',
       'view:deliberations',
       'view:teaching',
       'view:grades',
     ],
-    ecran: { libelle: 'Classes et étudiants', chemin: '/academique/classes' },
+    ecran: '/academique/classes',
     async repondre(contexte) {
       const { annee, classes } = await classesDeLAnnee(contexte);
       if (!annee)
@@ -139,7 +147,7 @@ const structure: Question[] = [
       return {
         texte: `${pluriel(classes.length, 'classe')} en ${annee.libelle}${contexte.enseignantId ? ' où vous enseignez' : ''}, pour ${pluriel(total, 'étudiant')}.`,
         liste: liste(
-          ['Classe', 'Filière', 'Effectif', 'Capacité'],
+          ['Classe', 'Filière', 'Étudiants', 'Places'],
           classes.map((classe) => [
             nomClasse(classe),
             classe.filiere.nom,
@@ -152,11 +160,18 @@ const structure: Question[] = [
   },
   {
     id: 'classes-surchargees',
-    domaine: 'Académique',
-    question: 'Quelles classes dépassent leur capacité ?',
-    motsCles: ['capacité', 'surcharge', 'pleine', 'classe', 'places'],
+    domaine: 'Classes et cours',
+    question: "Quelles classes ont trop d'étudiants ?",
+    motsCles: [
+      'capacité',
+      'surcharge',
+      'pleine',
+      'classe',
+      'places',
+      'dépassent',
+    ],
     droits: ['view:academics'],
-    ecran: { libelle: 'Classes et étudiants', chemin: '/academique/classes' },
+    ecran: '/academique/classes',
     async repondre(contexte) {
       const { annee, classes } = await classesDeLAnnee(contexte);
       if (!annee)
@@ -167,15 +182,15 @@ const structure: Question[] = [
       );
       const sansCapacite = classes.filter((classe) => !classe.capacite).length;
       return {
-        texte: `${pluriel(pleines.length, 'classe dépasse', 'classes dépassent')} sa capacité en ${annee.libelle}.`,
+        texte: `${pluriel(pleines.length, 'classe a', 'classes ont')} plus d'étudiants que de places.`,
         chiffres: [
           {
-            libelle: 'Classes sans capacité renseignée',
+            libelle: 'Classes dont on ne sait pas le nombre de places',
             valeur: nb(sansCapacite),
           },
         ],
         liste: liste(
-          ['Classe', 'Effectif', 'Capacité'],
+          ['Classe', 'Étudiants', 'Places'],
           pleines.map((classe) => [
             nomClasse(classe),
             nb(classe._count.inscriptions),
@@ -187,9 +202,9 @@ const structure: Question[] = [
   },
   {
     id: 'etudiants-classe',
-    domaine: 'Académique',
-    question: 'Quels étudiants composent une classe ?',
-    motsCles: ['étudiants', 'classe', 'liste', 'appel', 'élèves'],
+    domaine: 'Classes et cours',
+    question: 'Qui est dans une classe ?',
+    motsCles: ['étudiants', 'classe', 'liste', 'appel', 'élèves', 'composent'],
     droits: [
       'view:academics',
       'view:deliberations',
@@ -197,7 +212,7 @@ const structure: Question[] = [
       'view:grades',
     ],
     parametre: { type: 'classe', libelle: 'Classe' },
-    ecran: { libelle: 'Classes et étudiants', chemin: '/academique/classes' },
+    ecran: '/academique/classes',
     async repondre(contexte) {
       const classe = await classeChoisie(contexte);
       if (!classe) return classeManquante;
@@ -230,11 +245,11 @@ const structure: Question[] = [
   },
   {
     id: 'filieres-par-pole',
-    domaine: 'Académique',
+    domaine: 'Classes et cours',
     question: 'Quelles filières sont ouvertes, par pôle ?',
     motsCles: ['filière', 'pôle', 'formation', 'offre', 'ouverte'],
     droits: ['view:academics'],
-    ecran: { libelle: 'Structure académique', chemin: '/academique/structure' },
+    ecran: '/academique/structure?vue=filieres',
     async repondre({ prisma }) {
       const filieres = await prisma.filiere.findMany({
         where: { actif: true },
@@ -242,7 +257,7 @@ const structure: Question[] = [
         orderBy: [{ pole: { ordre: 'asc' } }, { nom: 'asc' }],
       });
       return {
-        texte: `${pluriel(filieres.length, 'filière active', 'filières actives')}.`,
+        texte: `${pluriel(filieres.length, 'filière ouverte', 'filières ouvertes')}.`,
         liste: liste(
           ['Pôle', 'Code', 'Filière', 'Particularité'],
           filieres.map((item) => [
@@ -262,8 +277,8 @@ const structure: Question[] = [
   },
   {
     id: 'maquette-classe',
-    domaine: 'Académique',
-    question: "Quelles unités d'enseignement et matières suit une classe ?",
+    domaine: 'Classes et cours',
+    question: 'Quelles matières suit une classe ?',
     motsCles: [
       'maquette',
       'UE',
@@ -272,6 +287,8 @@ const structure: Question[] = [
       'crédits',
       'coefficient',
       'programme',
+      'unités',
+      'enseignement',
     ],
     droits: [
       'view:academics',
@@ -280,7 +297,7 @@ const structure: Question[] = [
       'view:teaching',
     ],
     parametre: { type: 'classe', libelle: 'Classe' },
-    ecran: { libelle: 'Structure académique', chemin: '/academique/structure' },
+    ecran: '/academique/structure?vue=maquettes',
     async repondre(contexte) {
       const classe = await classeChoisie(contexte);
       if (!classe) return classeManquante;
@@ -297,15 +314,15 @@ const structure: Question[] = [
       });
       const credits = unites.reduce((somme, ue) => somme + ue.credits, 0);
       return {
-        texte: `${nomClasse(classe)} : ${pluriel(unites.length, "unité d'enseignement", "unités d'enseignement")} pour ${nb(credits)} crédits.`,
+        texte: `${nomClasse(classe)} : ${pluriel(unites.length, 'unité')} pour ${pluriel(credits, 'crédit')}.`,
         liste: liste(
           [
             'Semestre',
-            'UE',
+            'Unité',
             'Crédits',
             'Matière',
             'Coefficient',
-            'Volume horaire',
+            'Heures prévues',
           ],
           unites.flatMap((ue) =>
             (ue.matieres.length
@@ -326,8 +343,8 @@ const structure: Question[] = [
   },
   {
     id: 'cours-sans-enseignant',
-    domaine: 'Académique',
-    question: "Quels cours n'ont pas encore d'enseignant ?",
+    domaine: 'Classes et cours',
+    question: "Quelles matières n'ont pas encore de professeur ?",
     motsCles: [
       'cours',
       'enseignant',
@@ -337,7 +354,7 @@ const structure: Question[] = [
       'professeur',
     ],
     droits: ['view:academics', 'view:teaching'],
-    ecran: { libelle: 'Enseignement', chemin: '/academique/enseignement' },
+    ecran: '/academique/classes',
     async repondre(contexte) {
       const annee = await anneeAcademiqueCourante(contexte);
       if (!annee)
@@ -354,9 +371,9 @@ const structure: Question[] = [
         ],
       });
       return {
-        texte: `${pluriel(cours.length, "cours n'a", "cours n'ont")} pas d'enseignant en ${annee.libelle}.`,
+        texte: `${pluriel(cours.length, "matière n'a", "matières n'ont")} pas encore de professeur.`,
         liste: liste(
-          ['Classe', 'Matière', 'Volume horaire'],
+          ['Classe', 'Matière', 'Heures prévues'],
           cours.map((item) => [
             nomClasse(item.classe),
             item.matiere.nom,
@@ -368,8 +385,8 @@ const structure: Question[] = [
   },
   {
     id: 'charge-enseignants',
-    domaine: 'Académique',
-    question: 'Combien de cours et d’heures prévues a chaque enseignant ?',
+    domaine: 'Classes et cours',
+    question: "Combien de matières et d'heures prévues a chaque professeur ?",
     motsCles: [
       'enseignant',
       'charge',
@@ -379,7 +396,7 @@ const structure: Question[] = [
       'service',
     ],
     droits: ['view:academics', 'view:hr'],
-    ecran: { libelle: 'Enseignement', chemin: '/academique/enseignement' },
+    ecran: '/academique/classes',
     async repondre(contexte) {
       const annee = await anneeAcademiqueCourante(contexte);
       if (!annee)
@@ -412,9 +429,9 @@ const structure: Question[] = [
         });
       }
       return {
-        texte: `${pluriel(parEnseignant.size, 'enseignant a', 'enseignants ont')} des cours en ${annee.libelle}.`,
+        texte: `${pluriel(parEnseignant.size, 'professeur a', 'professeurs ont')} des matières en ${annee.libelle}.`,
         liste: liste(
-          ['Enseignant', 'Catégorie', 'Cours', 'Volume horaire prévu'],
+          ['Professeur', 'Catégorie', 'Matières', 'Heures prévues'],
           [...parEnseignant.entries()]
             .sort((a, b) => b[1].heures - a[1].heures)
             .map(([enseignant, cumul]) => [
@@ -429,16 +446,16 @@ const structure: Question[] = [
   },
   {
     id: 'mes-cours',
-    domaine: 'Académique',
-    question: 'Quels cours me sont attribués ?',
+    pour: 'professeur',
+    domaine: 'Classes et cours',
+    question: 'Quelles sont mes matières ?',
     motsCles: ['mes cours', 'attribués', 'enseigne', 'mes classes', 'matières'],
     droits: ['view:teaching', 'view:grades'],
-    ecran: { libelle: 'Enseignement', chemin: '/academique/enseignement' },
+    ecran: '/academique/notes',
     async repondre(contexte) {
       if (!contexte.employeId)
         return {
-          texte:
-            "Votre compte n'est pas relié à un dossier du personnel : aucun cours ne peut vous être attribué.",
+          texte: SANS_FICHE,
         };
       const annee = await anneeAcademiqueCourante(contexte);
       const cours = await contexte.prisma.cours.findMany({
@@ -452,9 +469,9 @@ const structure: Question[] = [
         },
       });
       return {
-        texte: `${pluriel(cours.length, 'cours vous est attribué', 'cours vous sont attribués')}${annee ? ` en ${annee.libelle}` : ''}.`,
+        texte: `Vous avez ${pluriel(cours.length, 'matière')}${annee ? ` en ${annee.libelle}` : ''}.`,
         liste: liste(
-          ['Classe', 'Matière', 'Volume horaire'],
+          ['Classe', 'Matière', 'Heures prévues'],
           cours.map((item) => [
             nomClasse(item.classe),
             item.matiere.nom,
@@ -466,20 +483,20 @@ const structure: Question[] = [
   },
   {
     id: 'salles',
-    domaine: 'Académique',
-    question: 'Quelles salles sont disponibles et quelle est leur capacité ?',
-    motsCles: ['salle', 'capacité', 'local', 'amphi'],
+    domaine: 'Classes et cours',
+    question: 'Quelles sont les salles, et combien de places ont-elles ?',
+    motsCles: ['salle', 'capacité', 'local', 'amphi', 'disponibles'],
     droits: ENSEIGNEMENT,
-    ecran: { libelle: 'Structure académique', chemin: '/academique/structure' },
+    ecran: '/academique/structure?vue=salles',
     async repondre({ prisma }) {
       const salles = await prisma.salle.findMany({
         where: { actif: true },
         orderBy: { nom: 'asc' },
       });
       return {
-        texte: `${pluriel(salles.length, 'salle active', 'salles actives')}.`,
+        texte: `${pluriel(salles.length, 'salle', 'salles')}.`,
         liste: liste(
-          ['Salle', 'Capacité'],
+          ['Salle', 'Places'],
           salles.map((item) => [
             item.nom,
             item.capacite ? `${nb(item.capacite)} places` : '—',
@@ -490,8 +507,8 @@ const structure: Question[] = [
   },
   {
     id: 'regles-calcul',
-    domaine: 'Académique',
-    question: 'Quelles sont les règles de calcul des notes et des résultats ?',
+    domaine: 'Classes et cours',
+    question: 'Quelles sont les règles pour passer en année supérieure ?',
     motsCles: [
       'règle',
       'calcul',
@@ -500,9 +517,11 @@ const structure: Question[] = [
       'examen',
       'compensation',
       'crédits',
+      'notes',
+      'résultats',
     ],
     droits: LECTURE,
-    ecran: { libelle: 'Structure académique', chemin: '/academique/structure' },
+    ecran: '/academique/structure?vue=regles',
     async repondre({ prisma }) {
       const regles = await prisma.parametresAcademiques.findUnique({
         where: { id: 'academique' },
@@ -511,10 +530,10 @@ const structure: Question[] = [
       const cc = Number(regles?.poidsControleContinu ?? 40);
       const oui = (valeur: boolean) => (valeur ? 'Oui' : 'Non');
       return {
-        texte: `La moyenne d'une matière compte le contrôle continu pour ${nb(cc)} % et l'examen pour ${nb(100 - cc)} %. Une matière est validée à partir de ${nb(Number(regles?.moyenneValidation ?? 10))}/20.`,
+        texte: `Les devoirs comptent pour ${nb(cc)} % et l'examen pour ${nb(100 - cc)} %. Il faut ${nb(Number(regles?.moyenneValidation ?? 10))}/20 pour réussir une matière.`,
         chiffres: [
           {
-            libelle: 'Note éliminatoire',
+            libelle: 'Note qui empêche de réussir',
             valeur:
               regles?.noteEliminatoire === null ||
               regles?.noteEliminatoire === undefined
@@ -522,23 +541,23 @@ const structure: Question[] = [
                 : `${nb(Number(regles.noteEliminatoire))}/20`,
           },
           {
-            libelle: 'Compensation au semestre',
+            libelle: 'Les bonnes matières rattrapent les mauvaises',
             valeur: oui(regles?.compensationSemestre ?? true),
           },
           {
-            libelle: "Compensation sur l'année",
+            libelle: 'Un bon semestre rattrape l’autre',
             valeur: oui(regles?.compensationAnnuelle ?? true),
           },
           {
-            libelle: 'Crédits pour passer avec des dettes',
+            libelle: 'Crédits pour passer sans avoir tout réussi',
             valeur: nb(regles?.creditsPassage ?? 45),
           },
           {
-            libelle: "Seuil d'alerte d'absences non justifiées",
+            libelle: 'Alerte d’absences à partir de',
             valeur: `${nb(Number(regles?.seuilAbsences ?? 30))} % des heures`,
           },
           {
-            libelle: 'Anonymat obligatoire',
+            libelle: 'Copies corrigées sans voir les noms',
             valeur: oui(regles?.anonymatObligatoire ?? false),
           },
         ],
@@ -547,11 +566,11 @@ const structure: Question[] = [
   },
   {
     id: 'annonces-actives',
-    domaine: 'Académique',
+    domaine: 'Classes et cours',
     question: 'Quelles annonces les étudiants voient-ils en ce moment ?',
     motsCles: ['annonce', 'message', 'étudiants', 'information', 'publiée'],
     droits: ['view:announcements'],
-    ecran: { libelle: 'Annonces', chemin: '/annonces' },
+    ecran: '/annonces',
     async repondre({ prisma, maintenant }) {
       const annonces = await prisma.annonce.findMany({
         where: {
@@ -563,7 +582,13 @@ const structure: Question[] = [
       return {
         texte: `${pluriel(annonces.length, 'annonce est', 'annonces sont')} visible${annonces.length > 1 ? 's' : ''} par les étudiants.`,
         liste: liste(
-          ['Titre', 'Importance', 'Destinataires', 'Publiée le', 'Expire le'],
+          [
+            'Titre',
+            'Importance',
+            'Pour qui',
+            'Visible depuis le',
+            'Retirée le',
+          ],
           annonces.map((item) => [
             item.titre,
             item.importance === 'IMPORTANTE' ? 'Importante' : 'Normale',
@@ -614,7 +639,7 @@ async function assiduiteDesClasses(contexte: Contexte, classeIds: string[]) {
 const assiduite: Question[] = [
   {
     id: 'cours-aujourdhui',
-    domaine: 'Assiduité et emploi du temps',
+    domaine: 'Emploi du temps et présences',
     question: "Quels cours sont prévus aujourd'hui ?",
     motsCles: [
       'cours',
@@ -625,10 +650,7 @@ const assiduite: Question[] = [
       'créneau',
     ],
     droits: [...ENSEIGNEMENT, 'view:grades'],
-    ecran: {
-      libelle: 'Tableau de bord académique',
-      chemin: '/academique/tableau-de-bord',
-    },
+    ecran: '/academique/enseignement?vue=cahier',
     async repondre(contexte) {
       const annee = await anneeAcademiqueCourante(contexte);
       if (!annee)
@@ -657,7 +679,7 @@ const assiduite: Question[] = [
       return {
         texte: `${JOURS[jour]} : ${pluriel(creneaux.length, 'cours prévu', 'cours prévus')} à l'emploi du temps${contexte.enseignantId ? ' pour vous' : ''}.`,
         liste: liste(
-          ['Heure', 'Classe', 'Matière', 'Enseignant', 'Salle'],
+          ['Heure', 'Classe', 'Matière', 'Professeur', 'Salle'],
           creneaux.map((item) => [
             `${item.heureDebut}–${item.heureFin}`,
             nomClasse(item.cours.classe),
@@ -671,12 +693,12 @@ const assiduite: Question[] = [
   },
   {
     id: 'emploi-du-temps-classe',
-    domaine: 'Assiduité et emploi du temps',
+    domaine: 'Emploi du temps et présences',
     question: "Quel est l'emploi du temps d'une classe ?",
     motsCles: ['emploi du temps', 'classe', 'semaine', 'horaires', 'planning'],
     droits: [...ENSEIGNEMENT, 'view:grades'],
     parametre: { type: 'classe', libelle: 'Classe' },
-    ecran: { libelle: 'Enseignement', chemin: '/academique/enseignement' },
+    ecran: '/academique/enseignement?vue=emploi',
     async repondre(contexte) {
       const classe = await classeChoisie(contexte);
       if (!classe) return classeManquante;
@@ -694,9 +716,9 @@ const assiduite: Question[] = [
         orderBy: [{ jour: 'asc' }, { heureDebut: 'asc' }],
       });
       return {
-        texte: `${nomClasse(classe)} : ${pluriel(creneaux.length, 'créneau', 'créneaux')} par semaine.`,
+        texte: `${nomClasse(classe)} : ${pluriel(creneaux.length, 'cours', 'cours')} par semaine.`,
         liste: liste(
-          ['Jour', 'Heure', 'Matière', 'Enseignant', 'Salle'],
+          ['Jour', 'Heure', 'Matière', 'Professeur', 'Salle'],
           creneaux.map((item) => [
             JOURS[item.jour] ?? String(item.jour),
             `${item.heureDebut}–${item.heureFin}`,
@@ -710,9 +732,9 @@ const assiduite: Question[] = [
   },
   {
     id: 'seances-7-jours',
-    domaine: 'Assiduité et emploi du temps',
+    domaine: 'Emploi du temps et présences',
     question:
-      'Combien de séances ont été tenues ces 7 derniers jours, par enseignant ?',
+      'Combien de cours chaque professeur a-t-il faits ces 7 derniers jours ?',
     motsCles: [
       'séance',
       'tenue',
@@ -720,9 +742,11 @@ const assiduite: Question[] = [
       'semaine',
       'heures',
       'enseignant',
+      'séances',
+      'tenues',
     ],
     droits: ENSEIGNEMENT,
-    ecran: { libelle: 'Enseignement', chemin: '/academique/enseignement' },
+    ecran: '/academique/enseignement?vue=cahier',
     async repondre(contexte) {
       const seances = await contexte.prisma.seanceCours.findMany({
         where: {
@@ -744,9 +768,9 @@ const assiduite: Question[] = [
         });
       }
       return {
-        texte: `${pluriel(seances.length, 'séance tenue', 'séances tenues')} ces 7 derniers jours, soit ${heures(seances.reduce((somme, item) => somme + item.dureeMinutes, 0))}.`,
+        texte: `${pluriel(seances.length, 'cours fait', 'cours faits')} ces 7 derniers jours, soit ${heures(seances.reduce((somme, item) => somme + item.dureeMinutes, 0))}.`,
         liste: liste(
-          ['Enseignant', 'Séances', 'Heures'],
+          ['Professeur', 'Cours', 'Heures'],
           [...parEnseignant.entries()]
             .sort((a, b) => b[1].minutes - a[1].minutes)
             .map(([enseignant, cumul]) => [
@@ -760,17 +784,18 @@ const assiduite: Question[] = [
   },
   {
     id: 'cahiers-a-completer',
-    domaine: 'Assiduité et emploi du temps',
-    question: 'Quelles séances ont un cahier de textes à compléter ?',
+    domaine: 'Emploi du temps et présences',
+    question: "Pour quels cours n'a-t-on pas écrit ce qui a été fait ?",
     motsCles: [
       'cahier de textes',
       'compléter',
       'contenu',
       'séance',
       'émargement',
+      'séances',
     ],
     droits: ENSEIGNEMENT,
-    ecran: { libelle: 'Enseignement', chemin: '/academique/enseignement' },
+    ecran: '/academique/enseignement?vue=cahier',
     async repondre(contexte) {
       const seances = await contexte.prisma.seanceCours.findMany({
         where: { contenu: CAHIER_A_COMPLETER, cours: sesCours(contexte) },
@@ -786,9 +811,9 @@ const assiduite: Question[] = [
         orderBy: { date: 'asc' },
       });
       return {
-        texte: `${pluriel(seances.length, 'séance a', 'séances ont')} un cahier de textes encore à compléter.`,
+        texte: `${pluriel(seances.length, 'cours fait n’a', 'cours faits n’ont')} pas encore de résumé.`,
         liste: liste(
-          ['Date', 'Classe', 'Matière', 'Enseignant'],
+          ['Date', 'Classe', 'Matière', 'Professeur'],
           seances.map((item) => [
             date(item.date),
             nomClasse(item.cours.classe),
@@ -801,11 +826,19 @@ const assiduite: Question[] = [
   },
   {
     id: 'absences-enseignants-mois',
-    domaine: 'Assiduité et emploi du temps',
-    question: 'Quels enseignants se sont absentés ce mois-ci ?',
-    motsCles: ['absence', 'enseignant', 'professeur', 'mois', 'non venu'],
+    domaine: 'Emploi du temps et présences',
+    question: 'Quels professeurs ont été absents ce mois-ci ?',
+    motsCles: [
+      'absence',
+      'enseignant',
+      'professeur',
+      'mois',
+      'non venu',
+      'enseignants',
+      'absentés',
+    ],
     droits: [...ENSEIGNEMENT, 'view:hr'],
-    ecran: { libelle: 'Enseignement', chemin: '/academique/enseignement' },
+    ecran: '/academique/enseignement?vue=cahier',
     async repondre(contexte) {
       const absences = await contexte.prisma.absenceEnseignant.findMany({
         where: {
@@ -825,9 +858,9 @@ const assiduite: Question[] = [
       });
       const nonJustifiees = absences.filter((item) => !item.justifiee).length;
       return {
-        texte: `${pluriel(absences.length, 'absence d’enseignant', 'absences d’enseignants')} ce mois-ci, dont ${nb(nonJustifiees)} non justifiée${nonJustifiees > 1 ? 's' : ''}.`,
+        texte: `${pluriel(absences.length, 'absence de professeur', 'absences de professeurs')} ce mois-ci, dont ${nb(nonJustifiees)} non justifiée${nonJustifiees > 1 ? 's' : ''}.`,
         liste: liste(
-          ['Date', 'Enseignant', 'Classe', 'Matière', 'Durée', 'Justifiée'],
+          ['Date', 'Professeur', 'Classe', 'Matière', 'Durée', 'Justifiée'],
           absences.map((item) => [
             date(item.date),
             nom(item.enseignant),
@@ -842,12 +875,23 @@ const assiduite: Question[] = [
   },
   {
     id: 'absences-etudiants-7-jours',
-    domaine: 'Assiduité et emploi du temps',
+    domaine: 'Emploi du temps et présences',
     question:
       'Combien d’absences d’étudiants ces 7 derniers jours, par classe ?',
-    motsCles: ['absence', 'étudiant', 'semaine', 'classe', 'appel'],
+    motsCles: [
+      'absence',
+      'étudiant',
+      'semaine',
+      'classe',
+      'appel',
+      'qui est absent',
+      "absents aujourd'hui",
+      'absences de la semaine',
+      'liste des absents',
+      'absents',
+    ],
     droits: [...ENSEIGNEMENT, 'view:grades'],
-    ecran: { libelle: 'Classes et étudiants', chemin: '/academique/classes' },
+    ecran: '/academique/classes',
     async repondre(contexte) {
       const absences = await contexte.prisma.absenceEtudiant.findMany({
         where: {
@@ -892,11 +936,11 @@ const assiduite: Question[] = [
   },
   {
     id: 'retards-etudiants-7-jours',
-    domaine: 'Assiduité et emploi du temps',
+    domaine: 'Emploi du temps et présences',
     question: 'Combien de retards d’étudiants ces 7 derniers jours ?',
     motsCles: ['retard', 'étudiant', 'semaine', 'ponctualité'],
     droits: [...ENSEIGNEMENT, 'view:grades'],
-    ecran: { libelle: 'Classes et étudiants', chemin: '/academique/classes' },
+    ecran: '/academique/classes',
     async repondre(contexte) {
       const retards = await contexte.prisma.retardEtudiant.findMany({
         where: {
@@ -915,7 +959,7 @@ const assiduite: Question[] = [
       const minutes = retards.reduce((somme, item) => somme + item.minutes, 0);
       return {
         ...reponseRepartition(
-          `${pluriel(retards.length, 'retard relevé', 'retards relevés')} ces 7 derniers jours, pour ${nb(minutes)} minutes au total.`,
+          `${pluriel(retards.length, 'retard')} ces 7 derniers jours${retards.length ? `, ${pluriel(minutes, 'minute')} en tout` : ''}.`,
           'Classe',
           retards.map((item) => nomClasse(item.seance.cours.classe)),
         ),
@@ -924,8 +968,8 @@ const assiduite: Question[] = [
   },
   {
     id: 'alerte-absences',
-    domaine: 'Assiduité et emploi du temps',
-    question: "Quels étudiants dépassent le seuil d'absences non justifiées ?",
+    domaine: 'Emploi du temps et présences',
+    question: "Quels étudiants ont trop d'absences non justifiées ?",
     motsCles: [
       'seuil',
       'absences',
@@ -933,9 +977,10 @@ const assiduite: Question[] = [
       'assiduité',
       'non justifiées',
       'exclusion',
+      'dépassent',
     ],
     droits: [...ENSEIGNEMENT, 'view:deliberations'],
-    ecran: { libelle: 'Classes et étudiants', chemin: '/academique/classes' },
+    ecran: '/academique/classes',
     async repondre(contexte) {
       const { annee, classes } = await classesDeLAnnee(contexte);
       if (!annee)
@@ -977,14 +1022,9 @@ const assiduite: Question[] = [
         .filter((ligne) => ligne.taux >= seuil)
         .sort((a, b) => b.taux - a.taux);
       return {
-        texte: `${pluriel(signales.length, 'étudiant atteint', 'étudiants atteignent')} le seuil de ${nb(seuil)} % d'heures d'absence non justifiée.`,
+        texte: `${pluriel(signales.length, 'étudiant a manqué', 'étudiants ont manqué')} au moins ${nb(seuil)} % des cours sans raison valable.`,
         liste: liste(
-          [
-            'Étudiant',
-            'Classe',
-            'Heures non justifiées',
-            'Part des heures tenues',
-          ],
+          ['Étudiant', 'Classe', 'Heures non justifiées', 'Part des cours'],
           signales.map((ligne) => [
             nom(ligne.item.personne),
             nomDe.get(ligne.item.classeId!) ?? '—',
@@ -997,15 +1037,16 @@ const assiduite: Question[] = [
   },
   {
     id: 'mes-heures-du-mois',
-    domaine: 'Assiduité et emploi du temps',
+    pour: 'professeur',
+    domaine: 'Emploi du temps et présences',
     question: "Combien d'heures de cours ai-je faites ce mois-ci ?",
     motsCles: ['mes heures', 'séances', 'mois', 'vacation', 'enseigné'],
     droits: ['view:teaching', 'view:grades'],
-    ecran: { libelle: 'Enseignement', chemin: '/academique/enseignement' },
+    ecran: '/academique/enseignement?vue=emargement',
     async repondre(contexte) {
       if (!contexte.employeId)
         return {
-          texte: "Votre compte n'est pas relié à un dossier du personnel.",
+          texte: SANS_FICHE,
         };
       const seances = await contexte.prisma.seanceCours.findMany({
         where: {
@@ -1022,10 +1063,10 @@ const assiduite: Question[] = [
         .filter((item) => !item.periodePaieId)
         .reduce((somme, item) => somme + item.dureeMinutes, 0);
       return {
-        texte: `Vous avez tenu ${pluriel(seances.length, 'séance')} ce mois-ci, soit ${heures(minutes)}.`,
+        texte: `Vous avez fait ${pluriel(seances.length, 'cours')} ce mois-ci, soit ${heures(minutes)}.`,
         chiffres: [
           {
-            libelle: 'Heures pas encore réglées par une paie',
+            libelle: 'Heures pas encore payées',
             valeur: heures(nonPayees),
           },
         ],
@@ -1037,7 +1078,7 @@ const assiduite: Question[] = [
 const notes: Question[] = [
   {
     id: 'evaluations-a-venir',
-    domaine: 'Notes et délibérations',
+    domaine: 'Notes et résultats',
     question:
       'Quels devoirs et examens sont prévus dans les 7 prochains jours ?',
     motsCles: [
@@ -1049,7 +1090,7 @@ const notes: Question[] = [
       'prochains',
     ],
     droits: [...NOTES, ...ENSEIGNEMENT],
-    ecran: { libelle: 'Évaluations et notes', chemin: '/academique/notes' },
+    ecran: '/academique/notes?vue=examens',
     async repondre(contexte) {
       const epreuves = await contexte.prisma.evaluation.findMany({
         where: {
@@ -1068,9 +1109,9 @@ const notes: Question[] = [
         orderBy: [{ date: 'asc' }, { heureDebut: 'asc' }],
       });
       return {
-        texte: `${pluriel(epreuves.length, 'épreuve est prévue', 'épreuves sont prévues')} d'ici 7 jours.`,
+        texte: `${pluriel(epreuves.length, 'devoir ou examen est prévu', 'devoirs ou examens sont prévus')} d'ici 7 jours.`,
         liste: liste(
-          ['Date', 'Heure', 'Classe', 'Matière', 'Épreuve', 'Salle'],
+          ['Date', 'Heure', 'Classe', 'Matière', 'Devoir ou examen', 'Salle'],
           epreuves.map((item) => [
             date(item.date),
             item.heureDebut ? `${item.heureDebut}–${item.heureFin ?? ''}` : '—',
@@ -1085,8 +1126,8 @@ const notes: Question[] = [
   },
   {
     id: 'notes-manquantes',
-    domaine: 'Notes et délibérations',
-    question: 'Quelles évaluations ouvertes ont encore des notes manquantes ?',
+    domaine: 'Notes et résultats',
+    question: 'À quels devoirs et examens manque-t-il des notes ?',
     motsCles: [
       'notes',
       'manquantes',
@@ -1094,9 +1135,17 @@ const notes: Question[] = [
       'évaluation',
       'ouverte',
       'retard',
+      'évaluations',
+      'ouvertes',
+      'notes qui manquent',
+      'notes manquantes',
+      'notes pas encore mises',
+      'notes à mettre',
+      'notes que je dois mettre',
+      'manque',
     ],
     droits: NOTES,
-    ecran: { libelle: 'Évaluations et notes', chemin: '/academique/notes' },
+    ecran: '/academique/notes',
     async repondre(contexte) {
       const epreuves = await contexte.prisma.evaluation.findMany({
         where: { statut: 'OUVERTE', cours: sesCours(contexte) },
@@ -1121,15 +1170,15 @@ const notes: Question[] = [
         (item) => item._count.notes < item.cours.classe._count.inscriptions,
       );
       return {
-        texte: `${pluriel(incompletes.length, 'évaluation ouverte n’a', 'évaluations ouvertes n’ont')} pas encore une note pour chaque étudiant de la classe.`,
+        texte: `${pluriel(incompletes.length, 'devoir ou examen n’a', 'devoirs ou examens n’ont')} pas encore toutes les notes.`,
         liste: liste(
           [
             'Classe',
             'Matière',
-            'Évaluation',
+            'Devoir ou examen',
             'Date',
-            'Notes saisies',
-            'Enseignant',
+            'Notes mises',
+            'Professeur',
           ],
           incompletes.map((item) => [
             nomClasse(item.cours.classe),
@@ -1145,11 +1194,20 @@ const notes: Question[] = [
   },
   {
     id: 'evaluations-a-valider',
-    domaine: 'Notes et délibérations',
-    question: 'Quelles évaluations passées ne sont pas encore validées ?',
-    motsCles: ['valider', 'évaluation', 'ouverte', 'verrouiller', 'passée'],
+    domaine: 'Notes et résultats',
+    question: 'Quels devoirs et examens passés ne sont pas encore validés ?',
+    motsCles: [
+      'valider',
+      'évaluation',
+      'ouverte',
+      'verrouiller',
+      'passée',
+      'évaluations',
+      'passées',
+      'validées',
+    ],
     droits: NOTES,
-    ecran: { libelle: 'Évaluations et notes', chemin: '/academique/notes' },
+    ecran: '/academique/notes',
     async repondre(contexte) {
       const { gte } = aujourdhui(contexte.maintenant);
       const epreuves = await contexte.prisma.evaluation.findMany({
@@ -1169,9 +1227,9 @@ const notes: Question[] = [
         orderBy: { date: 'asc' },
       });
       return {
-        texte: `${pluriel(epreuves.length, 'évaluation passée reste ouverte', 'évaluations passées restent ouvertes')} à la saisie.`,
+        texte: `${pluriel(epreuves.length, 'devoir ou examen passé reste', 'devoirs ou examens passés restent')} à valider.`,
         liste: liste(
-          ['Date', 'Classe', 'Matière', 'Évaluation', 'Type'],
+          ['Date', 'Classe', 'Matière', 'Devoir ou examen', 'Type'],
           epreuves.map((item) => [
             date(item.date),
             nomClasse(item.cours.classe),
@@ -1185,9 +1243,9 @@ const notes: Question[] = [
   },
   {
     id: 'evaluations-validees-30-jours',
-    domaine: 'Notes et délibérations',
+    domaine: 'Notes et résultats',
     question:
-      'Quelles évaluations ont été validées récemment, avec leur moyenne ?',
+      'Quels devoirs et examens ont été validés récemment, avec leur moyenne ?',
     motsCles: [
       'validée',
       'moyenne',
@@ -1195,9 +1253,11 @@ const notes: Question[] = [
       'résultat',
       'récent',
       'notes',
+      'évaluations',
+      'validées',
     ],
     droits: [...NOTES, 'view:academics'],
-    ecran: { libelle: 'Évaluations et notes', chemin: '/academique/notes' },
+    ecran: '/academique/notes',
     async repondre(contexte) {
       const depuis = new Date(
         contexte.maintenant.getTime() - 30 * 24 * 60 * 60 * 1000,
@@ -1220,13 +1280,13 @@ const notes: Question[] = [
         orderBy: { dateValidation: 'desc' },
       });
       return {
-        texte: `${pluriel(epreuves.length, 'évaluation validée', 'évaluations validées')} ces 30 derniers jours. La moyenne est celle des copies notées, absents exclus, sur le barème de l'épreuve.`,
+        texte: `${pluriel(epreuves.length, 'devoir ou examen validé', 'devoirs ou examens validés')} ces 30 derniers jours. Les absents ne comptent pas dans la moyenne.`,
         liste: liste(
           [
-            'Validée le',
+            'Validé le',
             'Classe',
             'Matière',
-            'Évaluation',
+            'Devoir ou examen',
             'Copies',
             'Moyenne',
           ],
@@ -1255,12 +1315,20 @@ const notes: Question[] = [
   },
   {
     id: 'copies-anonymes',
-    domaine: 'Notes et délibérations',
-    question:
-      'Combien d’évaluations sont corrigées sous anonymat en ce moment ?',
-    motsCles: ['anonymat', 'anonyme', 'copies', 'correction', 'code'],
+    domaine: 'Notes et résultats',
+    question: "Combien d'examens sont corrigés sans les noms en ce moment ?",
+    motsCles: [
+      'anonymat',
+      'anonyme',
+      'copies',
+      'correction',
+      'code',
+      'évaluations',
+      'corrigées',
+      'sous',
+    ],
     droits: ['view:deliberations'],
-    ecran: { libelle: 'Évaluations et notes', chemin: '/academique/notes' },
+    ecran: '/academique/notes',
     async repondre({ prisma }) {
       const epreuves = await prisma.evaluation.findMany({
         where: { anonyme: true, statut: 'OUVERTE' },
@@ -1274,9 +1342,9 @@ const notes: Question[] = [
         },
       });
       return {
-        texte: `${pluriel(epreuves.length, 'évaluation ouverte est corrigée', 'évaluations ouvertes sont corrigées')} sous anonymat.`,
+        texte: `${pluriel(epreuves.length, 'examen est corrigé', 'examens sont corrigés')} sans voir les noms.`,
         liste: liste(
-          ['Classe', 'Matière', 'Évaluation'],
+          ['Classe', 'Matière', 'Devoir ou examen'],
           epreuves.map((item) => [
             nomClasse(item.cours.classe),
             item.cours.matiere.nom,
@@ -1288,8 +1356,8 @@ const notes: Question[] = [
   },
   {
     id: 'deliberations-etat',
-    domaine: 'Notes et délibérations',
-    question: 'Où en sont les délibérations de cette année ?',
+    domaine: 'Notes et résultats',
+    question: 'Où en sont les résultats de cette année ?',
     motsCles: [
       'délibération',
       'jury',
@@ -1297,9 +1365,10 @@ const notes: Question[] = [
       'ouverte',
       'semestre',
       'état',
+      'délibérations',
     ],
     droits: JURY,
-    ecran: { libelle: 'Délibérations', chemin: '/academique/deliberations' },
+    ecran: '/academique/deliberations',
     async repondre(contexte) {
       const { annee, classes } = await classesDeLAnnee(contexte);
       if (!annee)
@@ -1311,15 +1380,16 @@ const notes: Question[] = [
         const trouvee = deliberations.find(
           (item) => item.classeId === classeId && item.semestre === semestre,
         );
-        return trouvee ? libelle(trouvee.statut) : 'Pas ouverte';
+        if (!trouvee) return 'Pas commencé';
+        return trouvee.statut === 'CLOTUREE' ? 'Validé' : 'À valider';
       };
       const closes = deliberations.filter(
         (item) => item.statut === 'CLOTUREE',
       ).length;
       return {
-        texte: `${pluriel(deliberations.length, 'délibération ouverte ou clôturée', 'délibérations ouvertes ou clôturées')} en ${annee.libelle}, dont ${nb(closes)} clôturée${closes > 1 ? 's' : ''}.`,
+        texte: `${pluriel(deliberations.length, 'résultat de classe commencé', 'résultats de classe commencés')} en ${annee.libelle}, dont ${nb(closes)} validé${closes > 1 ? 's' : ''}.`,
         liste: liste(
-          ['Classe', 'Semestre 1', 'Semestre 2', 'Annuelle'],
+          ['Classe', 'Semestre 1', 'Semestre 2', 'Année'],
           classes.map((classe) => [
             nomClasse(classe),
             etat(classe.id, 1),
@@ -1332,9 +1402,8 @@ const notes: Question[] = [
   },
   {
     id: 'resultats-classe',
-    domaine: 'Notes et délibérations',
-    question:
-      "Quels sont les résultats de la dernière délibération d'une classe ?",
+    domaine: 'Notes et résultats',
+    question: "Quels sont les derniers résultats d'une classe ?",
     motsCles: [
       'résultats',
       'classe',
@@ -1343,10 +1412,11 @@ const notes: Question[] = [
       'rang',
       'moyenne',
       'délibération',
+      'dernière',
     ],
     droits: STATS,
     parametre: { type: 'classe', libelle: 'Classe' },
-    ecran: { libelle: 'Délibérations', chemin: '/academique/deliberations' },
+    ecran: '/academique/deliberations',
     async repondre(contexte) {
       const classe = await classeChoisie(contexte);
       if (!classe) return classeManquante;
@@ -1366,7 +1436,7 @@ const notes: Question[] = [
       });
       if (!deliberation)
         return {
-          texte: `${nomClasse(classe)} n'a encore aucune délibération clôturée.`,
+          texte: `${nomClasse(classe)} n'a encore aucun résultat validé.`,
         };
       const quand =
         deliberation.semestre === 0
@@ -1382,7 +1452,7 @@ const notes: Question[] = [
           (decisions.get(libelle(item.decision)) ?? 0) + 1,
         );
       return {
-        texte: `Délibération ${quand} de ${nomClasse(classe)}, clôturée le ${date(deliberation.dateCloture)} : ${pluriel(deliberation.resultats.length, 'étudiant')}.`,
+        texte: `Résultats ${quand} de ${nomClasse(classe)}, validés le ${date(deliberation.dateCloture)} : ${pluriel(deliberation.resultats.length, 'étudiant')}.`,
         chiffres: [
           ...[...decisions.entries()].map(([decision, n]) => ({
             libelle: decision,
@@ -1411,15 +1481,24 @@ const notes: Question[] = [
   },
   {
     id: 'taux-reussite',
-    domaine: 'Notes et délibérations',
-    question:
-      'Quel est le taux de réussite aux délibérations annuelles de cette année ?',
-    motsCles: ['taux', 'réussite', 'admis', 'ajournés', 'passage', 'annuel'],
+    domaine: 'Notes et résultats',
+    question: "Combien d'étudiants passent en année supérieure ?",
+    motsCles: [
+      'taux',
+      'réussite',
+      'admis',
+      'ajournés',
+      'passage',
+      'annuel',
+      'délibérations',
+      'annuelles',
+      'qui passe',
+      'passe en deuxième année',
+      'passent en deuxième année',
+      'réussi',
+    ],
     droits: STATS,
-    ecran: {
-      libelle: 'Statistiques académiques',
-      chemin: '/academique/statistiques',
-    },
+    ecran: '/academique/statistiques',
     async repondre(contexte) {
       const annee = await anneeAcademiqueCourante(contexte);
       if (!annee)
@@ -1436,7 +1515,7 @@ const notes: Question[] = [
       });
       if (!resultats.length)
         return {
-          texte: `Aucune délibération annuelle n'est encore clôturée en ${annee.libelle}.`,
+          texte: `Aucun résultat de fin d'année n'est encore validé en ${annee.libelle}.`,
         };
       const admis = resultats.filter(
         (item) =>
@@ -1444,7 +1523,7 @@ const notes: Question[] = [
       ).length;
       return {
         ...reponseRepartition(
-          `${pourcent(admis, resultats.length)} des ${nb(resultats.length)} étudiants délibérés en ${annee.libelle} passent (avec ou sans dettes).`,
+          `${pourcent(admis, resultats.length)} des ${nb(resultats.length)} étudiants qui ont leur résultat en ${annee.libelle} passent en année supérieure.`,
           'Décision',
           resultats.map((item) => libelle(item.decision)),
         ),
@@ -1453,7 +1532,7 @@ const notes: Question[] = [
   },
   {
     id: 'mentions',
-    domaine: 'Notes et délibérations',
+    domaine: 'Notes et résultats',
     question: 'Combien d’étudiants ont obtenu une mention cette année ?',
     motsCles: [
       'mention',
@@ -1464,10 +1543,7 @@ const notes: Question[] = [
       'excellence',
     ],
     droits: STATS,
-    ecran: {
-      libelle: 'Statistiques académiques',
-      chemin: '/academique/statistiques',
-    },
+    ecran: '/academique/statistiques',
     async repondre(contexte) {
       const annee = await anneeAcademiqueCourante(contexte);
       if (!annee)
@@ -1483,7 +1559,7 @@ const notes: Question[] = [
         select: { mention: true, deliberation: { select: { semestre: true } } },
       });
       return reponseRepartition(
-        `${pluriel(resultats.length, 'mention attribuée', 'mentions attribuées')} dans les délibérations clôturées de ${annee.libelle} (semestres et année).`,
+        `${pluriel(resultats.length, 'mention')} dans les résultats validés de ${annee.libelle} (semestres et année).`,
         'Mention',
         resultats.map((item) => item.mention),
       );
@@ -1491,8 +1567,8 @@ const notes: Question[] = [
   },
   {
     id: 'majors',
-    domaine: 'Notes et délibérations',
-    question: 'Qui sont les majors de chaque classe ?',
+    domaine: 'Notes et résultats',
+    question: 'Qui a la meilleure moyenne de chaque classe ?',
     motsCles: [
       'major',
       'premier',
@@ -1500,9 +1576,13 @@ const notes: Question[] = [
       'rang',
       'classement',
       'excellence',
+      'majors',
+      'meilleure note',
+      'premier de la classe',
+      'note',
     ],
     droits: STATS,
-    ecran: { libelle: 'Délibérations', chemin: '/academique/deliberations' },
+    ecran: '/academique/deliberations',
     async repondre(contexte) {
       const annee = await anneeAcademiqueCourante(contexte);
       if (!annee)
@@ -1529,13 +1609,13 @@ const notes: Question[] = [
         ],
       });
       return {
-        texte: `${pluriel(premiers.length, 'premier de classe', 'premiers de classe')} dans les délibérations clôturées de ${annee.libelle}.`,
+        texte: `${pluriel(premiers.length, 'première place', 'premières places')} dans les résultats validés de ${annee.libelle}.`,
         liste: liste(
-          ['Classe', 'Délibération', 'Étudiant', 'Moyenne', 'Mention'],
+          ['Classe', 'Résultats de', 'Étudiant', 'Moyenne', 'Mention'],
           premiers.map((item) => [
             nomClasse(item.deliberation.classe),
             item.deliberation.semestre === 0
-              ? 'Annuelle'
+              ? 'Année'
               : `Semestre ${item.deliberation.semestre}`,
             nom(item.inscription.personne),
             item.moyenne === null ? '—' : nb(Number(item.moyenne)),
@@ -1547,11 +1627,21 @@ const notes: Question[] = [
   },
   {
     id: 'dettes-ue',
-    domaine: 'Notes et délibérations',
-    question: "Combien d'unités d'enseignement restent à rattraper (dettes) ?",
-    motsCles: ['dette', 'rattrapage', 'UE', 'unité', 'à rattraper', 'crédits'],
+    domaine: 'Notes et résultats',
+    question: "Combien d'unités reste-t-il à rattraper ?",
+    motsCles: [
+      'dette',
+      'rattrapage',
+      'UE',
+      'unité',
+      'à rattraper',
+      'crédits',
+      'enseignement',
+      'restent',
+      'dettes',
+    ],
     droits: JURY,
-    ecran: { libelle: 'Délibérations', chemin: '/academique/deliberations' },
+    ecran: '/academique/deliberations',
     async repondre({ prisma }) {
       const dettes = await prisma.creditUE.findMany({
         where: { statut: 'DETTE' },
@@ -1578,8 +1668,8 @@ const notes: Question[] = [
   },
   {
     id: 'resultats-etudiant',
-    domaine: 'Notes et délibérations',
-    question: "Quels sont les résultats d'un étudiant aux délibérations ?",
+    domaine: 'Notes et résultats',
+    question: "Quels sont les résultats d'un étudiant ?",
     motsCles: [
       'résultats',
       'étudiant',
@@ -1587,10 +1677,11 @@ const notes: Question[] = [
       'moyenne',
       'relevé',
       'notes',
+      'délibérations',
     ],
     droits: JURY,
     parametre: { type: 'nom', libelle: 'Nom ou matricule de l’étudiant' },
-    ecran: { libelle: 'Classes et étudiants', chemin: '/academique/classes' },
+    ecran: '/academique/deliberations',
     async repondre(contexte) {
       const trouvees = await personnesTrouvees(contexte);
       if (!trouvees) return reponseSansNom;
@@ -1622,12 +1713,12 @@ const notes: Question[] = [
         where: { personneId: personne.id, statut: 'DETTE' },
       });
       return {
-        texte: `${nom(personne)} : ${pluriel(resultats.length, 'délibération clôturée', 'délibérations clôturées')}, ${pluriel(dettes, 'unité', 'unités')} à rattraper.`,
+        texte: `${nom(personne)} : ${pluriel(resultats.length, 'résultat validé', 'résultats validés')}, ${pluriel(dettes, 'unité', 'unités')} à rattraper.`,
         liste: liste(
           [
             'Année',
             'Classe',
-            'Délibération',
+            'Résultats de',
             'Moyenne',
             'Crédits',
             'Décision',
@@ -1637,7 +1728,7 @@ const notes: Question[] = [
             item.deliberation.classe.anneeAcademique.libelle,
             nomClasse(item.deliberation.classe),
             item.deliberation.semestre === 0
-              ? 'Annuelle'
+              ? 'Année'
               : `Semestre ${item.deliberation.semestre}`,
             item.moyenne === null ? '—' : nb(Number(item.moyenne)),
             `${nb(item.creditsAcquis)}/${nb(item.creditsTotal)}`,

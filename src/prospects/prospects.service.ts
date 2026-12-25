@@ -11,8 +11,14 @@ import { CreateThemeDto } from './dto/create-theme.dto';
 import { SearchProspectsDto } from './dto/search-prospects.dto';
 import { UpdateProspectDto } from './dto/update-prospect.dto';
 import { parseDateOrder } from '../common/date-order';
-import { personnesCorrespondantes } from '../common/recherche';
+import {
+  parRessemblance,
+  PERSONNE_CHERCHEE,
+  rechercheSouple,
+  textesPersonne,
+} from '../common/recherche';
 import { Personne } from '../../generated/prisma/client';
+import { aChoisir, aRemplir, dateFausse } from '../common/champs';
 
 const STATUTS_RELANCE = [
   'A_RELANCER',
@@ -48,13 +54,11 @@ export class ProspectsService {
         });
 
         if (!personne) {
-          throw new NotFoundException('Personne introuvable');
+          throw new NotFoundException("Cette personne n'existe plus");
         }
       } else {
         if (!nom || !prenom) {
-          throw new BadRequestException(
-            'nom et prenom sont obligatoires si personneId est absent',
-          );
+          throw new BadRequestException('Écrivez le nom et le prénom');
         }
 
         personne = telephone
@@ -95,7 +99,9 @@ export class ProspectsService {
       });
 
       if (existingProspect) {
-        throw new ConflictException('Cette personne est deja un prospect');
+        throw new ConflictException(
+          'Cette personne est déjà dans la liste des personnes intéressées',
+        );
       }
 
       return transaction.prospect.create({
@@ -123,29 +129,44 @@ export class ProspectsService {
     const ordreDate = parseDateOrder(search.ordreDate);
     const where: {
       statutRelance?: StatutRelanceValue;
-      OR?: Array<Record<string, unknown>>;
+      id?: { in: string[] };
     } = {};
 
     if (search.statutRelance) {
       where.statutRelance = this.parseStatut(search.statutRelance);
     }
-    if (query) {
-      where.OR = [
-        { filiereSouhaitee: { contains: query, mode: 'insensitive' } },
-        { intention: { contains: query, mode: 'insensitive' } },
-        // Nom, prénom, téléphone ou matricule, en recherche souple.
-        {
-          personneId: {
-            in: await personnesCorrespondantes(this.prisma, query),
-          },
-        },
-      ];
-    }
+    // La personne, la filière ou ce qu'elle a dit, même mal écrits.
+    const trouves = query
+      ? rechercheSouple(
+          (
+            await this.prisma.prospect.findMany({
+              where,
+              select: {
+                id: true,
+                filiereSouhaitee: true,
+                intention: true,
+                personne: { select: PERSONNE_CHERCHEE },
+              },
+            })
+          ).map((prospect) => ({
+            id: prospect.id,
+            textes: [
+              ...textesPersonne(prospect.personne),
+              prospect.filiereSouhaitee,
+              { ferme: prospect.intention },
+            ],
+          })),
+          query,
+          { voisins: true },
+        )
+      : null;
+    if (trouves) where.id = { in: trouves };
+    const choisies = trouves?.slice((page - 1) * limit, page * limit);
 
-    const [total, data] = await this.prisma.$transaction([
+    const [total, lignes] = await this.prisma.$transaction([
       this.prisma.prospect.count({ where }),
       this.prisma.prospect.findMany({
-        where,
+        where: choisies ? { id: { in: choisies } } : where,
         include: {
           personne: true,
           themes: true,
@@ -158,13 +179,14 @@ export class ProspectsService {
           { personne: { dateEnregistrement: ordreDate } },
           { id: ordreDate },
         ],
-        skip: (page - 1) * limit,
-        take: limit,
+        ...(choisies ? {} : { skip: (page - 1) * limit, take: limit }),
       }),
     ]);
 
     return {
-      data,
+      data: choisies
+        ? parRessemblance(lignes, choisies, ({ id }) => id)
+        : lignes,
       meta: {
         page,
         limit,
@@ -181,9 +203,7 @@ export class ProspectsService {
   ): number {
     const parsed = Number(value ?? fallback);
     if (!Number.isInteger(parsed) || parsed < 1) {
-      throw new BadRequestException(
-        'Les paramètres de pagination sont invalides',
-      );
+      throw new BadRequestException("Cette page de la liste n'existe pas");
     }
     return Math.min(parsed, maximum);
   }
@@ -214,7 +234,7 @@ export class ProspectsService {
     });
 
     if (!prospect) {
-      throw new NotFoundException('Prospect introuvable');
+      throw new NotFoundException("Cette personne n'est plus dans la liste");
     }
 
     return prospect;
@@ -240,9 +260,7 @@ export class ProspectsService {
       'commentaire',
     );
     if (commentaire.length > 3000) {
-      throw new BadRequestException(
-        'commentaire ne doit pas depasser 3000 caracteres',
-      );
+      throw new BadRequestException("C'est trop long : 3 000 lettres au plus");
     }
 
     const intention = this.optionalString(createDto.intention);
@@ -257,7 +275,7 @@ export class ProspectsService {
         select: { id: true, statutRelance: true },
       });
       if (!prospect) {
-        throw new NotFoundException('Prospect introuvable');
+        throw new NotFoundException("Cette personne n'est plus dans la liste");
       }
 
       const utilisateur = await transaction.utilisateur.findUnique({
@@ -357,7 +375,7 @@ export class ProspectsService {
       Object.keys(data).length === 0 &&
       Object.keys(personneData).length === 0
     ) {
-      throw new BadRequestException('Aucune information a modifier');
+      throw new BadRequestException("Rien n'a changé");
     }
 
     return this.prisma.$transaction(async (transaction) => {
@@ -366,7 +384,7 @@ export class ProspectsService {
         select: { id: true, personneId: true },
       });
       if (!prospect) {
-        throw new NotFoundException('Prospect introuvable');
+        throw new NotFoundException("Cette personne n'est plus dans la liste");
       }
       if (Object.keys(personneData).length > 0) {
         await transaction.personne.update({
@@ -412,7 +430,7 @@ export class ProspectsService {
     });
 
     if (!exists) {
-      throw new NotFoundException('Prospect introuvable');
+      throw new NotFoundException("Cette personne n'est plus dans la liste");
     }
   }
 
@@ -420,9 +438,7 @@ export class ProspectsService {
     const normalized = value.trim().toUpperCase();
 
     if (!STATUTS_RELANCE.includes(normalized as StatutRelanceValue)) {
-      throw new BadRequestException(
-        `statutRelance doit etre parmi: ${STATUTS_RELANCE.join(', ')}`,
-      );
+      throw aChoisir('statutRelance');
     }
 
     return normalized as StatutRelanceValue;
@@ -432,7 +448,7 @@ export class ProspectsService {
     const normalized = value?.trim();
 
     if (!normalized) {
-      throw new BadRequestException(`${field} est obligatoire`);
+      throw aRemplir(field);
     }
 
     return normalized;
@@ -457,7 +473,7 @@ export class ProspectsService {
 
     const date = new Date(value);
     if (Number.isNaN(date.getTime())) {
-      throw new BadRequestException(`${field} doit etre une date valide`);
+      throw dateFausse(field);
     }
 
     return date;

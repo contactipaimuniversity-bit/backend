@@ -5,9 +5,13 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Acteur } from '../common/acteur';
+import { Acteur, peut } from '../common/acteur';
 import { isUniqueConstraintViolation } from '../common/prisma-errors';
-import { rechercheSouple } from '../common/recherche';
+import {
+  pageRangee,
+  parRessemblance,
+  rechercheSouple,
+} from '../common/recherche';
 import {
   choix,
   dateOptionnelle,
@@ -86,7 +90,7 @@ export class RhService {
       minutes(data.heureDepart) <= minutes(data.heureArrivee)
     )
       throw new BadRequestException(
-        "L'heure de départ doit suivre l'heure d'arrivée",
+        "L'heure de départ doit être après l'heure d'arrivée",
       );
     if (body.categoriePaieId !== undefined) {
       const id =
@@ -97,7 +101,9 @@ export class RhService {
         id &&
         !(await this.prisma.categorieDepense.findUnique({ where: { id } }))
       )
-        throw new BadRequestException('Catégorie budgétaire introuvable');
+        throw new BadRequestException(
+          "Cette catégorie de dépense n'existe plus",
+        );
       data.categoriePaieId = id;
     }
     return this.prisma.parametresRH.update({
@@ -130,7 +136,7 @@ export class RhService {
       const dateEmbauche = parseDate(body.dateEmbauche, "La date d'embauche");
       if (estDansLeFutur(new Date(dateEmbauche.getTime() - 90 * JOUR_MS)))
         throw new BadRequestException(
-          "La date d'embauche est trop éloignée dans le futur",
+          "Vérifiez la date d'embauche : elle est trop loin",
         );
       data.dateEmbauche = dateEmbauche;
     }
@@ -167,8 +173,14 @@ export class RhService {
     return `EMP-${String(sequence.valeur).padStart(4, '0')}`;
   }
 
-  async createEmploye(body: Body) {
+  async createEmploye(body: Body, acteur: Acteur) {
     const data = this.employeData(body, true);
+    // Le contrat rempli dans la même fenêtre : la fiche et lui s'enregistrent
+    // ensemble, ou rien ne s'enregistre.
+    const contrat =
+      body.contrat && typeof body.contrat === 'object'
+        ? this.contratData(body.contrat as Body, data.dateEmbauche as Date)
+        : null;
     const candidatureId =
       typeof body.candidatureId === 'string' && body.candidatureId
         ? body.candidatureId
@@ -179,15 +191,15 @@ export class RhService {
         where: { id: candidatureId },
       });
       if (!candidature)
-        throw new NotFoundException('Dossier de recrutement introuvable');
+        throw new NotFoundException("Cette candidature n'existe plus");
       if (candidature.statut !== 'RETENU')
         throw new ConflictException(
-          'Seul un candidat retenu peut être embauché',
+          "Cette personne n'a pas encore été retenue : prenez d'abord la décision dans sa candidature",
         );
     }
     try {
-      return await this.prisma.$transaction(async (transaction) =>
-        transaction.employe.create({
+      return await this.prisma.$transaction(async (transaction) => {
+        const employe = await transaction.employe.create({
           data: {
             ...(data as {
               nom: string;
@@ -199,12 +211,17 @@ export class RhService {
             candidatureId,
             matricule: await this.matricule(transaction),
           },
-        }),
-      );
+        });
+        if (contrat)
+          await transaction.contrat.create({
+            data: { ...contrat, employeId: employe.id, creeParNom: acteur.nom },
+          });
+        return employe;
+      });
     } catch (error) {
       if (isUniqueConstraintViolation(error))
         throw new ConflictException(
-          'Ce dossier de recrutement a déjà donné lieu à une embauche',
+          'Cette personne a déjà été embauchée à partir de cette candidature',
         );
       throw error;
     }
@@ -224,7 +241,7 @@ export class RhService {
           where: { id: utilisateurId },
         }))
       )
-        throw new BadRequestException('Compte utilisateur introuvable');
+        throw new BadRequestException("Ce compte n'existe plus");
       data.utilisateurId = utilisateurId;
     }
     try {
@@ -235,7 +252,7 @@ export class RhService {
     } catch (error) {
       if (isUniqueConstraintViolation(error))
         throw new ConflictException(
-          'Ce compte utilisateur est déjà lié à un autre employé',
+          'Ce compte sert déjà à un autre employé : choisissez-en un autre',
         );
       throw error;
     }
@@ -243,20 +260,30 @@ export class RhService {
 
   private async exiger(id: string) {
     const employe = await this.prisma.employe.findUnique({ where: { id } });
-    if (!employe) throw new NotFoundException('Employé introuvable');
+    if (!employe)
+      throw new NotFoundException(
+        "Cette personne n'est plus dans la liste du personnel",
+      );
     return employe;
   }
 
-  async employes(query: {
-    q?: string;
-    categorie?: string;
-    statut?: string;
-    page?: string;
-    limit?: string;
-  }) {
+  async employes(
+    query: {
+      q?: string;
+      categorie?: string;
+      statut?: string;
+      page?: string;
+      limit?: string;
+    },
+    acteur: Acteur,
+  ) {
     const { page, limit, skip } = pagination(query, 50);
     const q = query.q?.trim();
-    // Nom, prénom ou matricule en recherche souple ; fonction et service tels quels.
+    // Les salaires ne se montrent qu'à ceux qui tiennent le personnel ou la paie ;
+    // la scolarité lit cette liste pour choisir un professeur.
+    const voitLaPaye = peut(acteur, 'view:hr') || peut(acteur, 'view:payroll');
+    const maintenant = new Date();
+    // Le nom, le matricule, le téléphone, le travail ou le service, même mal écrits.
     const trouves = q
       ? rechercheSouple(
           (
@@ -267,15 +294,25 @@ export class RhService {
                 prenom: true,
                 matricule: true,
                 telephone: true,
+                fonction: true,
+                service: true,
               },
+              orderBy: [{ nom: 'asc' }, { prenom: 'asc' }],
             })
           ).map((item) => ({
             id: item.id,
-            textes: [item.nom, item.prenom, item.matricule, item.telephone],
+            textes: [
+              `${item.prenom} ${item.nom}`,
+              item.matricule,
+              item.telephone,
+              item.fonction,
+              item.service,
+            ],
           })),
           q,
+          { voisins: true },
         )
-      : [];
+      : null;
     const where = {
       ...(query.categorie === 'ENSEIGNANT'
         ? { categorie: { startsWith: 'ENSEIGNANT' } }
@@ -283,30 +320,47 @@ export class RhService {
           ? { categorie: query.categorie }
           : {}),
       ...(query.statut ? { statut: query.statut } : {}),
-      ...(q
-        ? {
-            OR: [
-              { id: { in: trouves } },
-              ...['fonction', 'service'].map((champ) => ({
-                [champ]: { contains: q, mode: 'insensitive' as const },
-              })),
-            ],
-          }
-        : {}),
+      ...(trouves ? { id: { in: trouves } } : {}),
     };
+    const choisis =
+      trouves &&
+      pageRangee(
+        await this.prisma.employe.findMany({ where, select: { id: true } }),
+        trouves,
+        skip,
+        limit,
+      );
     const [total, data] = await Promise.all([
       this.prisma.employe.count({ where }),
       this.prisma.employe.findMany({
-        where,
-        include: {
-          contrats: { where: { statut: 'ACTIF' }, take: 1 },
-        },
+        where: choisis ? { id: { in: choisis } } : where,
+        include: voitLaPaye
+          ? {
+              contrats: { where: { statut: 'ACTIF' }, take: 1 },
+              // Ce que la liste signale : une demande à décider, un congé en cours.
+              conges: {
+                where: {
+                  OR: [
+                    { statut: 'DEMANDE' },
+                    {
+                      statut: 'APPROUVE',
+                      dateDebut: { lte: maintenant },
+                      dateFin: { gte: maintenant },
+                    },
+                  ],
+                },
+                select: { id: true, statut: true, type: true, dateFin: true },
+              },
+            }
+          : undefined,
         orderBy: [{ nom: 'asc' }, { prenom: 'asc' }],
-        skip,
-        take: limit,
+        ...(choisis ? {} : { skip, take: limit }),
       }),
     ]);
-    return { data, meta: meta(page, limit, total) };
+    return {
+      data: choisis ? parRessemblance(data, choisis, ({ id }) => id) : data,
+      meta: meta(page, limit, total),
+    };
   }
 
   async employe(id: string) {
@@ -339,7 +393,10 @@ export class RhService {
         },
       },
     });
-    if (!employe) throw new NotFoundException('Employé introuvable');
+    if (!employe)
+      throw new NotFoundException(
+        "Cette personne n'est plus dans la liste du personnel",
+      );
     const utilisateur = employe.utilisateurId
       ? await this.prisma.utilisateur.findUnique({
           where: { id: employe.utilisateurId },
@@ -353,22 +410,17 @@ export class RhService {
     };
   }
 
-  // Sortie des effectifs : le contrat en cours se termine et l'employé ne peut plus être payé ensuite.
+  // Départ de l'école : le contrat en cours se termine et la personne n'est plus payée ensuite.
   async sortie(id: string, body: Body) {
     const employe = await this.exiger(id);
     if (employe.statut === 'SORTI')
-      throw new ConflictException('Cet employé est déjà sorti des effectifs');
-    const dateSortie = parseDate(body.dateSortie, 'La date de sortie');
+      throw new ConflictException("Cette personne a déjà quitté l'école");
+    const dateSortie = parseDate(body.dateSortie, 'La date de départ');
     if (dateSortie < employe.dateEmbauche)
       throw new BadRequestException(
-        "La date de sortie précède la date d'embauche",
+        "La date de départ est avant la date d'embauche",
       );
-    const motifSortie = texteRequis(
-      body.motif,
-      'Le motif de la sortie',
-      5,
-      300,
-    );
+    const motifSortie = texteRequis(body.motif, 'La raison du départ', 5, 300);
     await this.prisma.$transaction([
       this.prisma.contrat.updateMany({
         where: { employeId: id, statut: 'ACTIF' },
@@ -385,7 +437,7 @@ export class RhService {
   async reintegrer(id: string) {
     const employe = await this.exiger(id);
     if (employe.statut !== 'SORTI')
-      throw new ConflictException("Cet employé n'est pas sorti des effectifs");
+      throw new ConflictException("Cette personne n'a pas quitté l'école");
     await this.prisma.employe.update({
       where: { id },
       data: { statut: 'ACTIF', dateSortie: null, motifSortie: null },
@@ -394,6 +446,61 @@ export class RhService {
   }
 
   // ---------- Contrats ----------
+
+  // Ce que dit un contrat, vérifié avant de l'écrire.
+  private contratData(body: Body, dateEmbauche: Date) {
+    const type = choix(body.type, TYPES_CONTRAT, 'Le type de contrat');
+    const dateDebut = parseDate(body.dateDebut, 'La date de début');
+    const dateFin = dateOptionnelle(body.dateFin, 'La date de fin');
+    if (dateDebut < dateEmbauche)
+      throw new BadRequestException(
+        "Le contrat ne peut pas commencer avant la date d'embauche",
+      );
+    if (['CDD', 'STAGE'].includes(type) && !dateFin)
+      throw new BadRequestException(
+        type === 'STAGE'
+          ? 'Mettez la date de fin du stage'
+          : 'Mettez la date de fin du contrat',
+      );
+    if (dateFin && dateFin <= dateDebut)
+      throw new BadRequestException(
+        'La date de fin doit être après la date de début',
+      );
+    const salaireBase = parseNombre(body.salaireBase || 0, 'Le salaire');
+    // Tarif négocié « tel montant pour telle durée » ; à défaut, un taux horaire.
+    const tarifMinutes = parseEntier(
+      body.tarifMinutes || 60,
+      'La durée du tarif',
+      15,
+      480,
+    );
+    const tarifMontant = parseNombre(
+      body.tarifMontant || body.tauxHoraire || 0,
+      "Le prix de l'heure de cours",
+    );
+    const tauxHoraire = tauxHoraireDuTarif(tarifMontant, tarifMinutes);
+    const periodicitePaie = choix(
+      body.periodicitePaie ?? 'MENSUEL',
+      PERIODICITES_PAIE,
+      'Le rythme de paiement',
+    );
+    if (type === 'VACATION' && tauxHoraire <= 0)
+      throw new BadRequestException(
+        "Écrivez combien l'école paie, et pour combien de temps de cours",
+      );
+    if (type !== 'VACATION' && type !== 'STAGE' && salaireBase <= 0)
+      throw new BadRequestException('Écrivez le salaire du mois');
+    return {
+      type,
+      dateDebut,
+      dateFin,
+      salaireBase,
+      tauxHoraire,
+      tarifMontant,
+      tarifMinutes,
+      periodicitePaie,
+    };
+  }
 
   async createContrat(
     employeId: string,
@@ -404,84 +511,30 @@ export class RhService {
     const employe = await this.exiger(employeId);
     if (employe.statut === 'SORTI')
       throw new ConflictException(
-        "Cet employé est sorti des effectifs : réintégrez-le avant d'établir un contrat",
+        "Cette personne a quitté l'école : notez d'abord son retour, puis faites son contrat",
       );
-    const type = choix(body.type, TYPES_CONTRAT, 'Le type de contrat');
-    const dateDebut = parseDate(body.dateDebut, 'La date de début');
-    const dateFin = dateOptionnelle(body.dateFin, 'La date de fin');
-    if (dateDebut < employe.dateEmbauche)
-      throw new BadRequestException(
-        "Le contrat ne peut pas commencer avant la date d'embauche",
-      );
-    if (['CDD', 'STAGE'].includes(type) && !dateFin)
-      throw new BadRequestException(
-        'Un CDD ou un stage a obligatoirement une date de fin',
-      );
-    if (dateFin && dateFin <= dateDebut)
-      throw new BadRequestException(
-        'La date de fin doit suivre la date de début',
-      );
-    const salaireBase = parseNombre(
-      body.salaireBase || 0,
-      'Le salaire de base',
-    );
-    // Tarif négocié « tel montant pour telle durée » ; à défaut, un taux horaire.
-    const tarifMinutes = parseEntier(
-      body.tarifMinutes || 60,
-      'La durée du tarif',
-      15,
-      480,
-    );
-    const tarifMontant = parseNombre(
-      body.tarifMontant || body.tauxHoraire || 0,
-      'Le tarif de la séance',
-    );
-    const tauxHoraire = tauxHoraireDuTarif(tarifMontant, tarifMinutes);
-    const periodicitePaie = choix(
-      body.periodicitePaie ?? 'MENSUEL',
-      PERIODICITES_PAIE,
-      'Le rythme de paiement',
-    );
-    if (type === 'VACATION' && tauxHoraire <= 0)
-      throw new BadRequestException(
-        'Un contrat de vacation précise le tarif convenu (montant et durée)',
-      );
-    if (type !== 'VACATION' && type !== 'STAGE' && salaireBase <= 0)
-      throw new BadRequestException(
-        'Un CDI ou un CDD précise le salaire de base mensuel',
-      );
+    const contrat = this.contratData(body, employe.dateEmbauche);
     await this.prisma.$transaction(async (transaction) => {
       // Un seul contrat actif : le nouveau met fin au précédent la veille.
       const precedent = await transaction.contrat.findFirst({
         where: { employeId, statut: 'ACTIF' },
       });
       if (precedent) {
-        if (dateDebut <= precedent.dateDebut)
+        if (contrat.dateDebut <= precedent.dateDebut)
           throw new ConflictException(
-            'Le nouveau contrat doit commencer après le début du contrat en cours',
+            `Le nouveau contrat doit commencer après le ${precedent.dateDebut.toLocaleDateString('fr-FR', { timeZone: 'UTC' })}, début du contrat en cours`,
           );
         await transaction.contrat.update({
           where: { id: precedent.id },
           data: {
             statut: 'TERMINE',
-            dateFin: new Date(dateDebut.getTime() - JOUR_MS),
+            dateFin: new Date(contrat.dateDebut.getTime() - JOUR_MS),
             motifFin: motifFinPrecedent,
           },
         });
       }
       await transaction.contrat.create({
-        data: {
-          employeId,
-          type,
-          dateDebut,
-          dateFin,
-          salaireBase,
-          tauxHoraire,
-          tarifMontant,
-          tarifMinutes,
-          periodicitePaie,
-          creeParNom: acteur.nom,
-        },
+        data: { ...contrat, employeId, creeParNom: acteur.nom },
       });
     });
     return this.employe(employeId);
@@ -491,18 +544,18 @@ export class RhService {
   // nouvelle rémunération à la date d'effet ; l'ancien reste dans l'historique.
   async augmenter(id: string, body: Body, acteur: Acteur) {
     const contrat = await this.prisma.contrat.findUnique({ where: { id } });
-    if (!contrat) throw new NotFoundException('Contrat introuvable');
+    if (!contrat) throw new NotFoundException("Ce contrat n'existe plus");
     if (contrat.statut !== 'ACTIF')
       throw new ConflictException('Ce contrat est terminé');
-    const motif = texteRequis(body.motif, "Le motif de l'augmentation", 5, 200);
+    const motif = texteRequis(body.motif, 'La raison du changement', 5, 200);
     const salaireBase =
       body.salaireBase === undefined || body.salaireBase === ''
         ? Number(contrat.salaireBase)
-        : parseNombre(body.salaireBase, 'Le nouveau salaire de base');
+        : parseNombre(body.salaireBase, 'Le nouveau salaire');
     const tarifMontant =
       body.tarifMontant === undefined || body.tarifMontant === ''
         ? Number(contrat.tarifMontant)
-        : parseNombre(body.tarifMontant, 'Le nouveau tarif');
+        : parseNombre(body.tarifMontant, 'Le nouveau prix');
     const tarifMinutes =
       body.tarifMinutes === undefined || body.tarifMinutes === ''
         ? contrat.tarifMinutes
@@ -513,7 +566,7 @@ export class RhService {
         Number(contrat.tauxHoraire)
     )
       throw new BadRequestException(
-        'La rémunération est identique à celle du contrat en cours',
+        "C'est déjà ce que gagne cette personne : changez le montant",
       );
     return this.createContrat(
       contrat.employeId,
@@ -533,20 +586,25 @@ export class RhService {
 
   async terminerContrat(id: string, body: Body) {
     const contrat = await this.prisma.contrat.findUnique({ where: { id } });
-    if (!contrat) throw new NotFoundException('Contrat introuvable');
+    if (!contrat) throw new NotFoundException("Ce contrat n'existe plus");
     if (contrat.statut !== 'ACTIF')
       throw new ConflictException('Ce contrat est déjà terminé');
     const dateFin = parseDate(body.dateFin, 'La date de fin');
     if (dateFin < contrat.dateDebut)
       throw new BadRequestException(
-        'La date de fin précède le début du contrat',
+        'La date de fin est avant le début du contrat',
       );
     await this.prisma.contrat.update({
       where: { id },
       data: {
         statut: 'TERMINE',
         dateFin,
-        motifFin: texteRequis(body.motif, 'Le motif de fin de contrat', 5, 300),
+        motifFin: texteRequis(
+          body.motif,
+          'La raison de la fin du contrat',
+          5,
+          300,
+        ),
       },
     });
     return this.employe(contrat.employeId);
@@ -587,16 +645,18 @@ export class RhService {
   async demanderConge(employeId: string, body: Body, acteur: Acteur) {
     const employe = await this.exiger(employeId);
     if (employe.statut !== 'ACTIF')
-      throw new ConflictException("Cet employé n'est pas en activité");
+      throw new ConflictException("Cette personne ne travaille plus à l'école");
     const type = choix(body.type, TYPES_CONGE, 'Le type de congé');
     const dateDebut = parseDate(body.dateDebut, 'La date de début');
     const dateFin = parseDate(body.dateFin, 'La date de fin');
     if (dateFin < dateDebut)
-      throw new BadRequestException('La date de fin précède la date de début');
+      throw new BadRequestException(
+        'Le dernier jour du congé est avant le premier',
+      );
     const jours = joursDeConge(dateDebut, dateFin);
     if (jours === 0)
       throw new BadRequestException(
-        'La période ne contient aucun jour ouvrable',
+        "Il n'y a aucun jour de travail entre ces deux dates",
       );
     const chevauchement = await this.prisma.conge.findFirst({
       where: {
@@ -608,13 +668,13 @@ export class RhService {
     });
     if (chevauchement)
       throw new ConflictException(
-        'Un autre congé de cet employé couvre déjà une partie de cette période',
+        `Cette personne a déjà un congé du ${chevauchement.dateDebut.toLocaleDateString('fr-FR', { timeZone: 'UTC' })} au ${chevauchement.dateFin.toLocaleDateString('fr-FR', { timeZone: 'UTC' })}`,
       );
     if (type === 'ANNUEL') {
       const solde = await this.soldeConges(employe);
       if (jours > solde.disponible)
         throw new ConflictException(
-          `Solde de congé insuffisant : ${solde.disponible} jour(s) disponible(s) pour ${jours} demandé(s). Utilisez un congé sans solde pour le complément.`,
+          `Il lui reste ${Math.max(0, solde.disponible)} ${solde.disponible > 1 ? 'jours' : 'jour'} de congé et la demande en compte ${jours}. Raccourcissez-la, ou choisissez « Sans salaire » pour les autres jours.`,
         );
     }
     await this.prisma.conge.create({
@@ -627,7 +687,7 @@ export class RhService {
         motif:
           type === 'ANNUEL'
             ? texteOptionnel(body.motif, 300)
-            : texteRequis(body.motif, 'Le motif du congé', 3, 300),
+            : texteRequis(body.motif, 'La raison du congé', 3, 300),
         demandeParId: acteur.id,
         demandeParNom: acteur.nom,
       },
@@ -640,13 +700,13 @@ export class RhService {
       where: { id },
       include: { employe: true },
     });
-    if (!conge) throw new NotFoundException('Congé introuvable');
+    if (!conge) throw new NotFoundException("Ce congé n'existe plus");
     if (conge.statut !== 'DEMANDE')
       throw new ConflictException('Ce congé a déjà reçu une décision');
     // Personne ne s'accorde son propre congé.
     if (conge.employe.utilisateurId === acteur.id)
       throw new ForbiddenException(
-        'Vous ne pouvez pas décider de votre propre congé',
+        "C'est votre propre congé : une autre personne doit l'accepter ou le refuser",
       );
     const approuve = body.approuve === true;
     await this.prisma.conge.update({
@@ -658,7 +718,7 @@ export class RhService {
         dateDecision: new Date(),
         commentaireDecision: approuve
           ? texteOptionnel(body.commentaire, 300)
-          : texteRequis(body.commentaire, 'Le motif du refus', 5, 300),
+          : texteRequis(body.commentaire, 'La raison du refus', 5, 300),
       },
     });
     return this.employe(conge.employeId);
@@ -666,7 +726,7 @@ export class RhService {
 
   async annulerConge(id: string, acteur: Acteur) {
     const conge = await this.prisma.conge.findUnique({ where: { id } });
-    if (!conge) throw new NotFoundException('Congé introuvable');
+    if (!conge) throw new NotFoundException("Ce congé n'existe plus");
     if (!['DEMANDE', 'APPROUVE'].includes(conge.statut))
       throw new ConflictException('Ce congé ne peut plus être annulé');
     if (conge.type === 'SANS_SOLDE' && conge.statut === 'APPROUVE')
@@ -706,18 +766,18 @@ export class RhService {
     });
     if (periode && periode.statut !== 'OUVERTE' && periode.bulletins.length)
       throw new ConflictException(
-        'La paie de ce mois est validée pour cet employé : cet élément ne peut plus changer',
+        'La paie de ce mois est déjà validée pour cette personne : ses absences et ses congés ne peuvent plus changer',
       );
   }
 
   async createAbsence(employeId: string, body: Body, acteur: Acteur) {
     const employe = await this.exiger(employeId);
     if (employe.statut === 'SORTI')
-      throw new ConflictException('Cet employé est sorti des effectifs');
+      throw new ConflictException("Cette personne a quitté l'école");
     const date = parseDate(body.date, "La date de l'absence");
     if (estDansLeFutur(date))
       throw new BadRequestException(
-        "Une absence ne se constate qu'une fois survenue",
+        "Ce jour n'est pas encore arrivé : pour une absence prévue, notez un congé",
       );
     await this.refuserSiPaieValidee(employeId, date);
     const justifiee = body.justifiee === true;
@@ -728,7 +788,7 @@ export class RhService {
         jours: parseNombre(body.jours ?? 1, "La durée de l'absence", 0.5, 31),
         justifiee,
         motif: justifiee
-          ? texteRequis(body.motif, 'Le justificatif', 3, 300)
+          ? texteRequis(body.motif, "La raison de l'absence", 3, 300)
           : texteOptionnel(body.motif, 300),
         saisieParNom: acteur.nom,
       },
@@ -740,7 +800,7 @@ export class RhService {
     const absence = await this.prisma.absencePersonnel.findUnique({
       where: { id },
     });
-    if (!absence) throw new NotFoundException('Absence introuvable');
+    if (!absence) throw new NotFoundException("Cette absence n'existe plus");
     await this.refuserSiPaieValidee(absence.employeId, absence.date);
     await this.prisma.absencePersonnel.delete({ where: { id } });
     return this.employe(absence.employeId);

@@ -10,6 +10,7 @@ import { UpdateCandidaturePersonnelDto } from './dto/update-candidature-personne
 import { UpdateElementPersonnelDto } from './dto/update-element-personnel.dto';
 import { parseDateOrder } from '../common/date-order';
 import { rechercheSouple } from '../common/recherche';
+import { aChoisir, aRemplir } from '../common/champs';
 
 const STATUTS = [
   'DEPOSE',
@@ -56,34 +57,31 @@ export class CandidaturesPersonnelService {
     const limit = this.pagination(search.limit, 20, 100);
     const ordreDate = parseDateOrder(search.ordreDate);
     const query = this.optional(search.q);
-    const where: { statut?: Statut; OR?: Array<Record<string, unknown>> } = {};
+    const where: { statut?: Statut; id?: { in: string[] } } = {};
     if (search.statut)
       where.statut = this.parse(search.statut, STATUTS, 'statut');
     if (query) {
-      where.OR = [
-        {
-          id: {
-            in: rechercheSouple(
-              (
-                await this.prisma.candidaturePersonnel.findMany({
-                  select: {
-                    id: true,
-                    nom: true,
-                    prenom: true,
-                  },
-                })
-              ).map((item) => ({
-                id: item.id,
-                textes: [item.nom, item.prenom],
-              })),
-              query,
-            ),
-          },
-        },
-        { diplome: { contains: query, mode: 'insensitive' } },
-        { fonction: { contains: query, mode: 'insensitive' } },
-        { quartier: { contains: query, mode: 'insensitive' } },
-      ];
+      // Le candidat, le poste, le diplôme ou le quartier, même mal écrits.
+      where.id = {
+        in: rechercheSouple(
+          (
+            await this.prisma.candidaturePersonnel.findMany({
+              select: {
+                id: true,
+                nom: true,
+                prenom: true,
+                fonction: true,
+                diplome: true,
+                quartier: true,
+              },
+            })
+          ).map(({ id, nom, prenom, ...champs }) => ({
+            id,
+            textes: [`${prenom} ${nom}`, ...Object.values(champs)],
+          })),
+          query,
+        ),
+      };
     }
     const [total, data] = await this.prisma.$transaction([
       this.prisma.candidaturePersonnel.count({ where }),
@@ -158,8 +156,7 @@ export class CandidaturesPersonnelService {
     const element = await this.prisma.elementPersonnel.findFirst({
       where: { id: elementId, candidaturePersonnelId: id },
     });
-    if (!element)
-      throw new NotFoundException('Element du dossier personnel introuvable');
+    if (!element) throw new NotFoundException("Cette pièce n'existe plus");
     return this.prisma.elementPersonnel.update({
       where: { id: elementId },
       data: { statut, dateFourniture: statut === 'FOURNI' ? new Date() : null },
@@ -171,12 +168,12 @@ export class CandidaturesPersonnelService {
       where: { id },
       select: { id: true },
     });
-    if (!item) throw new NotFoundException('Candidature personnel introuvable');
+    if (!item) throw new NotFoundException("Cette candidature n'existe plus");
   }
 
   private required(value: string | undefined, field: string) {
     const normalized = value?.trim();
-    if (!normalized) throw new BadRequestException(`${field} est obligatoire`);
+    if (!normalized) throw aRemplir(field);
     return normalized;
   }
 
@@ -190,7 +187,9 @@ export class CandidaturesPersonnelService {
     if (!value) return null;
     const parsed = new Date(value);
     if (Number.isNaN(parsed.getTime()))
-      throw new BadRequestException('date invalide');
+      throw new BadRequestException(
+        "La date n'est pas bonne : choisissez-la de nouveau",
+      );
     return parsed;
   }
 
@@ -201,7 +200,7 @@ export class CandidaturesPersonnelService {
   ) {
     const parsed = Number(value ?? fallback);
     if (!Number.isInteger(parsed) || parsed < 1)
-      throw new BadRequestException('Paramètres de pagination invalides');
+      throw new BadRequestException("Cette page de la liste n'existe pas");
     return Math.min(parsed, maximum);
   }
 
@@ -211,8 +210,7 @@ export class CandidaturesPersonnelService {
     field: string,
   ): T[number] {
     const normalized = value.trim().toUpperCase();
-    if (!values.includes(normalized))
-      throw new BadRequestException(`${field} invalide`);
+    if (!values.includes(normalized)) throw aChoisir(field);
     return normalized;
   }
 }

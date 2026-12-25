@@ -13,7 +13,7 @@ function debutDuJour(value: string | undefined, libelle: string) {
   const date = new Date(`${value ?? ''}T00:00:00Z`);
   if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value)
     throw new BadRequestException(
-      `${libelle} est attendue au format AAAA-MM-JJ`,
+      `${libelle} n'est pas bonne : choisissez-la de nouveau`,
     );
   return date.getTime() - DECALAGE_MS;
 }
@@ -24,7 +24,9 @@ export function bornesLocales(debut?: string, fin?: string) {
   const gte = debutDuJour(premier, 'La date de début');
   const lt = debutDuJour(fin ?? premier, 'La date de fin') + JOUR_MS;
   if (lt <= gte)
-    throw new BadRequestException('La date de fin doit suivre le début');
+    throw new BadRequestException(
+      'La date de fin doit être après la date de début',
+    );
   return { gte: new Date(gte), lt: new Date(lt) };
 }
 
@@ -34,6 +36,18 @@ const moisSuivant = (mois: string) => {
     ? `${annee + 1}-01`
     : `${annee}-${String(numero + 1).padStart(2, '0')}`;
 };
+
+/** Les douze mois qui finissent avec le jour donné : « 2026-01 » … « 2026-12 ». */
+export function douzeMois(fin: string) {
+  const [annee, mois] = fin.split('-').map(Number);
+  const cle = (recul: number) =>
+    new Date(Date.UTC(annee, mois - 1 - recul, 1)).toISOString().slice(0, 7);
+  return {
+    liste: Array.from({ length: 12 }, (_, rang) => cle(11 - rang)),
+    debut: new Date(debutDuJour(`${cle(11)}-01`, 'La date de début')),
+    fin: new Date(debutDuJour(`${cle(-1)}-01`, 'La date de fin')),
+  };
+}
 
 // Le mois de scolarité à suivre aujourd'hui : celui dont la date limite tombe ce
 // mois-ci, ou le mois prochain à partir du 25 ; à défaut, la prochaine date limite.

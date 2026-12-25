@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   HttpException,
   Injectable,
   NotFoundException,
@@ -25,8 +26,11 @@ const DUREE_SESSION = '30d';
 const ECHECS_MAX = 5;
 const BLOCAGE_MINUTES = 15;
 const MOT_DE_PASSE_MIN = 8;
-const IDENTIFIANTS_INVALIDES = 'Matricule ou mot de passe incorrect';
-const CODE_INVALIDE = "Matricule ou code d'activation incorrect";
+// Ce que lit l'étudiant est dit à « tu », comme dans son application.
+const IDENTIFIANTS_INVALIDES =
+  "Le matricule ou le mot de passe n'est pas bon. Vérifie, puis réessaie.";
+const CODE_INVALIDE =
+  "Le matricule ou le code n'est pas bon. Vérifie, puis réessaie.";
 
 const texte = (value: unknown) => (typeof value === 'string' ? value : '');
 const normaliserCode = (value: unknown) =>
@@ -55,7 +59,7 @@ export class EspaceEtudiantService {
       where: { id: personneId },
       select: { id: true, matricule: true, compteEtudiant: true },
     });
-    if (!personne) throw new NotFoundException('Personne introuvable');
+    if (!personne) throw new NotFoundException("Cet étudiant n'existe plus");
     return this.resumeCompte(personne.matricule, personne.compteEtudiant);
   }
 
@@ -314,7 +318,7 @@ export class EspaceEtudiantService {
       },
       orderBy: [{ nom: 'asc' }, { prenom: 'asc' }],
     });
-    const fiches: Array<Record<string, unknown>> = [];
+    const aFaire: typeof personnes = [];
     const ignores: string[] = [];
     const codesConserves: string[] = [];
     const maintenant = new Date();
@@ -333,11 +337,17 @@ export class EspaceEtudiantService {
         codesConserves.push(nomComplet(personne));
         continue;
       }
-      const emis = await this.emettreCode(personne.id, parNom, dureeJours);
-      const brut = emis.brut;
+      aFaire.push(personne);
+    }
+    const fiche = async (personne: (typeof personnes)[number]) => {
+      const { brut, compte } = await this.emettreCode(
+        personne.id,
+        parNom,
+        dureeJours,
+      );
       const inscription = personne.inscriptions[0];
       const classe = inscription?.classe;
-      fiches.push({
+      return {
         personneId: personne.id,
         nom: personne.nom,
         prenom: personne.prenom,
@@ -348,9 +358,15 @@ export class EspaceEtudiantService {
           ? `${classe.filiere.code} ${classe.niveau} ${classe.groupe}`
           : null,
         codeActivation: `${brut.slice(0, 4)}-${brut.slice(4)}`,
-        codeExpireLe: emis.compte.codeExpireLe,
-      });
-    }
+        codeExpireLe: compte.codeExpireLe,
+      };
+    };
+    // Quelques-uns à la fois : l'attente de la base ne s'ajoute pas pour chacun.
+    const fiches: Array<Awaited<ReturnType<typeof fiche>>> = [];
+    for (let debut = 0; debut < aFaire.length; debut += 8)
+      fiches.push(
+        ...(await Promise.all(aFaire.slice(debut, debut + 8).map(fiche))),
+      );
     return { fiches, ignores, codesConserves };
   }
 
@@ -361,7 +377,7 @@ export class EspaceEtudiantService {
       include: { personne: { select: { matricule: true } } },
     });
     if (!existant)
-      throw new NotFoundException("Cet étudiant n'a pas de compte");
+      throw new NotFoundException("Cet étudiant n'a pas encore d'accès");
     const compte = await this.prisma.compteEtudiant.update({
       where: { personneId },
       data: {
@@ -380,12 +396,20 @@ export class EspaceEtudiantService {
   private async compteParMatricule(rawMatricule: unknown) {
     const matricule = texte(rawMatricule).trim();
     if (!matricule) return null;
-    return this.prisma.compteEtudiant.findFirst({
-      where: {
-        personne: { matricule: { equals: matricule, mode: 'insensitive' } },
-      },
-      include: { personne: { select: { id: true, nom: true, prenom: true } } },
-    });
+    const trouver = (valeur: string) =>
+      this.prisma.compteEtudiant.findFirst({
+        where: {
+          personne: { matricule: { equals: valeur, mode: 'insensitive' } },
+        },
+        include: {
+          personne: { select: { id: true, nom: true, prenom: true } },
+        },
+      });
+    // Un espace ou un tiret de trop ne ferme pas la porte.
+    return (
+      (await trouver(matricule)) ??
+      (await trouver(matricule.replace(/[\s.-]+/g, '')))
+    );
   }
 
   private verifierBlocage(compte: { bloqueJusqua: Date | null }) {
@@ -394,7 +418,7 @@ export class EspaceEtudiantService {
         (compte.bloqueJusqua.getTime() - Date.now()) / 60000,
       );
       throw new HttpException(
-        `Trop de tentatives. Réessayez dans ${minutes} minute${minutes > 1 ? 's' : ''}.`,
+        `Trop d'essais à la suite. Réessaie dans ${minutes} minute${minutes > 1 ? 's' : ''}.`,
         429,
       );
     }
@@ -441,11 +465,11 @@ export class EspaceEtudiantService {
     this.verifierBlocage(compte);
     if (compte.desactiveLe)
       throw new UnauthorizedException(
-        "Votre accès a été désactivé. Adressez-vous à l'administration.",
+        "Ton accès est arrêté. Passe à l'administration de l'école.",
       );
     if (!compte.motDePasse)
       throw new UnauthorizedException(
-        "Votre compte n'est pas encore activé : utilisez le code remis par l'administration.",
+        "C'est ta première fois : touche « J'ai un code » et écris le code donné par l'école.",
       );
     if (!(await bcrypt.compare(motDePasse, compte.motDePasse)))
       return this.echec(compte.id, compte.echecs, IDENTIFIANTS_INVALIDES);
@@ -460,7 +484,7 @@ export class EspaceEtudiantService {
     const motDePasse = texte(value);
     if (motDePasse.length < MOT_DE_PASSE_MIN)
       throw new BadRequestException(
-        `Le mot de passe doit contenir au moins ${MOT_DE_PASSE_MIN} caractères.`,
+        `Ce mot de passe est trop court : ${MOT_DE_PASSE_MIN} lettres ou chiffres au moins.`,
       );
     return motDePasse;
   }
@@ -479,7 +503,7 @@ export class EspaceEtudiantService {
       compte.codeExpireLe < new Date()
     )
       throw new UnauthorizedException(
-        "Ce code n'est plus valable. Demandez-en un nouveau à l'administration.",
+        "Ce code ne marche plus. Demande un nouveau code à l'administration.",
       );
     if (!(await bcrypt.compare(code, compte.codeActivation)))
       return this.echec(compte.id, compte.echecs, CODE_INVALIDE);
@@ -509,7 +533,9 @@ export class EspaceEtudiantService {
       !compte.motDePasse ||
       !(await bcrypt.compare(texte(body.motDePasse), compte.motDePasse))
     )
-      throw new BadRequestException('Le mot de passe actuel est incorrect.');
+      throw new BadRequestException(
+        "Ton mot de passe actuel n'est pas le bon. Réessaie.",
+      );
     const misAJour = await this.prisma.compteEtudiant.update({
       where: { id: compteId },
       data: {
@@ -546,7 +572,7 @@ export class EspaceEtudiantService {
     const inscription = await this.inscriptionCourante(personneId);
     if (!inscription)
       throw new NotFoundException(
-        "Aucune inscription n'est enregistrée à votre nom.",
+        "Ton inscription n'est pas encore enregistrée. Passe à l'administration de l'école.",
       );
     return inscription;
   }
@@ -802,11 +828,11 @@ export class EspaceEtudiantService {
     const libelles: Record<string, string> = {
       FRAIS_DEPOT: 'Frais de dépôt',
       FRAIS_INSCRIPTION: "Frais d'inscription",
-      ECHEANCE_BOURSE: 'Échéance de bourse',
-      REMBOURSEMENT: 'Remboursement',
-      REPORT: 'Report',
+      ECHEANCE_BOURSE: 'Scolarité',
+      REMBOURSEMENT: 'Argent rendu',
+      REPORT: 'Argent gardé pour un autre frais',
       MENSUALITE: 'Scolarité',
-      FRAIS_ANNEXE: 'Frais annexe',
+      FRAIS_ANNEXE: 'Autre frais',
     };
     return {
       anneeScolaire: inscription.anneeScolaire,
@@ -1007,14 +1033,15 @@ export class EspaceEtudiantService {
             dateCloture: bulletin.deliberation.dateCloture,
           };
         } catch (error) {
-          // Pas encore délibéré, ou bulletin retenu : on dit pourquoi.
+          // Pas encore validé par l'école, ou gardé tant qu'il reste à payer.
+          const retenu = error instanceof ForbiddenException;
           return {
             semestre,
             disponible: false as const,
-            message:
-              error instanceof HttpException
-                ? error.message
-                : 'Résultats non disponibles',
+            retenu,
+            message: retenu
+              ? "Ta moyenne s'affichera ici quand tes paiements seront à jour."
+              : "Ta moyenne s'affichera ici quand l'école aura terminé les résultats.",
           };
         }
       }),

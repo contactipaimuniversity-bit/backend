@@ -42,7 +42,7 @@ export class CloudinaryService {
     const apiSecret = url?.[2] ?? process.env.CLOUDINARY_API_SECRET;
     if (!cloudName || !apiKey || !apiSecret || /[<>*]/.test(apiSecret))
       throw new ServiceUnavailableException(
-        "L'hébergement des fichiers n'est pas configuré (CLOUDINARY_URL)",
+        "Les fichiers ne peuvent pas encore être gardés : l'informaticien doit finir le réglage (CLOUDINARY_URL)",
       );
     return { cloudName, apiKey, apiSecret };
   }
@@ -59,13 +59,15 @@ export class CloudinaryService {
 
   verifier(fichier: FichierRecu | undefined, libelle: string): FichierRecu {
     if (!fichier?.buffer?.length)
-      throw new BadRequestException(`${libelle} : le fichier est obligatoire`);
+      throw new BadRequestException(`${libelle} : choisissez un fichier`);
     if (!TYPES_ACCEPTES.includes(fichier.mimetype))
       throw new BadRequestException(
-        `${libelle} : seuls les fichiers PDF, JPG, PNG ou WEBP sont acceptés`,
+        `${libelle} : choisissez un PDF ou une photo (JPG, PNG, WEBP)`,
       );
     if (fichier.size > TAILLE_MAX_FICHIER)
-      throw new BadRequestException(`${libelle} : le fichier dépasse 10 Mo`);
+      throw new BadRequestException(
+        `${libelle} : ce fichier est trop lourd (10 Mo au plus)`,
+      );
     return fichier;
   }
 
@@ -96,7 +98,7 @@ export class CloudinaryService {
       );
     } catch {
       throw new BadGatewayException(
-        "Le service d'hébergement des fichiers est injoignable",
+        "Le fichier n'a pas pu passer : vérifiez internet, puis réessayez",
       );
     }
     const payload = (await response.json().catch(() => null)) as {
@@ -108,7 +110,7 @@ export class CloudinaryService {
     } | null;
     if (!response.ok || !payload?.secure_url || !payload.public_id)
       throw new BadGatewayException(
-        `Le fichier n'a pas pu être hébergé${payload?.error?.message ? ` : ${payload.error.message}` : ''}`,
+        `Le fichier n'a pas pu être gardé${payload?.error?.message ? ` : ${payload.error.message}` : ''}`,
       );
     return {
       url: payload.secure_url,
@@ -147,11 +149,13 @@ export class CloudinaryService {
       );
     } catch {
       throw new BadGatewayException(
-        "Le service d'hébergement des fichiers est injoignable",
+        "Le fichier n'a pas pu passer : vérifiez internet, puis réessayez",
       );
     }
     if (!response.ok)
-      throw new BadGatewayException("Le fichier n'a pas pu être lu");
+      throw new BadGatewayException(
+        "Le fichier n'a pas pu s'ouvrir : réessayez dans un instant",
+      );
     return {
       contenu: Buffer.from(await response.arrayBuffer()),
       type: response.headers.get('content-type') ?? `image/${format}`,

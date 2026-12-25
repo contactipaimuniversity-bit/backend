@@ -3,6 +3,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import type { Prisma } from '../../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   isForeignKeyViolation,
@@ -10,6 +11,73 @@ import {
 } from '../common/prisma-errors';
 
 type SnapshotRecord = Record<string, unknown>;
+type Client = Prisma.TransactionClient;
+
+// Ce qu'une archive doit rendre en plus de l'essentiel. Une archive ancienne n'a
+// pas tous ces champs : la valeur de départ de la base vaut alors.
+const PERSONNE_EN_PLUS = ['ville', 'sexe', 'matricule'];
+const INSCRIPTION_EN_PLUS = [
+  'reductionIndividuelle',
+  'echeancierPersonnalise',
+  'bourseRetireeLe',
+];
+const PAIEMENT_EN_PLUS = [
+  'enregistreLe',
+  'saisiParId',
+  'statutRemise',
+  'remiseTraiteeLe',
+  'remiseTraiteeParId',
+  'remiseTraiteeParNom',
+  'remiseMotif',
+];
+const BOURSE_EN_PLUS = [
+  'modeScolarite',
+  'reductionSurInscription',
+  'moyenneMinimale',
+  'verificationMoyenne',
+];
+const COMPTE_EN_PLUS = ['photoUrl', 'photoPublicId'];
+const LIGNE = [
+  'id',
+  'inscriptionId',
+  'type',
+  'ordre',
+  'libelle',
+  'dateLimite',
+  'montant',
+  'fraisAnnexeId',
+];
+const EXCEPTION = [
+  'id',
+  'inscriptionId',
+  'mois',
+  'elementDossierId',
+  'mode',
+  'valeur',
+  'montantInitial',
+  'motif',
+  'parNom',
+  'le',
+];
+const CARTE = [
+  'id',
+  'inscriptionId',
+  'jeton',
+  'active',
+  'valableJusquau',
+  'creeLe',
+  'creeParNom',
+  'desactiveeLe',
+  'motifDesactivation',
+];
+
+function garder(record: SnapshotRecord, champs: string[]) {
+  return Object.fromEntries(
+    champs.flatMap((champ) =>
+      record[champ] === undefined ? [] : [[champ, record[champ]]],
+    ),
+  );
+}
 
 function snapshotRecord(value: unknown): SnapshotRecord {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -38,7 +106,9 @@ function nullableDate(record: SnapshotRecord, key: string) {
 function requiredDate(record: SnapshotRecord, key: string) {
   const value = nullableDate(record, key);
   if (!value)
-    throw new ConflictException(`La date archivée ${key} est invalide`);
+    throw new ConflictException(
+      'On ne peut pas le remettre : ce qui a été gardé est abîmé',
+    );
   return value;
 }
 
@@ -77,13 +147,64 @@ export class CorbeilleService {
       where: { id },
     });
     if (!entry)
-      throw new NotFoundException('Élément introuvable dans la corbeille');
+      throw new NotFoundException("Cet élément n'est plus dans la corbeille");
     if (entry.type === 'UTILISATEUR') {
       const donnees = snapshotRecord(entry.donnees);
       delete donnees.motDePasse;
-      return { ...entry, donnees };
+      return { ...entry, donnees, avec: [], impossible: null };
     }
-    return entry;
+    return { ...entry, ...(await this.aRemettreAvant(this.prisma, entry)) };
+  }
+
+  // Une demande ou une inscription ne tient pas sans la fiche de la personne. Ce
+  // qui manque et se trouve aussi dans la corbeille revient en même temps.
+  private async aRemettreAvant(
+    client: Client,
+    entry: { type: string; donnees: unknown },
+  ) {
+    const donnees = snapshotRecord(entry.donnees);
+    const personneId = nullableString(donnees, 'personneId');
+    const demandeId =
+      entry.type === 'INSCRIPTION'
+        ? nullableString(donnees, 'demandeBourseId')
+        : null;
+    const avec: Array<{ id: string; libelle: string }> = [];
+    if (entry.type !== 'INSCRIPTION' && entry.type !== 'DEMANDE_BOURSE')
+      return { avec, impossible: null };
+    const enCorbeille = (type: string, entiteId: string) =>
+      client.elementCorbeille.findFirst({
+        where: { type, entiteId },
+        orderBy: { dateSuppression: 'desc' },
+        select: { id: true, libelle: true },
+      });
+    if (
+      personneId &&
+      !(await client.personne.findUnique({
+        where: { id: personneId },
+        select: { id: true },
+      }))
+    ) {
+      const fiche = await enCorbeille('PERSONNE', personneId);
+      if (!fiche)
+        return {
+          avec,
+          impossible: "La fiche de cette personne n'existe plus",
+        };
+      avec.push(fiche);
+    }
+    if (
+      demandeId &&
+      !(await client.demandeBourse.findUnique({
+        where: { id: demandeId },
+        select: { id: true },
+      }))
+    ) {
+      const demande = await enCorbeille('DEMANDE_BOURSE', demandeId);
+      if (!demande)
+        return { avec, impossible: "Sa demande de bourse n'existe plus" };
+      avec.push(demande);
+    }
+    return { avec, impossible: null };
   }
 
   async restore(id: string) {
@@ -92,12 +213,12 @@ export class CorbeilleService {
     } catch (error) {
       if (isForeignKeyViolation(error)) {
         throw new ConflictException(
-          'Restauration impossible : un référentiel lié à cette archive (type de bourse, échéance ou élément requis) n’existe plus',
+          "On ne peut pas le remettre : une bourse ou une pièce demandée dont il a besoin n'existe plus",
         );
       }
       if (isUniqueConstraintViolation(error)) {
         throw new ConflictException(
-          'Restauration impossible : un enregistrement identique existe déjà',
+          'On ne peut pas le remettre : le même existe déjà',
         );
       }
       throw error;
@@ -106,263 +227,257 @@ export class CorbeilleService {
 
   private restoreEntry(id: string) {
     return this.prisma.$transaction(async (transaction) => {
-      const entry = await transaction.elementCorbeille.findUnique({
-        where: { id },
+      const avec = await this.remettre(transaction, id);
+      return { id, restaure: true, avec };
+    });
+  }
+
+  private async remettre(transaction: Client, id: string): Promise<string[]> {
+    const entry = await transaction.elementCorbeille.findUnique({
+      where: { id },
+    });
+    if (!entry)
+      throw new NotFoundException("Cet élément n'est plus dans la corbeille");
+    const data = snapshotRecord(entry.donnees);
+    const revenus: string[] = [];
+    const { avec, impossible } = await this.aRemettreAvant(transaction, entry);
+    if (impossible)
+      throw new ConflictException(`On ne peut pas le remettre. ${impossible}.`);
+    for (const parent of avec) {
+      // La fiche a pu ramener la demande avec elle.
+      const encoreLa = await transaction.elementCorbeille.findUnique({
+        where: { id: parent.id },
+        select: { id: true },
       });
-      if (!entry)
-        throw new NotFoundException('Élément introuvable dans la corbeille');
-      const data = snapshotRecord(entry.donnees);
+      if (!encoreLa) continue;
+      revenus.push(
+        ...(await this.remettre(transaction, parent.id)),
+        parent.libelle,
+      );
+    }
 
-      if (entry.type === 'UTILISATEUR') {
-        const user = snapshotRecord(data);
-        const posteId = nullableString(user, 'posteId');
-        const poste = posteId
-          ? await transaction.poste.findUnique({
-              where: { id: posteId },
-              select: { id: true },
-            })
-          : null;
-        await transaction.utilisateur.create({
+    if (entry.type === 'UTILISATEUR') {
+      const user = snapshotRecord(data);
+      const posteId = nullableString(user, 'posteId');
+      const poste = posteId
+        ? await transaction.poste.findUnique({
+            where: { id: posteId },
+            select: { id: true },
+          })
+        : null;
+      await transaction.utilisateur.create({
+        data: {
+          id: stringValue(user, 'id'),
+          nom: stringValue(user, 'nom'),
+          prenom: nullableString(user, 'prenom'),
+          email: stringValue(user, 'email'),
+          role: stringValue(user, 'role'),
+          motDePasse: stringValue(user, 'motDePasse'),
+          posteId: poste?.id ?? null,
+          permissions: Array.isArray(user.permissions)
+            ? user.permissions.filter(
+                (permission): permission is string =>
+                  typeof permission === 'string',
+              )
+            : [],
+          ...garder(user, COMPTE_EN_PLUS),
+        } as never,
+      });
+      // La fiche d'employé retrouve son compte, si elle n'en a pas eu d'autre.
+      const employeId = nullableString(user, 'employeId');
+      if (employeId)
+        await transaction.employe.updateMany({
+          where: { id: employeId, utilisateurId: null },
+          data: { utilisateurId: stringValue(user, 'id') },
+        });
+    } else if (entry.type === 'PERSONNE') {
+      const personne = snapshotRecord(data.personne);
+      const personneId = stringValue(personne, 'id');
+      const deletedBy = nullableString(personne, 'creeParId');
+      const creator = deletedBy
+        ? await transaction.utilisateur.findUnique({
+            where: { id: deletedBy },
+            select: { id: true },
+          })
+        : null;
+      await transaction.personne.create({
+        data: {
+          id: personneId,
+          nom: stringValue(personne, 'nom'),
+          prenom: stringValue(personne, 'prenom'),
+          telephone: nullableString(personne, 'telephone'),
+          quartier: nullableString(personne, 'quartier'),
+          dateNaissance: nullableDate(personne, 'dateNaissance'),
+          lieuNaissance: nullableString(personne, 'lieuNaissance'),
+          tuteurNom: nullableString(personne, 'tuteurNom'),
+          tuteurPrenom: nullableString(personne, 'tuteurPrenom'),
+          tuteurTelephone: nullableString(personne, 'tuteurTelephone'),
+          photoUrl: nullableString(personne, 'photoUrl'),
+          photoPublicId: nullableString(personne, 'photoPublicId'),
+          dateEnregistrement: requiredDate(personne, 'dateEnregistrement'),
+          creeParId: creator?.id ?? null,
+          ...garder(personne, PERSONNE_EN_PLUS),
+        } as never,
+      });
+
+      const prospect = data.prospect ? snapshotRecord(data.prospect) : null;
+      if (prospect) {
+        const prospectId = stringValue(prospect, 'id');
+        await transaction.prospect.create({
           data: {
-            id: stringValue(user, 'id'),
-            nom: stringValue(user, 'nom'),
-            prenom: nullableString(user, 'prenom'),
-            email: stringValue(user, 'email'),
-            role: stringValue(user, 'role'),
-            motDePasse: stringValue(user, 'motDePasse'),
-            posteId: poste?.id ?? null,
-            permissions: Array.isArray(user.permissions)
-              ? user.permissions.filter(
-                  (permission): permission is string =>
-                    typeof permission === 'string',
-                )
-              : [],
+            id: prospectId,
+            personneId,
+            filiereSouhaitee: nullableString(prospect, 'filiereSouhaitee'),
+            intention: nullableString(prospect, 'intention'),
+            sourceConnaissance: nullableString(prospect, 'sourceConnaissance'),
+            statutRelance:
+              stringValue(prospect, 'statutRelance') || 'A_RELANCER',
           } as never,
         });
-      } else if (entry.type === 'PERSONNE') {
-        const personne = snapshotRecord(data.personne);
-        const personneId = stringValue(personne, 'id');
-        const deletedBy = nullableString(personne, 'creeParId');
-        const creator = deletedBy
-          ? await transaction.utilisateur.findUnique({
-              where: { id: deletedBy },
-              select: { id: true },
-            })
-          : null;
-        await transaction.personne.create({
-          data: {
-            id: personneId,
-            nom: stringValue(personne, 'nom'),
-            prenom: stringValue(personne, 'prenom'),
-            telephone: nullableString(personne, 'telephone'),
-            quartier: nullableString(personne, 'quartier'),
-            dateNaissance: nullableDate(personne, 'dateNaissance'),
-            lieuNaissance: nullableString(personne, 'lieuNaissance'),
-            tuteurNom: nullableString(personne, 'tuteurNom'),
-            tuteurPrenom: nullableString(personne, 'tuteurPrenom'),
-            tuteurTelephone: nullableString(personne, 'tuteurTelephone'),
-            photoUrl: nullableString(personne, 'photoUrl'),
-            photoPublicId: nullableString(personne, 'photoPublicId'),
-            dateEnregistrement: requiredDate(personne, 'dateEnregistrement'),
-            creeParId: creator?.id ?? null,
-          } as never,
-        });
-
-        const prospect = data.prospect ? snapshotRecord(data.prospect) : null;
-        if (prospect) {
-          const prospectId = stringValue(prospect, 'id');
-          await transaction.prospect.create({
-            data: {
-              id: prospectId,
-              personneId,
-              filiereSouhaitee: nullableString(prospect, 'filiereSouhaitee'),
-              intention: nullableString(prospect, 'intention'),
-              sourceConnaissance: nullableString(
-                prospect,
-                'sourceConnaissance',
-              ),
-              statutRelance:
-                stringValue(prospect, 'statutRelance') || 'A_RELANCER',
-            } as never,
-          });
-          const themes = snapshotRecords(prospect.themes);
-          if (themes.length) {
-            await transaction.themeDiscussion.createMany({
-              data: themes.map((theme) => ({
-                id: stringValue(theme, 'id'),
-                prospectId,
-                theme: stringValue(theme, 'theme'),
-                date: requiredDate(theme, 'date'),
-              })) as never,
-            });
-          }
-          const relances = snapshotRecords(prospect.relances);
-          if (relances.length) {
-            const authorIds = [
-              ...new Set(
-                relances.flatMap((relance) => {
-                  const authorId = nullableString(relance, 'utilisateurId');
-                  return authorId ? [authorId] : [];
-                }),
-              ),
-            ];
-            const authors = new Set(
-              (
-                await transaction.utilisateur.findMany({
-                  where: { id: { in: authorIds } },
-                  select: { id: true },
-                })
-              ).map((author) => author.id),
-            );
-            await transaction.prospectRelance.createMany({
-              data: relances.map((relance) => {
-                const authorId = nullableString(relance, 'utilisateurId');
-                return {
-                  id: stringValue(relance, 'id'),
-                  prospectId,
-                  utilisateurId:
-                    authorId && authors.has(authorId) ? authorId : null,
-                  utilisateurNom: stringValue(relance, 'utilisateurNom'),
-                  commentaire: stringValue(relance, 'commentaire'),
-                  intention: nullableString(relance, 'intention'),
-                  statutRelance: stringValue(relance, 'statutRelance'),
-                  date: requiredDate(relance, 'date'),
-                  dateProchaineRelance: nullableDate(
-                    relance,
-                    'dateProchaineRelance',
-                  ),
-                };
-              }) as never,
-            });
-          }
-        }
-
-        const demandes = snapshotRecords(data.demandesBourse);
-        const inscriptions = snapshotRecords(data.inscriptions);
-        for (const demande of demandes) {
-          await this.restoreDemande(transaction, demande, personneId);
-        }
-        for (const inscription of inscriptions) {
-          await this.restoreInscription(transaction, inscription, personneId);
-        }
-        await this.restoreElements(
-          transaction,
-          snapshotRecords(data.elementsDossier),
-        );
-        await this.restorePaiements(
-          transaction,
-          snapshotRecords(data.paiements),
-        );
-      } else if (entry.type === 'DEMANDE_BOURSE') {
-        const demande = snapshotRecord(data);
-        const personneId = stringValue(demande, 'personneId');
-        if (
-          !(await transaction.personne.findUnique({
-            where: { id: personneId },
-            select: { id: true },
-          }))
-        ) {
-          throw new ConflictException(
-            'Restaurez d’abord la personne liée à cette demande',
-          );
-        }
-        await this.restoreDemande(transaction, demande, personneId);
-        const inscriptions = snapshotRecords(demande.inscriptions);
-        for (const inscription of inscriptions) {
-          await this.restoreInscription(transaction, inscription, personneId);
-        }
-        await this.restoreElements(
-          transaction,
-          uniqueRows([
-            ...snapshotRecords(demande.elementsDossier),
-            ...inscriptions.flatMap((inscription) =>
-              snapshotRecords(inscription.elementsDossier),
-            ),
-          ]),
-        );
-        await this.restorePaiements(
-          transaction,
-          uniqueRows([
-            ...snapshotRecords(demande.paiements),
-            ...inscriptions.flatMap((inscription) =>
-              snapshotRecords(inscription.paiements),
-            ),
-          ]),
-        );
-      } else if (entry.type === 'INSCRIPTION') {
-        const inscription = snapshotRecord(data);
-        const personneId = stringValue(inscription, 'personneId');
-        if (
-          !(await transaction.personne.findUnique({
-            where: { id: personneId },
-            select: { id: true },
-          }))
-        ) {
-          throw new ConflictException(
-            'Restaurez d’abord la personne liée à cette inscription',
-          );
-        }
-        const demandeBourseId = nullableString(inscription, 'demandeBourseId');
-        if (
-          demandeBourseId &&
-          !(await transaction.demandeBourse.findUnique({
-            where: { id: demandeBourseId },
-            select: { id: true },
-          }))
-        ) {
-          throw new ConflictException(
-            'Restaurez d’abord la demande de bourse liée à cette inscription',
-          );
-        }
-        await this.restoreInscription(transaction, inscription, personneId);
-        await this.restoreElements(
-          transaction,
-          snapshotRecords(inscription.elementsDossier),
-        );
-        await this.restorePaiements(
-          transaction,
-          snapshotRecords(inscription.paiements),
-        );
-      } else if (entry.type === 'ELEMENT_REQUIS') {
-        await this.restoreElementRequis(transaction, data);
-      } else if (entry.type === 'TYPE_BOURSE') {
-        const typeBourseId = stringValue(data, 'id');
-        await transaction.typeBourse.create({
-          data: {
-            id: typeBourseId,
-            nom: stringValue(data, 'nom'),
-            fraisInscription: data.fraisInscription,
-            tauxReduction: data.tauxReduction ?? null,
-          } as never,
-        });
-        const echeances = snapshotRecords(data.echeances);
-        if (echeances.length) {
-          await transaction.echeanceBourse.createMany({
-            data: echeances.map((echeance) => ({
-              id: stringValue(echeance, 'id'),
-              typeBourseId,
-              libelle: stringValue(echeance, 'libelle'),
-              ordre: Number(echeance.ordre),
-              dateEcheance: nullableDate(echeance, 'dateEcheance'),
-              montantAttendu: echeance.montantAttendu ?? null,
+        const themes = snapshotRecords(prospect.themes);
+        if (themes.length) {
+          await transaction.themeDiscussion.createMany({
+            data: themes.map((theme) => ({
+              id: stringValue(theme, 'id'),
+              prospectId,
+              theme: stringValue(theme, 'theme'),
+              date: requiredDate(theme, 'date'),
             })) as never,
           });
         }
-      } else {
-        throw new ConflictException(
-          'Ce type d’archive ne peut pas être restauré',
-        );
+        const relances = snapshotRecords(prospect.relances);
+        if (relances.length) {
+          const authorIds = [
+            ...new Set(
+              relances.flatMap((relance) => {
+                const authorId = nullableString(relance, 'utilisateurId');
+                return authorId ? [authorId] : [];
+              }),
+            ),
+          ];
+          const authors = new Set(
+            (
+              await transaction.utilisateur.findMany({
+                where: { id: { in: authorIds } },
+                select: { id: true },
+              })
+            ).map((author) => author.id),
+          );
+          await transaction.prospectRelance.createMany({
+            data: relances.map((relance) => {
+              const authorId = nullableString(relance, 'utilisateurId');
+              return {
+                id: stringValue(relance, 'id'),
+                prospectId,
+                utilisateurId:
+                  authorId && authors.has(authorId) ? authorId : null,
+                utilisateurNom: stringValue(relance, 'utilisateurNom'),
+                commentaire: stringValue(relance, 'commentaire'),
+                intention: nullableString(relance, 'intention'),
+                statutRelance: stringValue(relance, 'statutRelance'),
+                date: requiredDate(relance, 'date'),
+                dateProchaineRelance: nullableDate(
+                  relance,
+                  'dateProchaineRelance',
+                ),
+              };
+            }) as never,
+          });
+        }
       }
 
-      await transaction.elementCorbeille.delete({ where: { id } });
-      return { id, restaure: true };
-    });
+      const demandes = snapshotRecords(data.demandesBourse);
+      const inscriptions = snapshotRecords(data.inscriptions);
+      for (const demande of demandes) {
+        await this.restoreDemande(transaction, demande, personneId);
+      }
+      for (const inscription of inscriptions) {
+        await this.restoreInscription(transaction, inscription, personneId);
+      }
+      await this.restoreElements(
+        transaction,
+        snapshotRecords(data.elementsDossier),
+      );
+      await this.restoreExceptions(transaction, inscriptions);
+      await this.restorePaiements(transaction, snapshotRecords(data.paiements));
+    } else if (entry.type === 'DEMANDE_BOURSE') {
+      const demande = snapshotRecord(data);
+      const personneId = stringValue(demande, 'personneId');
+      await this.restoreDemande(transaction, demande, personneId);
+      const inscriptions = snapshotRecords(demande.inscriptions);
+      for (const inscription of inscriptions) {
+        await this.restoreInscription(transaction, inscription, personneId);
+      }
+      await this.restoreElements(
+        transaction,
+        uniqueRows([
+          ...snapshotRecords(demande.elementsDossier),
+          ...inscriptions.flatMap((inscription) =>
+            snapshotRecords(inscription.elementsDossier),
+          ),
+        ]),
+      );
+      await this.restoreExceptions(transaction, inscriptions);
+      await this.restorePaiements(
+        transaction,
+        uniqueRows([
+          ...snapshotRecords(demande.paiements),
+          ...inscriptions.flatMap((inscription) =>
+            snapshotRecords(inscription.paiements),
+          ),
+        ]),
+      );
+    } else if (entry.type === 'INSCRIPTION') {
+      const inscription = snapshotRecord(data);
+      const personneId = stringValue(inscription, 'personneId');
+      await this.restoreInscription(transaction, inscription, personneId);
+      await this.restoreElements(
+        transaction,
+        snapshotRecords(inscription.elementsDossier),
+      );
+      await this.restoreExceptions(transaction, [inscription]);
+      await this.restorePaiements(
+        transaction,
+        snapshotRecords(inscription.paiements),
+      );
+    } else if (entry.type === 'ELEMENT_REQUIS') {
+      await this.restoreElementRequis(transaction, data);
+    } else if (entry.type === 'TYPE_BOURSE') {
+      const typeBourseId = stringValue(data, 'id');
+      await transaction.typeBourse.create({
+        data: {
+          id: typeBourseId,
+          nom: stringValue(data, 'nom'),
+          fraisInscription: data.fraisInscription,
+          tauxReduction: data.tauxReduction ?? null,
+          ...garder(data, BOURSE_EN_PLUS),
+        } as never,
+      });
+      const echeances = snapshotRecords(data.echeances);
+      if (echeances.length) {
+        await transaction.echeanceBourse.createMany({
+          data: echeances.map((echeance) => ({
+            id: stringValue(echeance, 'id'),
+            typeBourseId,
+            libelle: stringValue(echeance, 'libelle'),
+            ordre: Number(echeance.ordre),
+            dateEcheance: nullableDate(echeance, 'dateEcheance'),
+            montantAttendu: echeance.montantAttendu ?? null,
+          })) as never,
+        });
+      }
+    } else {
+      throw new ConflictException('On ne peut pas remettre cet élément');
+    }
+
+    await transaction.elementCorbeille.delete({ where: { id } });
+    return revenus;
   }
 
   // L'élément retrouve sa place dans les dossiers qui existent encore, et les
   // versements restés non affectés depuis son retrait lui sont de nouveau rattachés.
   private async restoreElementRequis(
-    transaction: Parameters<Parameters<PrismaService['$transaction']>[0]>[0],
+    transaction: Client,
     data: SnapshotRecord,
   ) {
     const element = snapshotRecord(data.elementRequis);
@@ -453,7 +568,7 @@ export class CorbeilleService {
   }
 
   private async restoreDemande(
-    transaction: Parameters<Parameters<PrismaService['$transaction']>[0]>[0],
+    transaction: Client,
     demande: SnapshotRecord,
     personneId: string,
   ) {
@@ -479,14 +594,23 @@ export class CorbeilleService {
   }
 
   private async restoreInscription(
-    transaction: Parameters<Parameters<PrismaService['$transaction']>[0]>[0],
+    transaction: Client,
     inscription: SnapshotRecord,
     personneId: string,
   ) {
+    const filiereId = nullableString(inscription, 'filiereId');
+    const filiere = filiereId
+      ? await transaction.filiere.findUnique({
+          where: { id: filiereId },
+          select: { id: true },
+        })
+      : null;
     await transaction.inscription.create({
       data: {
         id: stringValue(inscription, 'id'),
         personneId,
+        filiereId: filiere?.id ?? null,
+        ...garder(inscription, INSCRIPTION_EN_PLUS),
         anneeScolaire: stringValue(inscription, 'anneeScolaire'),
         niveau: stringValue(inscription, 'niveau'),
         filiere: stringValue(inscription, 'filiere'),
@@ -496,10 +620,37 @@ export class CorbeilleService {
         statut: stringValue(inscription, 'statut'),
       } as never,
     });
+    // Les mois à payer et la carte reviennent tels qu'ils étaient. Sans eux dans
+    // l'archive, les mois se recréent tout seuls d'après les réglages.
+    const lignes = snapshotRecords(inscription.lignesScolarite);
+    if (lignes.length)
+      await transaction.ligneScolarite.createMany({
+        data: lignes.map((ligne) => garder(ligne, LIGNE)) as never,
+      });
+    const cartes = snapshotRecords(inscription.cartes);
+    if (cartes.length)
+      await transaction.carteEtudiant.createMany({
+        data: cartes.map((carte) => garder(carte, CARTE)) as never,
+      });
+  }
+
+  // Les arrangements portent sur un mois ou sur un frais du dossier : ils se
+  // remettent une fois les frais revenus.
+  private async restoreExceptions(
+    transaction: Client,
+    inscriptions: SnapshotRecord[],
+  ) {
+    const exceptions = inscriptions.flatMap((inscription) =>
+      snapshotRecords(inscription.exceptionsScolarite),
+    );
+    if (exceptions.length)
+      await transaction.exceptionScolarite.createMany({
+        data: exceptions.map((item) => garder(item, EXCEPTION)) as never,
+      });
   }
 
   private async restoreElements(
-    transaction: Parameters<Parameters<PrismaService['$transaction']>[0]>[0],
+    transaction: Client,
     elements: SnapshotRecord[],
   ) {
     if (!elements.length) return;
@@ -521,12 +672,32 @@ export class CorbeilleService {
   }
 
   private async restorePaiements(
-    transaction: Parameters<Parameters<PrismaService['$transaction']>[0]>[0],
+    transaction: Client,
     paiements: SnapshotRecord[],
   ) {
     if (!paiements.length) return;
+    const lignes = new Set(
+      (
+        await transaction.ligneScolarite.findMany({
+          where: {
+            id: {
+              in: paiements.flatMap(
+                (payment) => nullableString(payment, 'ligneScolariteId') ?? [],
+              ),
+            },
+          },
+          select: { id: true },
+        })
+      ).map((ligne) => ligne.id),
+    );
+    const ligneDe = (payment: SnapshotRecord) => {
+      const id = nullableString(payment, 'ligneScolariteId');
+      return id && lignes.has(id) ? id : null;
+    };
     await transaction.paiement.createMany({
       data: paiements.map((payment) => ({
+        ...garder(payment, PAIEMENT_EN_PLUS),
+        ligneScolariteId: ligneDe(payment),
         id: stringValue(payment, 'id'),
         demandeBourseId: nullableString(payment, 'demandeBourseId'),
         inscriptionId: nullableString(payment, 'inscriptionId'),
@@ -550,7 +721,7 @@ export class CorbeilleService {
       select: { id: true },
     });
     if (!entry)
-      throw new NotFoundException('Élément introuvable dans la corbeille');
+      throw new NotFoundException("Cet élément n'est plus dans la corbeille");
     await this.prisma.elementCorbeille.delete({ where: { id } });
     return { id };
   }

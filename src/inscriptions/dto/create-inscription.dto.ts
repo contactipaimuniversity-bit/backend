@@ -11,6 +11,8 @@ export class CreateInscriptionDto {
   viaBourse?: boolean;
   demandeBourseId?: string;
   confirmerDemandeEnCours?: boolean;
+  // Classe où placer l'étudiant tout de suite, ou « auto » : le système choisit.
+  classeId?: string;
   preparation?: {
     statuses?: Record<string, string>;
     montant?: string | number;

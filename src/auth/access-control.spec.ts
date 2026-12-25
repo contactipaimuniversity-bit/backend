@@ -53,6 +53,64 @@ describe('requiredPermissionForRequest', () => {
     );
   });
 
+  it('opens the students list to the desk, the cash and the school office', () => {
+    const required = requiredPermissionForRequest('/etudiants', 'GET');
+    for (const permission of [
+      'view:enrollments',
+      'view:people',
+      'view:payments',
+      'view:academics',
+    ])
+      expect(required).toContain(permission);
+    // Un enseignant ne voit que ses classes, un agent d'accueil que le scan.
+    expect(required).not.toContain('view:grades');
+    expect(required).not.toContain('view:card-scan');
+  });
+
+  it('opens one sheet per person to everyone who works on their file', () => {
+    const required = requiredPermissionForRequest('/etudiants/1', 'GET');
+    for (const permission of [
+      'view:enrollments',
+      'view:payments',
+      'view:academics',
+      'view:scholarships',
+    ])
+      expect(required).toContain(permission);
+    expect(required).not.toContain('view:grades');
+    // La scolarité imprime les cartes : elle lit la photo sans pouvoir la changer.
+    expect(requiredPermissionForRequest('/personnes/1/photo', 'GET')).toContain(
+      'view:academics',
+    );
+    expect(
+      requiredPermissionForRequest('/personnes/1/photo', 'POST'),
+    ).not.toContain('edit:academics');
+  });
+
+  it('lets whoever enrolls a student put them in their class', () => {
+    expect(
+      requiredPermissionForRequest('/inscriptions/mise-en-classe', 'POST'),
+    ).toEqual(['edit:enrollments', 'edit:academics']);
+    expect(
+      requiredPermissionForRequest('/inscriptions/classes', 'GET'),
+    ).toContain('view:enrollments');
+    // Changer un étudiant de classe reste à la scolarité.
+    expect(
+      requiredPermissionForRequest(
+        '/academique/inscriptions/1/changement-classe',
+        'POST',
+      ),
+    ).toEqual(['edit:academics']);
+  });
+
+  it('gives the enrollment form the school years it offers', () => {
+    expect(requiredPermissionForRequest('/academique/annees', 'GET')).toContain(
+      'view:enrollments',
+    );
+    expect(requiredPermissionForRequest('/academique/annees', 'POST')).toEqual([
+      'edit:academics',
+    ]);
+  });
+
   it('opens the session profile to every signed-in user', () => {
     expect(requiredPermissionForRequest('/auth/me', 'GET')).toBeNull();
   });
@@ -116,6 +174,7 @@ describe('requiredPermissionForRequest', () => {
     );
     expect(requiredPermissionForRequest('/types-bourse', 'POST')).toEqual([
       'edit:references',
+      'edit:tuition-settings',
     ]);
   });
 

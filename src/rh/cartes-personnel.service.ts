@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import type { Acteur } from '../common/acteur';
+import { maintenantLocal } from '../common/heure-locale';
 import { minutes } from '../common/saisie';
 import { nouveauJeton } from '../cartes/cartes.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -16,7 +17,6 @@ type Body = Record<string, unknown>;
 // jeton de 24 caractères tirés au hasard. Une carte d'étudiant n'y passe pas.
 export const PREFIXE_CARTE_EMPLOYE = 'IPAIM:P1:';
 const FORMAT_CARTE_EMPLOYE = /^IPAIM:P1:[A-Z2-7]{24}$/;
-const FUSEAU = process.env.FUSEAU_HORAIRE || 'Africa/Brazzaville';
 // Un enseignant est accueilli jusqu'à une demi-heure avant son cours.
 const AVANCE_MINUTES = 30;
 
@@ -26,30 +26,6 @@ const CATEGORIES: Record<string, string> = {
   ADMINISTRATIF: 'Administration',
   TECHNIQUE: 'Personnel technique',
 };
-
-// Jour et heure à Brazzaville : le jour sert de date du pointage (minuit UTC,
-// comme une date saisie), l'heure d'heure d'arrivée ou de départ.
-export function maintenantLocal(instant = new Date()) {
-  const parts = Object.fromEntries(
-    new Intl.DateTimeFormat('en-GB', {
-      timeZone: FUSEAU,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hourCycle: 'h23',
-    })
-      .formatToParts(instant)
-      .map((part) => [part.type, part.value]),
-  );
-  return {
-    jour: new Date(
-      Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day)),
-    ),
-    heure: `${parts.hour}:${parts.minute}`,
-  };
-}
 
 @Injectable()
 export class CartesPersonnelService {
@@ -80,7 +56,7 @@ export class CartesPersonnelService {
       : [];
     if (!ids.length || ids.length > 200)
       throw new BadRequestException(
-        'Indiquez entre 1 et 200 employés pour lesquels éditer une carte',
+        'Choisissez au moins un employé, et 200 au plus à la fois',
       );
     const renouveler = body.renouveler === true;
     const employes = await this.prisma.employe.findMany({
@@ -97,11 +73,13 @@ export class CartesPersonnelService {
       },
     });
     if (employes.length !== ids.length)
-      throw new NotFoundException('Employé introuvable');
+      throw new NotFoundException(
+        "Cette personne n'est plus dans la liste du personnel",
+      );
     const sortis = employes.filter((employe) => employe.statut === 'SORTI');
     if (sortis.length)
       throw new ConflictException(
-        `Pas de carte pour un employé sorti : ${sortis.map((employe) => `${employe.prenom} ${employe.nom}`).join(', ')}`,
+        `Pas de carte pour une personne qui a quitté l'école : ${sortis.map((employe) => `${employe.prenom} ${employe.nom}`).join(', ')}`,
       );
     const valableJusquau = await this.validite();
     const maintenant = new Date();
@@ -144,7 +122,7 @@ export class CartesPersonnelService {
   }
 
   async liste(employeId: string | undefined) {
-    if (!employeId) throw new BadRequestException("Indiquez l'employé");
+    if (!employeId) throw new BadRequestException('Choisissez la personne');
     return this.prisma.carteEmploye.findMany({
       where: { employeId },
       select: {
@@ -164,14 +142,16 @@ export class CartesPersonnelService {
   async desactiver(id: string, body: Body) {
     const motif = typeof body.motif === 'string' ? body.motif.trim() : '';
     if (motif.length < 3)
-      throw new BadRequestException('Indiquez le motif de la désactivation');
+      throw new BadRequestException(
+        'Dites pourquoi cette carte ne doit plus marcher',
+      );
     const carte = await this.prisma.carteEmploye.findUnique({
       where: { id },
       select: { active: true },
     });
-    if (!carte) throw new NotFoundException('Carte introuvable');
+    if (!carte) throw new NotFoundException("Cette carte n'existe plus");
     if (!carte.active)
-      throw new ConflictException('Cette carte est déjà désactivée');
+      throw new ConflictException('Cette carte ne marche déjà plus');
     return this.prisma.carteEmploye.update({
       where: { id },
       data: {
@@ -192,7 +172,7 @@ export class CartesPersonnelService {
       .toUpperCase();
     if (!FORMAT_CARTE_EMPLOYE.test(code))
       throw new BadRequestException(
-        "Ce code n'est pas une carte professionnelle IPAIM",
+        "Ce n'est pas une carte du personnel de l'école",
       );
     const carte = await this.prisma.carteEmploye.findUnique({
       where: { jeton: code },
@@ -211,9 +191,7 @@ export class CartesPersonnelService {
       },
     });
     if (!carte)
-      throw new NotFoundException(
-        'Carte inconnue : elle ne figure pas dans le registre des cartes IPAIM',
-      );
+      throw new NotFoundException("Cette carte n'est pas connue de l'école");
     const { employe } = carte;
     const identite = {
       id: employe.id,
@@ -227,13 +205,14 @@ export class CartesPersonnelService {
       return {
         verdict: 'DESACTIVEE',
         employe: identite,
-        message: `Carte désactivée${carte.motifDesactivation ? ` (${carte.motifDesactivation})` : ''} : retenez-la.`,
+        message: `Cette carte ne marche plus${carte.motifDesactivation ? ` (${carte.motifDesactivation})` : ''} : gardez-la.`,
       };
     if (carte.valableJusquau < new Date())
       return {
         verdict: 'EXPIREE',
         employe: identite,
-        message: 'Carte expirée : faites éditer la carte de cette année.',
+        message:
+          "Cette carte n'est plus valable : imprimez celle de cette année.",
       };
     if (employe.statut !== 'ACTIF')
       return {
@@ -241,7 +220,7 @@ export class CartesPersonnelService {
         employe: identite,
         message:
           employe.statut === 'SORTI'
-            ? 'Cette personne ne fait plus partie du personnel.'
+            ? "Cette personne a quitté l'école."
             : 'Cette personne est suspendue.',
       };
     const { jour, heure } = maintenantLocal();
@@ -270,7 +249,7 @@ export class CartesPersonnelService {
       return {
         verdict: 'DEJA',
         employe: identite,
-        message: `Arrivée déjà pointée à ${arrivee}.`,
+        message: `Arrivée déjà notée à ${arrivee}.`,
         heureArrivee: arrivee,
         heureDepart: null,
       };
@@ -289,8 +268,8 @@ export class CartesPersonnelService {
       verdict: arrivee ? 'DEPART' : 'ARRIVEE',
       employe: identite,
       message: arrivee
-        ? `Départ pointé à ${heure} (arrivée à ${arrivee}).`
-        : `Arrivée pointée à ${heure}.`,
+        ? `Départ noté à ${heure} (arrivée à ${arrivee}).`
+        : `Arrivée notée à ${heure}.`,
       heureArrivee: arrivee ?? heure,
       heureDepart: depart,
     };

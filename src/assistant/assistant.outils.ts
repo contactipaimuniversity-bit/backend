@@ -1,5 +1,8 @@
+import { NOMS_DOCUMENT } from '../impressions/documents';
+import { parRessemblance, rechercheSouple } from '../common/recherche';
+import { minutes } from '../common/saisie';
 import { bornesLocales, jourLocal } from '../rapports/suivi-finances.rules';
-import type { Contexte, Liste, Reponse } from './assistant.types';
+import type { Contexte, Etudes, Liste, Reponse } from './assistant.types';
 
 // Outils communs aux réponses : montants, dates, périodes et listes.
 
@@ -15,8 +18,39 @@ export const pourcent = (part: number, total: number) =>
   total > 0
     ? `${nombreFr.format(Math.round((part / total) * 1000) / 10)} %`
     : '—';
-export const pluriel = (n: number, un: string, plusieurs = `${un}s`) =>
+// « demande de bourse » → « demandes de bourse » : on accorde les mots jusqu'au
+// premier petit mot de liaison.
+const LIAISON = /^(de|du|des|à|au|en|par|pour|sans|sur|ou|et)$|^d['’]/;
+export const auPluriel = (texte: string) => {
+  const mots = texte.split(' ');
+  const fin = mots.findIndex((mot) => LIAISON.test(mot));
+  return mots
+    .map((mot, rang) => {
+      if ((fin !== -1 && rang >= fin) || /[sxz]$/.test(mot)) return mot;
+      return `${mot}${/(eau|eu)$/.test(mot) ? 'x' : 's'}`;
+    })
+    .join(' ');
+};
+export const pluriel = (n: number, un: string, plusieurs = auPluriel(un)) =>
   `${nb(n)} ${n > 1 ? plusieurs : un}`;
+
+// 08:00 et 10 minutes de tolérance → 08:10.
+export const heurePlus = (heure: string, ajout: number) => {
+  const total = minutes(heure) + ajout;
+  const deux = (n: number) => String(n).padStart(2, '0');
+  return `${deux(Math.floor(total / 60))}:${deux(total % 60)}`;
+};
+
+// Un délai moyen en jours, dit simplement.
+export const enJours = (jours: number | null) =>
+  jours === null || jours < 1 ? "moins d'un jour" : pluriel(jours, 'jour');
+
+// Le semestre d'un résultat ; 0 porte sur toute l'année.
+export const quandResultat = (semestre: number) =>
+  semestre === 0 ? 'Année' : `Semestre ${semestre}`;
+
+export const SANS_FICHE =
+  "Votre compte n'est pas relié à votre fiche d'employé. Demandez-le à un administrateur.";
 
 export const date = (valeur: Date | null | undefined) =>
   valeur
@@ -144,73 +178,116 @@ export const nomClasse = (classe: {
 }) =>
   `${classe.filiere.code} ${classe.niveau}${classe.groupe === 'A' ? '' : ` ${classe.groupe}`}`;
 
+// Les codes de la base dans les mots des écrans.
 export const LIBELLES_STATUT: Record<string, string> = {
-  A_RELANCER: 'À relancer',
-  RELANCE: 'Relancé',
-  CONVERTI: 'Converti',
-  ABANDONNE: 'Abandonné',
+  // Personnes intéressées
+  A_RELANCER: 'À rappeler',
+  RELANCE: 'On attend sa réponse',
+  CONVERTI: "S'inscrit",
+  ABANDONNE: 'Ne veut plus venir',
+  // Demandes de bourse et inscriptions
   EN_ATTENTE: 'En attente',
-  ENTRETIEN_PROGRAMME: 'Entretien programmé',
-  EN_DELIBERATION: 'En délibération',
+  ENTRETIEN_PROGRAMME: 'Entretien prévu',
+  EN_DELIBERATION: 'Réponse à donner',
   ACCEPTEE: 'Acceptée',
   REFUSEE: 'Refusée',
   EN_COURS: 'En cours',
-  COMPLETE: 'Complète',
-  ABANDONNEE: 'Abandonnée',
+  COMPLETE: 'Terminée',
+  ABANDONNEE: "A quitté l'école",
   PREMIERE_ANNEE: 'Première année',
   DEUXIEME_ANNEE: 'Deuxième année',
-  BROUILLON: 'Brouillon',
-  SOUMISE: 'Soumise',
-  VALIDATION_FINALE: 'En validation finale',
+  // Paies, écritures, devoirs et examens, années
+  BROUILLON: 'À valider',
+  OUVERTE: 'En préparation',
   VALIDEE: 'Validée',
-  RECEPTIONNEE: 'Réceptionnée',
-  FACTUREE: 'Facturée',
-  PAYEE_PARTIELLEMENT: 'Payée en partie',
-  PAYEE: 'Payée',
-  REJETEE: 'Rejetée',
-  ANNULEE: 'Annulée',
-  OUVERTE: 'Ouverte',
-  CLOTUREE: 'Clôturée',
-  DEPOSE: 'Déposée',
-  ENTRETIEN_REALISE: 'Entretien réalisé',
+  PAYEE: 'Versée',
+  CLOTUREE: 'Terminée',
+  // Candidatures
+  DEPOSE: 'Dossier reçu',
+  ENTRETIEN_REALISE: 'Entretien fait',
   RETENU: 'Retenue',
   REFUSE: 'Refusée',
-  DEMANDE: 'Demandée',
-  APPROUVE: 'Approuvé',
+  // Congés et personnel
+  DEMANDE: 'Réponse attendue',
+  APPROUVE: 'Accordé',
   ANNULE: 'Annulé',
   ACTIF: 'Actif',
-  SUSPENDU: 'Suspendu',
-  SORTI: 'Sorti',
+  SUSPENDU: 'Bloqué',
+  SORTI: 'Parti',
   TERMINE: 'Terminé',
-  ENSEIGNANT_PERMANENT: 'Enseignant permanent',
-  ENSEIGNANT_VACATAIRE: 'Enseignant vacataire',
-  ADMINISTRATIF: 'Administratif',
+  ENSEIGNANT_PERMANENT: 'Professeur payé au mois',
+  ENSEIGNANT_VACATAIRE: "Professeur payé à l'heure",
+  ADMINISTRATIF: 'Administration',
   TECHNIQUE: 'Technique',
+  VACATION: "À l'heure de cours",
+  STAGE: 'Stage',
+  // Paiements
   FRAIS_DEPOT: 'Frais de dépôt',
   FRAIS_INSCRIPTION: "Frais d'inscription",
-  ECHEANCE_BOURSE: 'Échéance de bourse',
-  REMBOURSEMENT: 'Remboursement',
-  REPORT: 'Report',
-  ANNULATION: 'Annulation',
-  MENSUALITE: 'Mensualité',
-  FRAIS_ANNEXE: 'Frais annexe',
+  ECHEANCE_BOURSE: 'Scolarité (bourse)',
+  MENSUALITE: 'Mois de scolarité',
+  FRAIS_ANNEXE: 'Autre frais',
+  REMBOURSEMENT: 'Argent rendu',
+  REPORT: 'Argent gardé pour un autre frais',
+  ANNULATION: 'Paiement annulé',
   ESPECES: 'Espèces',
   MOBILE_MONEY: 'Mobile money',
   VIREMENT: 'Virement',
   CHEQUE: 'Chèque',
   EN_ATTENTE_REMISE: 'En attente',
   NON_RECU: 'Non reçu',
-  ADMIS: 'Admis',
-  ADMIS_AVEC_DETTES: 'Admis avec dettes',
-  AJOURNE: 'Ajourné',
-  VALIDE: 'Validé',
-  NON_VALIDE: 'Non validé',
-  INCOMPLET: 'Incomplet',
-  ACQUISE: 'Acquise',
-  DETTE: 'Dette',
+  // Résultats
+  ADMIS: 'Année réussie',
+  ADMIS_AVEC_DETTES: 'Réussie, avec rattrapage',
+  AJOURNE: 'Année à refaire',
+  VALIDE: 'Semestre validé',
+  NON_VALIDE: 'Semestre non validé',
+  INCOMPLET: 'Notes manquantes',
+  ACQUISE: 'Réussie',
+  DETTE: 'À rattraper',
+  // Écritures : le journal, et ce qui les a fait naître
+  CA: 'Caisse',
+  BQ: 'Banque',
+  MM: 'Mobile money',
+  AC: 'Achats à payer',
+  PA: 'Paie',
+  OD: 'Autres',
+  PAIEMENT: 'Paiements des étudiants',
+  FACTURE_DEPENSE: 'Factures',
+  DECAISSEMENT: 'Dépenses payées',
+  PAIE: 'Paie',
+  PAIE_PAIEMENT: 'Salaires versés',
+  EXTOURNE: 'Annulations',
+  MANUELLE: 'À la main',
+  // Corbeille et documents imprimés
+  PERSONNE: 'Personne',
+  INSCRIPTION: 'Inscription',
+  DEMANDE_BOURSE: 'Demande de bourse',
+  UTILISATEUR: 'Compte',
+  ...NOMS_DOCUMENT,
 };
 export const libelle = (code: string | null | undefined) =>
-  code ? (LIBELLES_STATUT[code] ?? code.replace(/_/g, ' ').toLowerCase()) : '—';
+  code ? (LIBELLES_STATUT[code] ?? minuscules(code)) : '—';
+// Un code sans traduction se lit au moins comme un mot : « maladie » → « Maladie ».
+const minuscules = (code: string) => {
+  const mot = code.replace(/_/g, ' ').toLowerCase();
+  return mot.charAt(0).toUpperCase() + mot.slice(1);
+};
+
+const ETAPES_DEPENSE: Record<string, string> = {
+  BROUILLON: 'Pas envoyée',
+  SOUMISE: 'Attend un accord',
+  VALIDATION_FINALE: 'Attend un deuxième accord',
+  VALIDEE: 'Acceptée',
+  RECEPTIONNEE: 'Livrée',
+  FACTUREE: 'À payer',
+  PAYEE_PARTIELLEMENT: 'Payée en partie',
+  PAYEE: 'Payée',
+  REJETEE: 'Refusée',
+  ANNULEE: 'Annulée',
+};
+export const etapeDepense = (statut: string) =>
+  ETAPES_DEPENSE[statut] ?? libelle(statut);
 
 // L'année scolaire suivie : celle de l'année académique en cours, sinon la plus
 // récente des inscriptions (les deux portent le même libellé, ex. 2026-2027).
@@ -223,6 +300,14 @@ export async function anneeScolaireCourante(contexte: Contexte) {
   });
   return derniere?.anneeScolaire ?? null;
 }
+
+// Les inscriptions du niveau ou de la filière cités ; toutes, sinon.
+export const inscritsEn = (etudes: Etudes | null) => ({
+  ...(etudes?.niveaux.length ? { niveau: { in: etudes.niveaux } } : {}),
+  ...(etudes?.filiereIds.length
+    ? { filiereId: { in: etudes.filiereIds } }
+    : {}),
+});
 
 // Même choix que le service académique, sans rien écrire.
 export async function anneeAcademiqueCourante({
@@ -246,41 +331,70 @@ export async function anneeAcademiqueCourante({
   );
 }
 
-// Recherche d'un étudiant par nom, prénom ou matricule.
-export async function personnesTrouvees(contexte: Contexte) {
-  const texte = contexte.parametre?.trim() ?? '';
-  if (texte.length < 2) return null;
-  const mots = texte.split(/\s+/).filter(Boolean).slice(0, 4);
-  return contexte.prisma.personne.findMany({
-    where: {
-      AND: mots.map((mot) => ({
-        OR: [
-          { nom: { contains: mot, mode: 'insensitive' as const } },
-          { prenom: { contains: mot, mode: 'insensitive' as const } },
-          { matricule: { contains: mot, mode: 'insensitive' as const } },
-        ],
-      })),
-    },
-    select: { id: true, nom: true, prenom: true, matricule: true },
-    take: 6,
-    orderBy: [{ nom: 'asc' }, { prenom: 'asc' }],
-  });
+// Quelqu'un par son nom, son prénom ou son matricule, même mal écrits, ou la
+// personne qu'on vient de toucher dans la liste.
+export async function parNom<
+  T extends {
+    id: string;
+    nom: string;
+    prenom: string;
+    matricule: string | null;
+  },
+>(texte: string | null | undefined, tous: () => Promise<T[]>) {
+  const saisi = texte?.trim() ?? '';
+  if (saisi.length < 2) return null;
+  const personnes = await tous();
+  const touchee = personnes.find((personne) => personne.id === saisi);
+  if (touchee) return [touchee];
+  const ids = rechercheSouple(
+    personnes.map((personne) => ({
+      id: personne.id,
+      textes: [`${personne.prenom} ${personne.nom}`, personne.matricule],
+    })),
+    saisi,
+    { max: 6 },
+  );
+  return parRessemblance(
+    personnes.filter((personne) => ids.includes(personne.id)),
+    ids,
+    ({ id }) => id,
+  );
 }
+
+export const personnesTrouvees = ({ prisma, parametre }: Contexte) =>
+  parNom(parametre, () =>
+    prisma.personne.findMany({
+      select: { id: true, nom: true, prenom: true, matricule: true },
+      orderBy: [{ nom: 'asc' }, { prenom: 'asc' }],
+    }),
+  );
 
 export const reponseSansNom: Reponse = {
   texte: 'Indiquez le nom, le prénom ou le matricule (au moins deux lettres).',
 };
 export const aucunResultat = (texte: string): Reponse => ({
-  texte: `Aucune personne ne correspond à « ${texte} ».`,
+  texte: `Personne ne porte le nom « ${texte} ». Vérifiez comment il s'écrit, ou donnez le matricule.`,
+  choix: [],
 });
 export const plusieursResultats = (
-  personnes: Array<{ nom: string; prenom: string; matricule: string | null }>,
+  personnes: Array<{
+    id: string;
+    nom: string;
+    prenom: string;
+    matricule: string | null;
+    fonction?: string;
+  }>,
 ): Reponse => ({
-  texte: `${pluriel(personnes.length, 'personne correspond', 'personnes correspondent')} : précisez le nom complet ou le matricule.`,
-  liste: liste(
-    ['Nom', 'Matricule'],
-    personnes.map((personne) => [nom(personne), personne.matricule ?? '—']),
-  ),
+  texte:
+    personnes.length < 6
+      ? 'De qui parlez-vous ?'
+      : "De qui parlez-vous ? Si la personne n'est pas ici, écrivez aussi son prénom.",
+  choix: personnes.map((personne) => ({
+    valeur: personne.id,
+    libelle: nom(personne),
+    detail:
+      personne.fonction ?? personne.matricule ?? 'Pas encore de matricule',
+  })),
 });
 
 // Les types de paiement qui font entrer de l'argent (les autres corrigent ou rendent).

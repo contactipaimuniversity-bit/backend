@@ -44,13 +44,14 @@ export class PaiementsController {
       type?: string;
       q?: string;
     },
+    @Req() request: AuthenticatedRequest,
   ) {
-    return this.remises.liste(filtres);
+    return this.remises.liste(filtres, acteurDe(request));
   }
 
   @Get('paiements/remises/compteur')
-  remisesCompteur() {
-    return this.remises.compteur();
+  remisesCompteur(@Req() request: AuthenticatedRequest) {
+    return this.remises.compteur(acteurDe(request));
   }
 
   @Post('paiements/remises')
@@ -79,8 +80,9 @@ export class PaiementsController {
     @Query('ordreDate') ordreDate?: string,
     @Query('q') q?: string,
     @Query('limit') limit?: string,
+    @Query('personneId') personneId?: string,
   ) {
-    return this.paiementsService.findAll(ordreDate, q, limit);
+    return this.paiementsService.findAll(ordreDate, q, limit, personneId);
   }
 
   @Get('paiements/non-affectes')

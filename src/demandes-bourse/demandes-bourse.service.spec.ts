@@ -44,7 +44,7 @@ describe('DemandesBourseService.create', () => {
         },
         'agent-id',
       ),
-    ).rejects.toThrow('nombre positif');
+    ).rejects.toThrow('en chiffres');
 
     expect(transaction.personne.create).not.toHaveBeenCalled();
     expect(transaction.demandeBourse.create).not.toHaveBeenCalled();

@@ -1,5 +1,7 @@
+import { PIECE_MANQUANTE } from '../common/pieces';
 import type { Prisma } from '../../generated/prisma/client';
 import { peut } from '../common/acteur';
+import { personnesCorrespondantes, rechercheSouple } from '../common/recherche';
 import { bornesLocales, jourLocal } from '../rapports/suivi-finances.rules';
 import {
   anneeScolaireCourante,
@@ -132,12 +134,12 @@ export function droitsManquants(
   const { acteur } = contexte;
   if (acteur.role === 'admin') return null;
   if (!DROITS_RECHERCHE.some((droit) => peut(acteur, droit)))
-    return 'Inscriptions';
+    return 'Étudiants';
   if (
     (recherche.fraisInscription || recherche.scolarite) &&
     !DROITS_ARGENT.some((droit) => peut(acteur, droit))
   )
-    return 'Caisse et paiements';
+    return 'Paiements';
   return null;
 }
 
@@ -190,16 +192,18 @@ export function memeLibelle(saisi: string, connu: string): boolean {
 }
 
 const MOTS_CRITERES: Record<string, (valeur: string) => string> = {
-  mode: (valeur) => (valeur === 'bourse' ? 'boursiers' : 'inscrits en direct'),
+  mode: (valeur) => (valeur === 'bourse' ? 'avec une bourse' : 'sans bourse'),
   sexe: (valeur) => (valeur === 'F' ? 'femmes' : 'hommes'),
   fraisInscription: (valeur) =>
     valeur === 'paye'
       ? "ayant payé les frais d'inscription"
       : "n'ayant pas payé les frais d'inscription",
   scolarite: (valeur) =>
-    valeur === 'a_jour' ? 'à jour de scolarité' : 'en retard de scolarité',
+    valeur === 'a_jour' ? 'qui ont payé leurs mois' : 'en retard de paiement',
   dossier: (valeur) =>
-    valeur === 'complet' ? 'au dossier complet' : 'au dossier incomplet',
+    valeur === 'complet'
+      ? 'avec toutes leurs pièces'
+      : 'avec des pièces manquantes',
   matricule: (valeur) =>
     valeur === 'avec' ? 'ayant un matricule' : 'sans matricule',
 };
@@ -275,6 +279,14 @@ export async function chercherEtudiants(
         ),
       )
       .map((filiere) => filiere.id);
+    // Mal écrite : la plus ressemblante.
+    if (!filiereIds.length)
+      filiereIds = recherche.filieres.flatMap((saisie) =>
+        rechercheSouple(
+          filieres.map(({ id, code, nom }) => ({ id, textes: [nom, code] })),
+          saisie,
+        ),
+      );
     if (!filiereIds.length)
       return {
         texte: `Aucune filière ne correspond à « ${recherche.filieres.join(', ')} ».`,
@@ -314,15 +326,11 @@ export async function chercherEtudiants(
       },
     });
   if (recherche.nom)
-    for (const morceau of recherche.nom.split(/\s+/).filter(Boolean))
-      et.push({
-        personne: {
-          OR: [
-            { nom: { contains: morceau, mode: 'insensitive' } },
-            { prenom: { contains: morceau, mode: 'insensitive' } },
-          ],
-        },
-      });
+    et.push({
+      personneId: {
+        in: await personnesCorrespondantes(prisma, recherche.nom),
+      },
+    });
   if (recherche.inscritDu || recherche.inscritAu) {
     const bornes = bornesLocales(
       recherche.inscritDu ?? '2000-01-01',
@@ -343,7 +351,7 @@ export async function chercherEtudiants(
   if (recherche.fraisInscription === 'paye') et.push(fraisPayes);
   if (recherche.fraisInscription === 'non_paye') et.push({ NOT: fraisPayes });
   const pieceAttendue: Prisma.InscriptionWhereInput = {
-    elementsDossier: { some: { statut: { in: ['ATTENDU', 'MANQUANT'] } } },
+    elementsDossier: { some: PIECE_MANQUANTE },
   };
   if (recherche.dossier === 'incomplet') et.push(pieceAttendue);
   if (recherche.dossier === 'complet') et.push({ NOT: pieceAttendue });
@@ -391,7 +399,7 @@ export async function chercherEtudiants(
     niveau: inscription.niveau,
     filiere: inscription.filiereRef?.nom ?? inscription.filiere,
     classe: inscription.classe ? nomClasse(inscription.classe) : 'Sans classe',
-    mode: inscription.viaBourse ? 'Bourse' : 'Directe',
+    mode: inscription.viaBourse ? 'Avec une bourse' : 'Sans bourse',
     sexe:
       inscription.personne.sexe === 'F'
         ? 'Femme'

@@ -76,6 +76,9 @@ export function montantRetenu(depense: {
   return Number(depense.montantFacture ?? depense.montant);
 }
 
+const DEMANDEE_PAR_SOI =
+  'Vous avez demandé cette dépense : une autre personne doit donner son accord';
+
 // Raison pour laquelle l'acteur ne peut pas statuer sur la dépense, ou null.
 export function blocageValidation(
   depense: DepenseCircuit,
@@ -83,21 +86,19 @@ export function blocageValidation(
 ): string | null {
   if (depense.statut === 'SOUMISE') {
     if (!peut(acteur, 'edit:expense-approval'))
-      return 'La validation des dépenses ne vous est pas attribuée';
-    if (depense.initiateurId === acteur.id)
-      return 'Vous ne pouvez pas valider une dépense que vous avez initiée';
+      return "Vous n'avez pas le droit d'accepter une dépense";
+    if (depense.initiateurId === acteur.id) return DEMANDEE_PAR_SOI;
     return null;
   }
   if (depense.statut === 'VALIDATION_FINALE') {
     if (!peut(acteur, 'edit:expense-final-approval'))
-      return 'La validation finale des dépenses ne vous est pas attribuée';
-    if (depense.initiateurId === acteur.id)
-      return 'Vous ne pouvez pas valider une dépense que vous avez initiée';
+      return "Vous n'avez pas le droit de donner le deuxième accord";
+    if (depense.initiateurId === acteur.id) return DEMANDEE_PAR_SOI;
     if (depense.validation1ParId === acteur.id)
-      return 'La seconde validation doit être faite par une autre personne que la première';
+      return 'Vous avez déjà donné votre accord : une autre personne doit donner le deuxième';
     return null;
   }
-  return "Cette dépense n'est pas en attente de validation";
+  return "Cette dépense n'attend pas d'accord";
 }
 
 export function blocageReception(
@@ -105,14 +106,14 @@ export function blocageReception(
   acteur: Acteur,
 ): string | null {
   if (!depense.livraisonRequise)
-    return 'Cette catégorie de dépense ne donne pas lieu à une livraison';
+    return "Il n'y a pas de livraison à noter pour cette dépense";
   if (depense.statut !== 'VALIDEE')
-    return "La réception n'est possible que sur une dépense validée";
+    return 'La livraison se note une fois la dépense acceptée';
   if (
     depense.initiateurId !== acteur.id &&
     !peut(acteur, 'edit:expense-payment')
   )
-    return "Seuls le demandeur ou le service chargé de l'exécution constatent la livraison";
+    return 'La livraison est notée par la personne qui a demandé la dépense, ou par celle qui paie';
   return null;
 }
 
@@ -121,12 +122,12 @@ export function blocageFacture(
   acteur: Acteur,
 ): string | null {
   if (!peut(acteur, 'edit:expense-payment'))
-    return "L'exécution des dépenses ne vous est pas attribuée";
+    return "Vous n'avez pas le droit de payer les dépenses";
   if (depense.livraisonRequise && depense.statut === 'VALIDEE')
-    return 'La livraison doit être constatée avant d’enregistrer la facture';
+    return "Notez d'abord la livraison, puis ajoutez la facture";
   const attendu = depense.livraisonRequise ? 'RECEPTIONNEE' : 'VALIDEE';
   if (depense.statut !== attendu)
-    return 'La facture ne peut pas être enregistrée à cette étape';
+    return "Il n'y a pas de facture à ajouter à cette étape";
   return null;
 }
 
@@ -136,16 +137,16 @@ export function blocagePaiement(
   regles: Pick<ReglesFinance, 'separationPaiement'>,
 ): string | null {
   if (!peut(acteur, 'edit:expense-payment'))
-    return "L'exécution des dépenses ne vous est pas attribuée";
+    return "Vous n'avez pas le droit de payer les dépenses";
   if (!['FACTUREE', 'PAYEE_PARTIELLEMENT'].includes(depense.statut))
-    return 'Seule une dépense facturée peut être payée';
+    return "Ajoutez d'abord la facture, puis payez";
   if (depense.initiateurId === acteur.id)
-    return 'Vous ne pouvez pas payer une dépense que vous avez initiée';
+    return 'Vous avez demandé cette dépense : une autre personne doit la payer';
   if (
     regles.separationPaiement &&
     [depense.validation1ParId, depense.validation2ParId].includes(acteur.id)
   )
-    return 'Vous ne pouvez pas payer une dépense que vous avez validée';
+    return 'Vous avez donné votre accord pour cette dépense : une autre personne doit la payer';
   return null;
 }
 
@@ -164,16 +165,41 @@ export function blocageAnnulation(
       peut(acteur, 'edit:expense-approval') ||
       peut(acteur, 'edit:expense-final-approval')
       ? null
-      : 'Seuls le demandeur ou un valideur peuvent annuler cette dépense';
+      : "Cette dépense ne peut être annulée que par la personne qui l'a demandée ou par un responsable";
   }
   if (['VALIDEE', 'RECEPTIONNEE', 'FACTUREE'].includes(depense.statut)) {
     // Un bon de commande est émis : l'annulation relève d'un valideur.
     return peut(acteur, 'edit:expense-approval') ||
       peut(acteur, 'edit:expense-final-approval')
       ? null
-      : 'Une dépense déjà validée ne peut être annulée que par un valideur';
+      : 'Une dépense acceptée ne peut être annulée que par une personne qui donne les accords';
   }
   return 'Cette dépense ne peut plus être annulée';
+}
+
+// Raison pour laquelle l'acteur ne peut pas faire l'étape suivante, ou null.
+// Sans étape à faire (demande pas envoyée, refusée, payée, annulée) : undefined.
+export function blocageEtape(
+  depense: DepenseCircuit,
+  acteur: Acteur,
+  regles: Pick<ReglesFinance, 'separationPaiement'>,
+): string | null | undefined {
+  switch (depense.statut) {
+    case 'SOUMISE':
+    case 'VALIDATION_FINALE':
+      return blocageValidation(depense, acteur);
+    case 'VALIDEE':
+      return depense.livraisonRequise
+        ? blocageReception(depense, acteur)
+        : blocageFacture(depense, acteur);
+    case 'RECEPTIONNEE':
+      return blocageFacture(depense, acteur);
+    case 'FACTUREE':
+    case 'PAYEE_PARTIELLEMENT':
+      return blocagePaiement(depense, acteur, regles);
+    default:
+      return undefined;
+  }
 }
 
 // Ce que l'acteur peut faire maintenant : l'écran n'affiche que ces actions.

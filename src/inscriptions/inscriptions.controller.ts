@@ -10,6 +10,7 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
+import { PlacementService } from '../academique/placement.service';
 import type { AuthenticatedRequest } from '../auth/authenticated-request';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { dateSaisieLocale } from '../common/saisie-locale';
@@ -23,18 +24,55 @@ import { InscriptionsService } from './inscriptions.service';
 @Controller('inscriptions')
 @UseGuards(JwtAuthGuard)
 export class InscriptionsController {
-  constructor(private readonly inscriptionsService: InscriptionsService) {}
+  constructor(
+    private readonly inscriptionsService: InscriptionsService,
+    private readonly placement: PlacementService,
+  ) {}
 
+  // Avec « classeId » (une classe, ou « auto »), l'étudiant rejoint aussitôt sa
+  // classe : « classement » dit laquelle, ou pourquoi il attend encore.
   @Post()
-  create(
+  async create(
     @Body() createDto: CreateInscriptionDto,
     @Req() request: AuthenticatedRequest,
   ) {
-    return this.inscriptionsService.create(
+    const inscription = await this.inscriptionsService.create(
       createDto,
       request.user.sub,
       dateSaisieLocale(request),
     );
+    const choix = createDto.classeId?.trim();
+    if (!choix || !inscription) return inscription;
+    const classement = await this.placement.apresInscription(
+      inscription.id,
+      choix,
+    );
+    return {
+      ...(await this.inscriptionsService.findOne(inscription.id)),
+      classement,
+    };
+  }
+
+  // Les classes d'un niveau et d'une filière, la plus indiquée en premier.
+  @Get('classes')
+  classes(
+    @Query()
+    query: {
+      anneeScolaire?: string;
+      niveau?: string;
+      filiereId?: string;
+    },
+  ) {
+    return this.placement.proposer(query);
+  }
+
+  // Met en classe les étudiants indiqués, ou tous ceux qui n'en ont pas.
+  @Post('mise-en-classe')
+  mettreEnClasse(@Body() body: { inscriptionIds?: unknown }) {
+    const ids = Array.isArray(body?.inscriptionIds)
+      ? body.inscriptionIds.filter((id): id is string => typeof id === 'string')
+      : undefined;
+    return this.placement.placer(ids);
   }
 
   @Get()
@@ -60,7 +98,11 @@ export class InscriptionsController {
     @Body() body: MotifSuppressionDto,
     @Req() request: AuthenticatedRequest,
   ) {
-    return this.inscriptionsService.remove(id, body.motif, request.user.sub);
+    const supprimer = () =>
+      this.inscriptionsService.remove(id, body.motif, request.user.sub);
+    return body.sortirDeClasse === true
+      ? this.placement.supprimer(id, supprimer)
+      : supprimer();
   }
 
   @Get(':id/elements')
@@ -86,9 +128,19 @@ export class InscriptionsController {
     );
   }
 
+  // Avec « reclasser », un étudiant déjà en classe change aussi de classe.
   @Patch(':id')
-  update(@Param('id') id: string, @Body() updateDto: UpdateInscriptionDto) {
-    return this.inscriptionsService.update(id, updateDto);
+  async update(
+    @Param('id') id: string,
+    @Body() updateDto: UpdateInscriptionDto,
+  ) {
+    const corriger = () => this.inscriptionsService.update(id, updateDto);
+    const changeDeClasse =
+      updateDto.anneeScolaire ?? updateDto.niveau ?? updateDto.filiere;
+    if (updateDto.reclasser !== true || changeDeClasse === undefined)
+      return corriger();
+    const classement = await this.placement.reclasser(id, corriger);
+    return { ...(await this.inscriptionsService.findOne(id)), classement };
   }
 
   @Get(':id')

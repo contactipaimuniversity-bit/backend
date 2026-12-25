@@ -80,13 +80,13 @@ export function regimeDe(entree: {
   const base = entree.bourse
     ? `Bourse ${entree.bourse.nom.replace(/^bourse\s+/i, '')}`
     : entree.bourseRetiree
-      ? 'Tarif normal (bourse retirée)'
-      : 'Inscription directe · tarif normal';
+      ? 'Prix ordinaire (bourse perdue)'
+      : 'Prix ordinaire';
   const details = [
     entree.reductionIndividuelle !== null
-      ? `réduction individuelle de ${entree.reductionIndividuelle} %`
+      ? `réduction de ${entree.reductionIndividuelle} %`
       : null,
-    entree.personnalise ? 'échéancier personnalisé' : null,
+    entree.personnalise ? 'mois changés à la main' : null,
   ].filter(Boolean);
   return details.length ? `${base} · ${details.join(', ')}` : base;
 }

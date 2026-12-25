@@ -60,7 +60,7 @@ describe('InscriptionsService.create', () => {
         },
         'agent-id',
       ),
-    ).rejects.toThrow('nombre positif');
+    ).rejects.toThrow('Écrivez le montant en chiffres');
 
     expect(transaction.elementRequis.findMany).toHaveBeenCalledWith({
       where: {
@@ -110,7 +110,7 @@ describe('InscriptionsService.create', () => {
         'agent-id',
       ),
     ).rejects.toThrow(
-      "Une inscription ne peut être réglée qu'en frais d'inscription",
+      "En inscrivant une personne, on encaisse seulement les frais d'inscription",
     );
     expect(transaction.personne.create).not.toHaveBeenCalled();
     expect(transaction.inscription.create).not.toHaveBeenCalled();
@@ -195,7 +195,7 @@ describe('InscriptionsService.create', () => {
         },
         'agent-id',
       ),
-    ).rejects.toThrow('niveau doit etre parmi : L1, L2');
+    ).rejects.toThrow('Choisissez un de ces niveaux : L1, L2');
     expect(transactionMock).not.toHaveBeenCalled();
   });
 });

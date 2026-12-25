@@ -56,7 +56,7 @@ const montantFr = (valeur: number) =>
 /**
  * Ce qui manque encore à une inscription pour recevoir son matricule, dit
  * pour qu'on sache quoi faire : le reste des frais d'inscription à encaisser,
- * ou une filière saisie à la main à rattacher au référentiel (le code de la
+ * ou une filière saisie à la main, inconnue de l'école (le code de la
  * filière entre dans le matricule).
  */
 export function ceQuiManqueAuMatricule(inscription: {
@@ -88,7 +88,7 @@ export function ceQuiManqueAuMatricule(inscription: {
   }
   if (!inscription.filiereId)
     manques.push(
-      `filière « ${inscription.filiere} » à rattacher au référentiel dans Académique › Structure académique › Filières`,
+      `filière « ${inscription.filiere} » à choisir dans la liste des filières de l'école (fiche de l'étudiant, « Autres actions », « Changer de filière ou de niveau »)`,
     );
   return manques;
 }

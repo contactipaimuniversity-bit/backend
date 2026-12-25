@@ -1,6 +1,13 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
-import { Prisma } from '../../generated/prisma/client';
-import { resolveEntityLabels } from '../audit/entity-labels';
+import { recettes } from '../common/recettes';
+import { Injectable } from '@nestjs/common';
+import { decrireLignes, type Fiche } from '../audit/cibles';
+import {
+  codesDonnes,
+  phraseDesCodes,
+  RUBRIQUES,
+  type Rubrique,
+} from '../audit/phrases';
+import { requiredPermissionForRequest } from '../auth/access-control';
 import { Acteur, peut } from '../common/acteur';
 import {
   assurerTousLesEcheanciers,
@@ -8,7 +15,44 @@ import {
   resteTotalScolarite,
 } from '../frais-scolarite/frais-scolarite.situation';
 import { PrismaService } from '../prisma/prisma.service';
+import { anneeDesEtudiants } from '../common/annee-etudiants';
+import {
+  DEMANDE_INCOMPLETE,
+  inscriptionIncomplete,
+  PIECE_MANQUANTE,
+} from '../common/pieces';
 import { PeriodeRapportDto } from './dto/periode-rapport.dto';
+import { bornesLocales, douzeMois, jourLocal } from './suivi-finances.rules';
+
+type Modification = { champ: string; avant: unknown; apres: unknown };
+
+// Ce que règle un paiement, avec les mots du reçu.
+const SORTES: Record<string, string> = {
+  FRAIS_DEPOT: 'Frais de dépôt',
+  FRAIS_INSCRIPTION: "Frais d'inscription",
+  ECHEANCE_BOURSE: 'Scolarité',
+  MENSUALITE: 'Scolarité',
+  FRAIS_ANNEXE: 'Autre frais',
+};
+const MOUVEMENTS: Record<string, string> = {
+  REMBOURSEMENT: "Argent rendu à l'étudiant",
+  REPORT: 'Argent payé en trop gardé pour un autre frais',
+  ANNULATION: 'Paiement annulé',
+};
+// Rien n'entre dans la caisse : l'argent change de frais, ou il en sort.
+const SANS_ENTREE = ['REPORT', 'REMBOURSEMENT'] as const;
+const faitEntrer = (type: string) =>
+  !(SANS_ENTREE as readonly string[]).includes(type);
+
+// Ce qui a été écrit ou changé ne se montre qu'à ceux qui peuvent ouvrir
+// l'écran où cela s'est fait : le salaire d'un contrat, par exemple.
+function voitLeDetail(acteur: Acteur, chemin: string | null) {
+  if (acteur.role === 'admin') return true;
+  const droits = chemin
+    ? requiredPermissionForRequest(`${chemin}/detail`, 'GET')
+    : null;
+  return Boolean(droits?.some((droit) => peut(acteur, droit)));
+}
 
 @Injectable()
 export class RapportsService {
@@ -290,32 +334,25 @@ export class RapportsService {
   }
 
   async dossiersIncomplets() {
+    const annee = await anneeDesEtudiants(this.prisma);
     const [demandes, inscriptions] = await Promise.all([
       this.prisma.demandeBourse.findMany({
-        where: {
-          elementsDossier: {
-            some: { statut: { in: ['ATTENDU', 'MANQUANT'] } },
-          },
-        },
+        where: DEMANDE_INCOMPLETE,
         include: {
           personne: true,
           elementsDossier: {
-            where: { statut: { in: ['ATTENDU', 'MANQUANT'] } },
+            where: PIECE_MANQUANTE,
             include: { elementRequis: true },
           },
         },
         orderBy: { dateDepot: 'asc' },
       }),
       this.prisma.inscription.findMany({
-        where: {
-          elementsDossier: {
-            some: { statut: { in: ['ATTENDU', 'MANQUANT'] } },
-          },
-        },
+        where: inscriptionIncomplete(annee),
         include: {
           personne: true,
           elementsDossier: {
-            where: { statut: { in: ['ATTENDU', 'MANQUANT'] } },
+            where: PIECE_MANQUANTE,
             include: { elementRequis: true },
           },
         },
@@ -442,7 +479,11 @@ export class RapportsService {
           },
         },
       }),
-      this.prisma.paiement.aggregate({ _sum: { montant: true } }),
+      // L'argent rendu à un étudiant se dit à part : il ne se retire pas d'ici.
+      this.prisma.paiement.aggregate({
+        where: { typePaiement: { not: 'REMBOURSEMENT' } },
+        _sum: { montant: true },
+      }),
       this.prisma.demandeBourse.findMany({ select: { dateDepot: true } }),
       this.prisma.inscription.findMany({ select: { dateInscription: true } }),
       this.prisma.elementDossier.findMany({
@@ -575,6 +616,7 @@ export class RapportsService {
     });
 
     return {
+      ...(await this.etudiantsDeLAnnee()),
       prospectsActifs,
       demandesEnCours,
       demandesTotal: demandesDates.length,
@@ -591,6 +633,32 @@ export class RapportsService {
         resteBourses + resteInscriptions + resteScolarite,
       ),
       tendance,
+    };
+  }
+
+  // Les étudiants de l'année en cours, sans ceux qui sont partis : le nombre
+  // que l'école annonce, et leur bourse.
+  private async etudiantsDeLAnnee() {
+    const annee = await anneeDesEtudiants(this.prisma);
+    if (!annee) return { annee, etudiants: 0, parBourse: [] };
+    const presents = await this.prisma.inscription.findMany({
+      where: { anneeScolaire: annee, statut: { not: 'ABANDONNEE' } },
+      select: {
+        personneId: true,
+        demandeBourse: { select: { typeBourse: { select: { nom: true } } } },
+      },
+    });
+    const parBourse = new Map<string, number>();
+    for (const { demandeBourse } of presents) {
+      const nom = demandeBourse?.typeBourse?.nom ?? 'Sans bourse';
+      parBourse.set(nom, (parBourse.get(nom) ?? 0) + 1);
+    }
+    return {
+      annee,
+      etudiants: new Set(presents.map((item) => item.personneId)).size,
+      parBourse: [...parBourse]
+        .map(([nom, nombre]) => ({ nom, nombre }))
+        .sort((premiere, seconde) => seconde.nombre - premiere.nombre),
     };
   }
 
@@ -629,6 +697,10 @@ export class RapportsService {
           : undefined,
       ]);
     return {
+      ...(voit('people') || voit('enrollments')
+        ? { annee: synthese.annee, etudiants: synthese.etudiants }
+        : {}),
+      ...(voit('scholarship-types') ? { parBourse: synthese.parBourse } : {}),
       ...(voit('trend') ? { tendance: synthese.tendance } : {}),
       ...(voit('prospects')
         ? { prospectsActifs: synthese.prospectsActifs }
@@ -681,10 +753,7 @@ export class RapportsService {
     finJour.setDate(finJour.getDate() + 1);
     const finSemaine = new Date(debutJour);
     finSemaine.setDate(finSemaine.getDate() + 7);
-    const manquant: Prisma.ElementDossierWhereInput = {
-      statut: { in: ['ATTENDU', 'MANQUANT'] },
-    };
-    const elementsManquants = { some: manquant };
+    const annee = await anneeDesEtudiants(this.prisma);
 
     const [prospects, entretiens, demandes, inscriptions, obligations] =
       await Promise.all([
@@ -704,28 +773,25 @@ export class RapportsService {
           orderBy: { dateEntretien: 'asc' },
         }),
         this.prisma.demandeBourse.findMany({
-          where: {
-            statut: { not: 'REFUSEE' },
-            elementsDossier: elementsManquants,
-          },
+          where: DEMANDE_INCOMPLETE,
           select: {
             id: true,
             dateDepot: true,
             personne: true,
             _count: {
-              select: { elementsDossier: { where: manquant } },
+              select: { elementsDossier: { where: PIECE_MANQUANTE } },
             },
           },
           orderBy: { dateDepot: 'asc' },
         }),
         this.prisma.inscription.findMany({
-          where: { statut: 'EN_COURS', elementsDossier: elementsManquants },
+          where: inscriptionIncomplete(annee),
           select: {
             id: true,
             dateInscription: true,
             personne: true,
             _count: {
-              select: { elementsDossier: { where: manquant } },
+              select: { elementsDossier: { where: PIECE_MANQUANTE } },
             },
           },
           orderBy: { dateInscription: 'asc' },
@@ -865,6 +931,8 @@ export class RapportsService {
       },
       incomplets: {
         total: incomplets.length,
+        demandes: demandes.length,
+        etudiants: inscriptions.length,
         items: incomplets.slice(0, LIMIT),
       },
       impayes: {
@@ -879,59 +947,135 @@ export class RapportsService {
     };
   }
 
+  // Ce qui s'est passé entre deux jours : l'argent reçu, les inscrits, les
+  // demandes et les personnes intéressées, avec les noms derrière les nombres.
   async activitePeriode(periode: PeriodeRapportDto) {
-    const debut = this.parseDate(periode.dateDebut, 'dateDebut');
-    const fin = this.parseDate(periode.dateFin, 'dateFin');
-    if (fin < debut)
-      throw new BadRequestException(
-        'La date de fin doit suivre la date de debut',
-      );
-    const finExclusive = new Date(fin);
-    finExclusive.setUTCDate(finExclusive.getUTCDate() + 1);
-    const interval = { gte: debut, lt: finExclusive };
+    const interval = bornesLocales(periode.dateDebut, periode.dateFin);
+    const personne = { select: { id: true, nom: true, prenom: true } };
+    // Douze mois pour comparer, jusqu'au dernier mois demandé.
+    const mois = douzeMois(periode.dateFin);
+    const [paiements, demandes, inscriptions, prospects, anciens] =
+      await Promise.all([
+        this.prisma.paiement.findMany({
+          where: { datePaiement: interval },
+          select: {
+            id: true,
+            datePaiement: true,
+            typePaiement: true,
+            montant: true,
+            saisiParNom: true,
+            demandeBourseId: true,
+            annulation: { select: { id: true } },
+            annulePaiement: {
+              select: { id: true, typePaiement: true, saisiParNom: true },
+            },
+            demandeBourse: { select: { personne } },
+            inscription: { select: { personne } },
+          },
+          orderBy: { datePaiement: 'asc' },
+        }),
+        this.prisma.demandeBourse.findMany({
+          where: { dateDepot: interval },
+          select: {
+            id: true,
+            dateDepot: true,
+            filiereSouhaitee: true,
+            statut: true,
+            personne,
+          },
+          orderBy: { dateDepot: 'asc' },
+        }),
+        this.prisma.inscription.findMany({
+          where: { dateInscription: interval },
+          select: {
+            id: true,
+            dateInscription: true,
+            filiere: true,
+            niveau: true,
+            statut: true,
+            personne,
+          },
+          orderBy: { dateInscription: 'asc' },
+        }),
+        this.prisma.prospect.findMany({
+          where: { personne: { is: { dateEnregistrement: interval } } },
+          select: {
+            id: true,
+            filiereSouhaitee: true,
+            statutRelance: true,
+            personne: {
+              select: { ...personne.select, dateEnregistrement: true },
+            },
+          },
+          orderBy: { personne: { dateEnregistrement: 'asc' } },
+        }),
+        this.prisma.paiement.findMany({
+          where: {
+            datePaiement: { gte: mois.debut, lt: mois.fin },
+            typePaiement: { notIn: [...SANS_ENTREE] },
+          },
+          select: { datePaiement: true, montant: true },
+        }),
+      ]);
 
-    const [paiements, demandes, inscriptions, prospects] = await Promise.all([
-      this.prisma.paiement.findMany({
-        where: { datePaiement: interval },
-        include: {
-          demandeBourse: { include: { personne: true } },
-          inscription: { include: { personne: true } },
-        },
-        orderBy: { datePaiement: 'asc' },
-      }),
-      this.prisma.demandeBourse.findMany({
-        where: { dateDepot: interval },
-        include: { personne: true },
-        orderBy: { dateDepot: 'asc' },
-      }),
-      this.prisma.inscription.findMany({
-        where: { dateInscription: interval },
-        include: { personne: true },
-        orderBy: { dateInscription: 'asc' },
-      }),
-      this.prisma.prospect.findMany({
-        where: { personne: { is: { dateEnregistrement: interval } } },
-        include: { personne: true },
-        orderBy: { personne: { dateEnregistrement: 'asc' } },
-      }),
-    ]);
+    // Même règle que « Argent entré et sorti » : un trop-perçu déplacé ne fait
+    // rien entrer, un paiement annulé se retire, l'argent rendu est une sortie.
+    const entrees = recettes(
+      paiements.filter((item) => faitEntrer(item.typePaiement)),
+    );
+    const vrais = entrees.filter((item) => !item.retrait);
+    const retraits = entrees.filter((item) => item.retrait);
+    const somme = (liste: Array<{ montant: unknown }>) =>
+      this.roundMoney(
+        liste.reduce((total, item) => total + Number(item.montant), 0),
+      );
+    const parSorte = new Map<string, { montant: number; nombre: number }>();
+    for (const item of entrees) {
+      const sorte = SORTES[item.typePaiement] ?? 'Autre frais';
+      const groupe = parSorte.get(sorte) ?? { montant: 0, nombre: 0 };
+      groupe.montant = this.roundMoney(groupe.montant + Number(item.montant));
+      if (!item.retrait) groupe.nombre += 1;
+      parSorte.set(sorte, groupe);
+    }
+    const parMois = mois.liste.map((cle) => ({
+      mois: cle,
+      montant: somme(
+        anciens.filter((item) => jourLocal(item.datePaiement).startsWith(cle)),
+      ),
+    }));
+    const premier = parMois.findIndex((item) => item.montant !== 0);
 
     return {
       periode: { dateDebut: periode.dateDebut, dateFin: periode.dateFin },
       synthese: {
-        nombrePaiements: paiements.length,
-        montantEncaisse: this.money(
-          paiements.reduce((sum, item) => sum + Number(item.montant), 0),
+        nombrePaiements: vrais.length,
+        montantEncaisse: this.money(somme(entrees)),
+        // Des paiements d'avant, annulés pendant la période : ils la font baisser.
+        annulesDAvant: retraits.length,
+        montantAnnuleDAvant: this.money(Math.abs(somme(retraits))),
+        montantRendu: this.money(
+          Math.abs(
+            somme(
+              paiements.filter((item) => item.typePaiement === 'REMBOURSEMENT'),
+            ),
+          ),
         ),
         nouvellesDemandes: demandes.length,
         nouvellesInscriptions: inscriptions.length,
         nouveauxProspects: prospects.length,
       },
+      parSorte: [...parSorte]
+        .map(([sorte, groupe]) => ({ sorte, ...groupe }))
+        .sort((premiere, seconde) => seconde.montant - premiere.montant),
+      // Les mois d'avant l'arrivée du logiciel n'apprennent rien.
+      parMois: premier < 0 ? [] : parMois.slice(premier),
       paiements: paiements.map((item) => ({
         id: item.id,
         date: item.datePaiement,
         personne: item.demandeBourse?.personne ?? item.inscription?.personne,
         type: item.typePaiement,
+        annule: Boolean(item.annulation),
+        parNom: item.saisiParNom,
         dossier: item.demandeBourseId ? 'Demande de bourse' : 'Inscription',
         montant: this.money(Number(item.montant)),
       })),
@@ -946,7 +1090,7 @@ export class RapportsService {
         id: item.id,
         date: item.dateInscription,
         personne: item.personne,
-        filiere: item.filiere,
+        filiere: `${item.filiere} ${item.niveau}`,
         statut: item.statut,
       })),
       prospects: prospects.map((item) => ({
@@ -959,20 +1103,19 @@ export class RapportsService {
     };
   }
 
-  async activiteJournee(date: string) {
-    const report = await this.activitePeriode({
-      dateDebut: date,
-      dateFin: date,
-    });
-    const debut = this.parseDate(date, 'date');
-    const finExclusive = new Date(debut);
-    finExclusive.setUTCDate(finExclusive.getUTCDate() + 1);
-    const interval = { gte: debut, lt: finExclusive };
-    const [journal, candidatures] = await Promise.all([
+  /**
+   * Tout ce qui a été fait dans la journée, une ligne par chose faite : la même
+   * action répétée sur la même fiche ne s'écrit qu'une fois.
+   */
+  async activiteJournee(date: string, acteur: Acteur) {
+    const interval = bornesLocales(date);
+    const [report, journal, candidatures] = await Promise.all([
+      this.activitePeriode({ dateDebut: date, dateFin: date }),
       this.prisma.journalActivite.findMany({
-        // Les tentatives refusées relèvent de l'audit, pas du récapitulatif.
+        // Ouvrir le logiciel n'est pas une action ; les refus relèvent de l'historique.
         where: {
           date: interval,
+          ressource: { not: 'session' },
           OR: [{ statutHttp: null }, { statutHttp: { lt: 400 } }],
         },
         orderBy: { date: 'desc' },
@@ -990,170 +1133,181 @@ export class RapportsService {
       }),
     ]);
 
-    const loggedCreations = new Set(
-      journal
-        .filter((event) => event.action.startsWith('Création ·'))
-        .flatMap((event) => (event.entiteId ? [event.entiteId] : [])),
-    );
-    type DailyActivity = {
+    type Ligne = {
       id: string;
-      date: Date | string;
+      date: Date;
       action: string;
-      detail: string;
+      nom: string | null;
+      detail: string | null;
       utilisateur: string | null;
-      categorie: string;
-      montant?: string;
-      // Détail de l'opération : valeurs modifiées, saisies ou supprimées.
-      modifications?: unknown;
-      valeurs?: unknown;
-      supprime?: unknown;
-      dossier?: { type: 'demande-bourse' | 'inscription'; id: string } | null;
+      categorie: Rubrique;
+      montant: number | null;
+      fiche: Fiche | null;
+      /** Combien de fois la même chose a été faite sur la même fiche. */
+      fois: number;
+      // Valeurs modifiées, saisies ou supprimées, pour ceux qui y ont droit.
+      modifications: Modification[];
+      valeurs: unknown;
+      supprime: unknown;
     };
-    const cibles = await resolveEntityLabels(this.prisma, journal);
-    const activities: DailyActivity[] = journal.map((event) => {
-      const donnees =
-        event.donnees && typeof event.donnees === 'object'
-          ? (event.donnees as { envoye?: unknown; supprime?: unknown })
-          : null;
-      const dossier = event.chemin?.match(
-        /^\/(demandes-bourse|inscriptions)\/([0-9a-f-]{36})/,
-      );
-      return {
-        id: event.id,
-        date: event.date,
-        action: event.action,
-        // Le nom de la personne ou du dossier concerné plutôt qu'un identifiant.
-        detail:
-          cibles.get(event) ??
-          (event.entiteId
-            ? `${event.ressource} · ${event.entiteId.slice(0, 8)}`
-            : event.ressource),
-        utilisateur: event.utilisateurNom,
-        categorie: event.ressource,
-        modifications: event.modifications ?? [],
-        valeurs: donnees?.envoye ?? null,
-        supprime: donnees?.supprime ?? null,
-        dossier:
-          dossier && event.methode !== 'DELETE'
-            ? {
-                type:
-                  dossier[1] === 'demandes-bourse'
-                    ? 'demande-bourse'
-                    : 'inscription',
-                id: dossier[2],
-              }
-            : null,
+    const lignes = new Map<string, Ligne>();
+    // Les codes d'une classe partent par petits paquets : une seule ligne, avec
+    // le nombre de personnes qui ont reçu le leur.
+    const codes = new Map<string, Set<string>>();
+    const dites = await decrireLignes(this.prisma, journal);
+    // Du plus récent au plus ancien : la première rencontrée est la dernière faite.
+    for (const evenement of journal) {
+      const { phrase, rubrique, cible, sujet } = dites.get(evenement)!;
+      const servis = codesDonnes(evenement);
+      const cle = servis.length
+        ? `${evenement.utilisateurId}|codes`
+        : `${evenement.utilisateurId}|${phrase}|${cible ? `${cible.genre}:${cible.id}` : (sujet.nom ?? '')}`;
+      const permis = voitLeDetail(acteur, evenement.chemin);
+      const modifications = permis
+        ? ((evenement.modifications ?? []) as Modification[])
+        : [];
+      const deja = lignes.get(cle);
+      if (servis.length) {
+        const tous = new Set([...(codes.get(cle) ?? []), ...servis]);
+        codes.set(cle, tous);
+        if (deja && tous.size > 1)
+          Object.assign(deja, {
+            action: phraseDesCodes([...tous]),
+            nom: null,
+            detail: null,
+            fiche: null,
+          });
+        if (deja) continue;
+      }
+      if (deja) {
+        deja.fois += 1;
+        for (const { champ, avant, apres } of modifications) {
+          const connue = deja.modifications.find(
+            (item) => item.champ === champ,
+          );
+          if (connue) connue.avant = avant;
+          else deja.modifications.push({ champ, avant, apres });
+        }
+        continue;
+      }
+      const donnees = (evenement.donnees ?? {}) as {
+        envoye?: unknown;
+        supprime?: unknown;
       };
-    });
-    // Un dossier créé puis modifié le même jour compte pour un seul élément.
-    const elements = new Map<string, Set<string>>();
-    const trackElement = (categorie: string, key: string) => {
-      if (!elements.has(categorie)) elements.set(categorie, new Set());
-      elements.get(categorie)!.add(key);
-    };
-    for (const event of journal)
-      trackElement(event.ressource, event.entiteId ?? event.id);
-    const addCreation = (event: {
-      id: string;
-      date: Date | string;
-      action: string;
-      detail: string;
-      categorie: string;
-      montant?: string;
-    }) => {
-      if (loggedCreations.has(event.id)) return;
-      trackElement(event.categorie, event.id);
-      activities.push({
-        ...event,
-        id: `${event.categorie}:${event.id}`,
-        utilisateur: null,
+      lignes.set(cle, {
+        id: evenement.id,
+        date: evenement.date,
+        action: phrase,
+        nom: sujet.nom,
+        detail: sujet.detail,
+        utilisateur: evenement.utilisateurNom,
+        categorie: rubrique,
+        montant: sujet.montant,
+        fiche: sujet.fiche,
+        fois: 1,
+        modifications: modifications.map((item) => ({ ...item })),
+        valeurs: permis ? (donnees.envoye ?? null) : null,
+        supprime: permis ? (donnees.supprime ?? null) : null,
       });
-    };
+    }
 
+    // Ce qui est entré sans passer par le journal (reprise d'anciens dossiers,
+    // paiement réparti sur plusieurs frais) apparaît quand même.
+    const connus = new Set(
+      journal.flatMap((evenement) =>
+        evenement.entiteId ? [evenement.entiteId] : [],
+      ),
+    );
+    const ajouter = (
+      ligne: Pick<Ligne, 'id' | 'date' | 'action' | 'nom' | 'categorie'> &
+        Partial<Ligne>,
+    ) => {
+      if (!connus.has(ligne.id))
+        lignes.set(`${ligne.categorie}|${ligne.id}`, {
+          detail: null,
+          utilisateur: null,
+          montant: null,
+          fiche: null,
+          fois: 1,
+          modifications: [],
+          valeurs: null,
+          supprime: null,
+          ...ligne,
+        });
+    };
+    const nomDe = (personne?: { nom: string; prenom: string } | null) =>
+      personne ? `${personne.prenom} ${personne.nom}` : null;
+    const ficheDe = (personne?: { id: string } | null): Fiche | null =>
+      personne ? { genre: 'personne', id: personne.id } : null;
     for (const item of report.paiements)
-      addCreation({
+      ajouter({
         id: item.id,
         date: item.date,
-        action:
-          item.type === 'REMBOURSEMENT'
-            ? 'Remboursement'
-            : item.type === 'ANNULATION'
-              ? 'Paiement annulé'
-              : item.type === 'REPORT'
-                ? 'Report de trop-perçu'
-                : 'Paiement enregistré',
-        detail:
-          `${item.personne?.prenom ?? ''} ${item.personne?.nom ?? ''} · ${item.dossier} · ${item.type}`.trim(),
-        categorie: 'paiement',
-        montant: item.montant,
+        action: MOUVEMENTS[item.type] ?? 'Paiement encaissé',
+        nom: nomDe(item.personne),
+        detail: SORTES[item.type] ?? null,
+        utilisateur: item.parNom,
+        categorie: 'Paiements',
+        montant: Math.abs(Number(item.montant)),
+        fiche: ficheDe(item.personne),
       });
     for (const item of report.demandes)
-      addCreation({
+      ajouter({
         id: item.id,
         date: item.date,
-        action: 'Demande de bourse créée',
-        detail: `${item.personne.prenom} ${item.personne.nom} · ${item.filiere}`,
-        categorie: 'demande de bourse',
+        action: 'Demande de bourse enregistrée',
+        nom: nomDe(item.personne),
+        detail: item.filiere,
+        categorie: 'Candidats',
+        fiche: ficheDe(item.personne),
       });
     for (const item of report.inscriptions)
-      addCreation({
+      ajouter({
         id: item.id,
         date: item.date,
-        action: 'Inscription créée',
-        detail: `${item.personne.prenom} ${item.personne.nom} · ${item.filiere}`,
-        categorie: 'inscription',
+        action: 'Étudiant inscrit',
+        nom: nomDe(item.personne),
+        detail: item.filiere,
+        categorie: 'Étudiants',
+        fiche: ficheDe(item.personne),
       });
     for (const item of report.prospects)
-      addCreation({
+      ajouter({
         id: item.id,
         date: item.date,
-        action: 'Prospect créé',
-        detail: `${item.personne.prenom} ${item.personne.nom}${item.filiere ? ` · ${item.filiere}` : ''}`,
-        categorie: 'prospect',
+        action: 'Personne intéressée ajoutée',
+        nom: nomDe(item.personne),
+        detail: item.filiere,
+        categorie: 'Candidats',
+        fiche: ficheDe(item.personne),
       });
     for (const item of candidatures)
-      addCreation({
+      ajouter({
         id: item.id,
         date: item.dateDepot,
-        action: 'Candidature de recrutement déposée',
-        detail: `${item.prenom} ${item.nom} · ${item.fonction}`,
-        categorie: 'dossier de recrutement',
+        action: 'Candidature à un poste enregistrée',
+        nom: nomDe(item),
+        detail: item.fonction,
+        categorie: 'Personnel',
       });
 
-    activities.sort(
-      (first, second) =>
-        new Date(second.date).getTime() - new Date(first.date).getTime(),
-    );
-    const parCategorie = activities.reduce<Record<string, number>>(
-      (counts, activity) => {
-        counts[activity.categorie] = (counts[activity.categorie] ?? 0) + 1;
-        return counts;
-      },
-      {},
+    const activites = [...lignes.values()].sort(
+      (premiere, seconde) => seconde.date.getTime() - premiere.date.getTime(),
     );
     return {
       date,
-      total: activities.length,
-      parCategorie,
-      elementsParCategorie: Object.fromEntries(
-        [...elements].map(([categorie, keys]) => [categorie, keys.size]),
-      ),
-      activites: activities,
+      total: activites.length,
+      // Le jour en une phrase : l'argent reçu, les nouveaux étudiants.
+      chiffres: report.synthese,
+      // Dans l'ordre du menu, sans les sujets où rien ne s'est passé.
+      parCategorie: Object.fromEntries(
+        RUBRIQUES.map((rubrique) => [
+          rubrique,
+          activites.filter((item) => item.categorie === rubrique).length,
+        ]).filter(([, nombre]) => nombre),
+      ) as Record<string, number>,
+      activites,
     };
-  }
-
-  private parseDate(value: string | undefined, field: string): Date {
-    if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-      throw new BadRequestException(`${field} doit etre au format AAAA-MM-JJ`);
-    }
-    const parsed = new Date(`${value}T00:00:00.000Z`);
-    if (
-      Number.isNaN(parsed.getTime()) ||
-      parsed.toISOString().slice(0, 10) !== value
-    ) {
-      throw new BadRequestException(`${field} est invalide`);
-    }
-    return parsed;
   }
 
   private roundMoney(value: number): number {

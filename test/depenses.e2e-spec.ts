@@ -208,6 +208,10 @@ suite('Circuit de dépense (e2e)', () => {
       montant: '600000',
     });
     expect(created.body.numero).toMatch(/^DA-\d{4}-0001$/);
+    // L'écran sait d'avance ce qui manque pour envoyer la demande.
+    expect(
+      created.body.manques.map((manque: Body) => manque.quoi as string),
+    ).toEqual(['DEVIS', 'LETTRE']);
 
     const refus = await api('demandeur')
       .post(`/depenses/${depenseId}/soumettre`)
@@ -236,6 +240,9 @@ suite('Circuit de dépense (e2e)', () => {
       .post(`/depenses/${depenseId}/soumettre`)
       .expect(201);
     expect(soumise.body).toMatchObject({ statut: 'SOUMISE', niveauxRequis: 2 });
+    // La demande dit qui peut donner son accord, jamais son auteur.
+    expect(soumise.body.manques).toEqual([]);
+    expect(soumise.body.attend).toEqual(['chefService', 'valideur1']);
 
     // Une demande soumise est figée.
     await api('demandeur')
@@ -251,6 +258,7 @@ suite('Circuit de dépense (e2e)', () => {
       .post(`/depenses/${depenseId}/valider`)
       .expect(201);
     expect(premiere.body.statut).toBe('VALIDATION_FINALE');
+    expect(premiere.body.attend).toEqual(['valideur2']);
     expect(premiere.body.numeroBonCommande).toBeNull();
 
     const meme = await api('valideur1')
@@ -265,6 +273,26 @@ suite('Circuit de dépense (e2e)', () => {
     expect(finale.body.numeroBonCommande).toMatch(/^BC-\d{4}-0001$/);
   });
 
+  it('liste plusieurs états à la fois, et à chacun ce qui le concerne', async () => {
+    const liste = await api('comptable')
+      .get('/depenses?vue=toutes&statut=SOUMISE,VALIDEE')
+      .expect(200);
+    expect(liste.body.data.map((item: Body) => item.id as string)).toEqual([
+      depenseId,
+    ]);
+    const vide = await api('comptable').get(
+      '/depenses?vue=toutes&statut=PAYEE,REJETEE',
+    );
+    expect(vide.body.data).toHaveLength(0);
+    // La personne qui a demandé suit la sienne ; une autre n'en voit rien.
+    const sienne = await api('demandeur').get('/depenses/a-executer');
+    expect(sienne.body.map((item: Body) => item.id as string)).toEqual([
+      depenseId,
+    ]);
+    const autre = await api('autreDemandeur').get('/depenses/a-executer');
+    expect(autre.body).toEqual([]);
+  });
+
   it('bloque une demande qui dépasse le budget restant', async () => {
     // 1 000 000 de budget, 600 000 engagés : 500 000 de plus ne passent pas.
     const seconde = await api('autreDemandeur')
@@ -277,10 +305,17 @@ suite('Circuit de dépense (e2e)', () => {
     await api('autreDemandeur')
       .upload(`/depenses/${id}/pieces`, { type: 'DEVIS' })
       .expect(201);
+    const avant = await api('autreDemandeur').get(`/depenses/${id}`);
+    expect(avant.body.manques).toMatchObject([
+      { quoi: 'BUDGET', budget: { disponible: '400000.00' } },
+    ]);
+    const budget = await api('autreDemandeur').get('/finances/budget');
+    expect(budget.body.bloquant).toBe(true);
+    expect(budget.body.gestionnaires.length).toBeGreaterThan(0);
     const refus = await api('autreDemandeur')
       .post(`/depenses/${id}/soumettre`)
       .expect(400);
-    expect(refus.body.message).toMatch(/Budget insuffisant/);
+    expect(refus.body.message).toMatch(/Il ne reste que/);
 
     // Sous le seuil et dans le budget : une seule validation, puis rejet motivé.
     await api('autreDemandeur')
@@ -379,7 +414,7 @@ suite('Circuit de dépense (e2e)', () => {
     const juge = await api('valideur1')
       .upload(`${path}/decaissements`, paiement('100000'), false)
       .expect(403);
-    expect(juge.body.message).toMatch(/validée/);
+    expect(juge.body.message).toMatch(/donné votre accord/);
     // Un virement sans référence est refusé.
     await api('comptable')
       .upload(`${path}/decaissements`, paiement('100000', 'VIREMENT'), false)
@@ -458,5 +493,24 @@ suite('Circuit de dépense (e2e)', () => {
     // ... mais bien dans celui d'un autre valideur.
     const autre = await api('valideur1').get('/depenses/compteurs');
     expect(autre.body.aValider).toBe(1);
+  });
+
+  it("ouvre l'année suivante avec les montants prévus cette année", async () => {
+    const cetteAnnee = await api('gestionnaire').get('/finances/budget');
+    const fin = new Date(cetteAnnee.body.exercice.dateFin as string);
+    const annee = fin.getUTCFullYear() + 2;
+    const cree = await api('gestionnaire')
+      .post('/finances/exercices', {
+        libelle: `${annee}`,
+        dateDebut: `${annee}-01-01`,
+        dateFin: `${annee}-12-31`,
+        reprendre: true,
+      })
+      .expect(201);
+    const suivant = await api('gestionnaire').get(
+      `/finances/budget?exerciceId=${cree.body.id}`,
+    );
+    expect(suivant.body.totaux.budget).toBe(cetteAnnee.body.totaux.budget);
+    expect(suivant.body.totaux.paye).toBe('0.00');
   });
 });

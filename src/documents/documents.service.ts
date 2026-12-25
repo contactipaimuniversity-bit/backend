@@ -43,7 +43,7 @@ export class DocumentsService {
     );
     if (!autorise)
       throw new ForbiddenException(
-        'Les pièces de ce dossier ne vous sont pas accessibles',
+        "Vous n'avez pas le droit de voir ces pièces",
       );
   }
 
@@ -56,7 +56,7 @@ export class DocumentsService {
           : cible === 'INSCRIPTION'
             ? await this.prisma.inscription.count({ where: { id } })
             : await this.prisma.personne.count({ where: { id } });
-    if (!existe) throw new NotFoundException('Dossier introuvable');
+    if (!existe) throw new NotFoundException("Cette fiche n'existe plus");
   }
 
   async lister(rawCible: string, id: string, acteur: Acteur) {
@@ -101,7 +101,7 @@ export class DocumentsService {
             : null;
       if (!element || attendu !== id)
         throw new BadRequestException(
-          'Cette pièce ne fait pas partie de ce dossier',
+          "Cette pièce est celle d'une autre fiche",
         );
     }
     const heberge = await this.cloudinary.envoyer(
@@ -127,7 +127,7 @@ export class DocumentsService {
     const document = await this.prisma.documentArchive.findUnique({
       where: { id: documentId },
     });
-    if (!document) throw new NotFoundException('Pièce introuvable');
+    if (!document) throw new NotFoundException("Cette pièce n'existe plus");
     const cible = document.cibleType as Cible;
     this.exigerAcces(cible, acteur, 'edit');
     texteRequis(body.motif, 'Le motif du retrait', 5, 300);

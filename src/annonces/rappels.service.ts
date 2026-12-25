@@ -31,9 +31,9 @@ const ENCAISSEMENTS = [
 ] as const;
 const NATURES: Record<string, string> = {
   MENSUALITE: 'Scolarité',
-  FRAIS_ANNEXE: 'Frais annexe',
+  FRAIS_ANNEXE: 'Autre frais',
   FRAIS_INSCRIPTION: "Frais d'inscription",
-  ECHEANCE_BOURSE: 'Échéance de bourse',
+  ECHEANCE_BOURSE: 'Scolarité',
   FRAIS_DEPOT: 'Frais de dépôt',
 };
 // Les traces de rappels envoyés ne servent plus après quelques semaines.
@@ -165,8 +165,8 @@ export class RappelsService implements OnModuleInit, OnModuleDestroy {
             reste === null
               ? null
               : reste > 0
-                ? `Reste à payer : ${montant(reste)}`
-                : 'Tout est réglé pour cette année.',
+                ? `Il reste ${montant(reste)} pour l'année`
+                : 'Tout est payé pour cette année.',
           ]
             .filter(Boolean)
             .join(' · '),
@@ -386,7 +386,7 @@ export class RappelsService implements OnModuleInit, OnModuleDestroy {
               : `avant le ${new Intl.DateTimeFormat('fr-FR', { timeZone: this.fuseau, day: 'numeric', month: 'long' }).format(ligne.dateLimite)}`;
         await this.push.envoyer(appareils, {
           title: `Paiement à venir · ${ligne.libelle}`,
-          body: `${montant(ligne.reste)} à régler ${quand}.`,
+          body: `${montant(ligne.reste)} à payer ${quand}.`,
           url: '/etudiant/paiements',
           tag: `paiement-${ligne.id}`,
         });

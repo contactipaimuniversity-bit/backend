@@ -5,6 +5,7 @@ import {
   Header,
   Param,
   Post,
+  Query,
   Req,
   StreamableFile,
   UseGuards,
@@ -31,8 +32,9 @@ export class EnseignantController {
   liste(
     @Param('creneauId') creneauId: string,
     @Req() request: AuthenticatedRequest,
+    @Query('date') date?: string,
   ) {
-    return this.enseignant.liste(creneauId, acteurDe(request));
+    return this.enseignant.liste(creneauId, acteurDe(request), date);
   }
 
   @Get('photos/:personneId')

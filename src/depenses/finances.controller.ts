@@ -20,7 +20,7 @@ export class FinancesController {
 
   @Get('parametres')
   parametres() {
-    return this.financesService.parametres();
+    return this.financesService.parametresEtPersonnes();
   }
 
   @Patch('parametres')

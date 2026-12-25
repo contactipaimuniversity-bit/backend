@@ -1,28 +1,9 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import { rechercheNotee, ressemblance } from '../common/recherche';
+import type { Prisma } from '../../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { NOMS_DOCUMENT, TYPES_DOCUMENT, type TypeDocument } from './documents';
 
-export const TYPES_DOCUMENT = [
-  'RECU_PAIEMENT',
-  'RECU_REMBOURSEMENT',
-  'CERTIFICAT_BOURSE',
-  'CERTIFICAT_INSCRIPTION',
-  'BON_COMMANDE',
-  'RAPPORT_ACTIVITE',
-  'LISTE_BOURSIERS',
-  'LISTE_DEMANDES_BOURSE',
-  'LISTE_INSCRITS',
-  'ACCES_ETUDIANT',
-  'BULLETIN_NOTES',
-  'PV_DELIBERATION',
-  'BULLETIN_PAIE',
-  'CARTE_ETUDIANT',
-  'CARTE_EMPLOYE',
-  'RELEVE_NOTES',
-  'FICHE_ANONYMAT',
-  'CERTIFICAT_SCOLARITE',
-  'ATTESTATION_REUSSITE',
-  'DIPLOME',
-] as const;
 const MODES = ['IMPRESSION', 'PDF', 'EXCEL', 'WORD'] as const;
 const DOSSIERS = ['demande-bourse', 'inscription', 'depense'] as const;
 // Une impression faite hors ligne est déclarée au retour de la connexion.
@@ -86,6 +67,41 @@ export class ImpressionsService {
     });
   }
 
+  // Le nom, le numéro, le collègue ou le document, même mal écrits, parmi les
+  // 5 000 derniers.
+  private async trouver(q: string, where: Prisma.ImpressionWhereInput) {
+    const lignes = await this.prisma.impression.findMany({
+      where,
+      select: {
+        id: true,
+        typeDocument: true,
+        libelle: true,
+        reference: true,
+        utilisateurNom: true,
+      },
+      orderBy: { date: 'desc' },
+      take: 5000,
+    });
+    const { niveau, ids } = rechercheNotee(
+      lignes.map((ligne) => ({
+        id: ligne.id,
+        textes: [
+          ligne.libelle,
+          ligne.reference,
+          NOMS_DOCUMENT[ligne.typeDocument as TypeDocument],
+          ligne.utilisateurNom,
+        ],
+      })),
+      q,
+      { max: 2000 },
+    );
+    // « Reçu » est le nom d'un document : s'il n'y en a pas eu, rien d'autre ne le remplace.
+    const document = Object.values(NOMS_DOCUMENT).some(
+      (nom) => ressemblance(q, nom) >= 3,
+    );
+    return document && niveau < 3 ? [] : ids;
+  }
+
   async findAll(query: {
     q?: string;
     typeDocument?: string;
@@ -103,7 +119,7 @@ export class ImpressionsService {
     const typeDocument = TYPES_DOCUMENT.find(
       (item) => item === query.typeDocument,
     );
-    const where = {
+    const periode = {
       ...(typeDocument ? { typeDocument } : {}),
       ...(query.utilisateurId ? { utilisateurId: query.utilisateurId } : {}),
       ...(!Number.isNaN(debut.getTime()) || !Number.isNaN(fin.getTime())
@@ -114,16 +130,8 @@ export class ImpressionsService {
             },
           }
         : {}),
-      ...(q
-        ? {
-            OR: [
-              { libelle: { contains: q, mode: 'insensitive' as const } },
-              { reference: { contains: q, mode: 'insensitive' as const } },
-              { utilisateurNom: { contains: q, mode: 'insensitive' as const } },
-            ],
-          }
-        : {}),
     };
+    const where = q ? { id: { in: await this.trouver(q, periode) } } : periode;
     const [total, data, auteurs] = await Promise.all([
       this.prisma.impression.count({ where }),
       this.prisma.impression.findMany({

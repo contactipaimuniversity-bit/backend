@@ -14,6 +14,7 @@ import { CreateEcheanceDto } from './dto/create-echeance.dto';
 import { CreateTypeBourseDto } from './dto/create-type-bourse.dto';
 import { UpdateTypeBourseDto } from './dto/update-type-bourse.dto';
 import { isUniqueConstraintViolation } from '../common/prisma-errors';
+import { aRemplir, dateFausse, nomDuChamp } from '../common/champs';
 
 @Injectable()
 export class TypesBourseService {
@@ -78,7 +79,7 @@ export class TypesBourseService {
     }
 
     if (Object.keys(data).length === 0) {
-      throw new BadRequestException('Aucune information a modifier');
+      throw new BadRequestException("Rien n'a changé");
     }
 
     const type = await this.prisma.typeBourse.update({
@@ -104,7 +105,7 @@ export class TypesBourseService {
         },
       });
       if (!type) {
-        throw new NotFoundException('Type de bourse introuvable');
+        throw new NotFoundException("Cette bourse n'existe plus");
       }
 
       const echeanceIds = type.echeances.map((echeance) => echeance.id);
@@ -115,7 +116,7 @@ export class TypesBourseService {
         : 0;
       if (type.demandesBourse.length > 0 || paiementCount > 0) {
         throw new ConflictException(
-          'Ce type de bourse est déjà lié à des demandes ou paiements et ne peut pas être mis à la corbeille. Attribuez d’abord un autre type aux demandes concernées.',
+          'Cette bourse sert déjà à des demandes ou à des paiements : elle ne peut pas être supprimée.',
         );
       }
 
@@ -146,7 +147,7 @@ export class TypesBourseService {
     });
 
     if (!type) {
-      throw new NotFoundException('Type de bourse introuvable');
+      throw new NotFoundException("Cette bourse n'existe plus");
     }
 
     return this.withScheduleMetadata(type);
@@ -159,7 +160,7 @@ export class TypesBourseService {
     });
 
     if (!type) {
-      throw new NotFoundException('Type de bourse introuvable');
+      throw new NotFoundException("Cette bourse n'existe plus");
     }
 
     const libelle = this.requiredString(createDto.libelle, 'libelle');
@@ -189,9 +190,7 @@ export class TypesBourseService {
       return echeance;
     } catch (error) {
       if (isUniqueConstraintViolation(error)) {
-        throw new ConflictException(
-          `L'ordre ${ordre} est deja utilise pour ce type de bourse`,
-        );
+        throw new ConflictException('Ce mois est déjà écrit pour cette bourse');
       }
       throw error;
     }
@@ -206,7 +205,7 @@ export class TypesBourseService {
     }
     const date = new Date(value);
     if (Number.isNaN(date.getTime())) {
-      throw new BadRequestException(`${field} doit etre une date valide`);
+      throw dateFausse(field);
     }
     return date;
   }
@@ -216,7 +215,7 @@ export class TypesBourseService {
       select: { id: true },
     });
     if (!type) {
-      throw new NotFoundException('Type de bourse introuvable');
+      throw new NotFoundException("Cette bourse n'existe plus");
     }
   }
 
@@ -230,7 +229,7 @@ export class TypesBourseService {
     });
 
     if (existing) {
-      throw new ConflictException('Ce nom de type de bourse existe deja');
+      throw new ConflictException('Une bourse porte déjà ce nom');
     }
   }
 
@@ -246,14 +245,14 @@ export class TypesBourseService {
   private requiredString(value: string | undefined, field: string): string {
     const normalized = value?.trim();
     if (!normalized) {
-      throw new BadRequestException(`${field} est obligatoire`);
+      throw aRemplir(field);
     }
     return normalized;
   }
 
   private positiveInteger(value: number | undefined, field: string): number {
     if (value === undefined || !Number.isInteger(value) || value < 1) {
-      throw new BadRequestException(`${field} doit etre un entier positif`);
+      throw aRemplir(field);
     }
     return value;
   }
@@ -264,7 +263,7 @@ export class TypesBourseService {
   ): string {
     const decimal = this.decimal(value, field, false);
     if (decimal === null) {
-      throw new BadRequestException(`${field} est obligatoire`);
+      throw aRemplir(field);
     }
     return decimal;
   }
@@ -278,23 +277,23 @@ export class TypesBourseService {
       if (nullable) {
         return null;
       }
-      throw new BadRequestException(`${field} est obligatoire`);
+      throw aRemplir(field);
     }
 
     const parsed = Number(value);
     if (!Number.isFinite(parsed) || parsed < 0) {
-      throw new BadRequestException(`${field} doit etre un montant positif`);
+      throw new BadRequestException(
+        `Écrivez un nombre, 0 ou plus : ${nomDuChamp(field)}`,
+      );
     }
 
     if (field === 'tauxReduction' && parsed > 100) {
-      throw new BadRequestException(
-        'tauxReduction doit etre compris entre 0 et 100',
-      );
+      throw new BadRequestException('La réduction doit être entre 0 et 100');
     }
 
     if (!/^\d+(\.\d{1,2})?$/.test(String(value))) {
       throw new BadRequestException(
-        `${field} doit avoir au maximum 2 decimales`,
+        `Deux chiffres au plus après la virgule : ${nomDuChamp(field)}`,
       );
     }
 

@@ -15,6 +15,6 @@ export async function refuserSuppressionScolarite(
   });
   if (total > 0)
     throw new ConflictException(
-      "Suppression impossible : l'étudiant est affecté à une classe et a un parcours académique. Marquez plutôt l'inscription « abandonnée ».",
+      "Suppression impossible : il y a déjà des notes ou des absences pour cette inscription. Pour un départ, choisissez « Départ de l'école » dans la fiche.",
     );
 }

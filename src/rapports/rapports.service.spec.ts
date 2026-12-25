@@ -1,6 +1,14 @@
 import { PrismaService } from '../prisma/prisma.service';
 import { RapportsService } from './rapports.service';
 
+jest.mock('../prisma/prisma.service', () => ({
+  PrismaService: class PrismaService {},
+}));
+// Les échéanciers se calculent ailleurs : ici, ils sont déjà en place.
+jest.mock('../frais-scolarite/frais-scolarite.situation', () => ({
+  assurerTousLesEcheanciers: jest.fn(() => Promise.resolve()),
+}));
+
 describe('suivi du recouvrement', () => {
   const personne = {
     nom: 'Koffi',
@@ -48,6 +56,7 @@ describe('suivi du recouvrement', () => {
       },
     ],
     paiements: [{ montant: '10.00', typePaiement: 'FRAIS_INSCRIPTION' }],
+    lignesScolarite: [],
   };
 
   let service: RapportsService;

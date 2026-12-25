@@ -5,17 +5,21 @@ import {
   JournalNavigation,
   Prisma,
 } from '../../generated/prisma/client';
+import { rechercheNotee } from '../common/recherche';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateInteractionsDto } from './dto/create-interactions.dto';
 import { CreateNavigationDto } from './dto/create-navigation.dto';
-import { resolveEntityLabels } from './entity-labels';
+import { decrireLignes } from './cibles';
+import { ACCES_REFUSE, decrire, filtreRubrique } from './phrases';
 import { SearchAuditDto } from './dto/search-audit.dto';
-import { parseAuditDay } from './audit.utils';
+import { bornesLocales } from '../rapports/suivi-finances.rules';
 
 const MAX_PAGE_DURATION_MS = 12 * 60 * 60 * 1000;
 const MAX_INTERACTIONS_PER_BATCH = 100;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const ONLINE_WINDOW_MS = 2 * 60 * 1000;
+// De quoi dire ce qu'une personne fait le plus souvent, sans tout relire.
+const MAX_ACTIONS_DU_PROFIL = 3000;
 
 @Injectable()
 export class AuditService {
@@ -354,7 +358,9 @@ export class AuditService {
     const range = this.dateRange(search) ?? {};
     const avant = search.avant ? new Date(search.avant) : null;
     if (avant && Number.isNaN(avant.getTime())) {
-      throw new BadRequestException('Le curseur du flux est invalide');
+      throw new BadRequestException(
+        "La suite n'a pas pu s'afficher : actualisez la page",
+      );
     }
     const date: Prisma.DateTimeFilter = avant
       ? { ...range, lt: range.lt && range.lt < avant ? range.lt : avant }
@@ -366,35 +372,17 @@ export class AuditService {
     const actionWhere: Prisma.JournalActiviteWhereInput = { utilisateurId };
     if (hasDate) actionWhere.date = date;
     if (search.ressource) actionWhere.ressource = search.ressource;
+    else if (search.sansConnexions && !search.rubrique)
+      actionWhere.ressource = { not: 'session' };
     if (search.methode) actionWhere.methode = search.methode.toUpperCase();
+    const rubrique = search.rubrique ? filtreRubrique(search.rubrique) : null;
+    if (search.rubrique && !rubrique)
+      throw new BadRequestException("Ce sujet n'existe pas");
     if (wants('echec') && !wants('action'))
       actionWhere.statutHttp = { gte: 400 };
     if (wants('action') && !wants('echec') && requested.length > 0)
       actionWhere.OR = [{ statutHttp: null }, { statutHttp: { lt: 400 } }];
-    if (query) {
-      // Recherche approfondie : aussi dans les valeurs saisies et modifiées.
-      const pattern = `%${query.replace(/[\\%_]/g, '\\$&')}%`;
-      const deep = await this.prisma.$queryRaw<Array<{ id: string }>>`
-        SELECT "id" FROM "journal_activite"
-        WHERE "donnees"::text ILIKE ${pattern} OR "modifications"::text ILIKE ${pattern}
-        ORDER BY "date" DESC
-        LIMIT 500`;
-      actionWhere.AND = [
-        {
-          OR: [
-            { utilisateurNom: { contains: query, mode: 'insensitive' } },
-            { action: { contains: query, mode: 'insensitive' } },
-            { ressource: { contains: query, mode: 'insensitive' } },
-            { chemin: { contains: query, mode: 'insensitive' } },
-            { erreur: { contains: query, mode: 'insensitive' } },
-            { navigateur: { contains: query, mode: 'insensitive' } },
-            { entiteId: { contains: query } },
-            { ip: { contains: query } },
-            { id: { in: deep.map((row) => row.id) } },
-          ],
-        },
-      ];
-    }
+    if (rubrique) actionWhere.AND = [rubrique];
     const navigationWhere: Prisma.JournalNavigationWhereInput = {
       utilisateurId,
     };
@@ -420,16 +408,23 @@ export class AuditService {
       ];
     }
     // Un filtre propre aux actions (donnée, type d'action) exclut navigation et clics.
-    const actionOnly = Boolean(search.ressource || search.methode);
+    const actionOnly = Boolean(
+      search.ressource || search.methode || search.rubrique,
+    );
     const pageOnly = Boolean(search.page_);
 
+    const recherche =
+      query && (wants('action') || wants('echec')) && !pageOnly
+        ? await this.actionsTrouvees(actionWhere, query, limit)
+        : null;
     const [actions, visites, clics] = await Promise.all([
       (wants('action') || wants('echec')) && !pageOnly
-        ? this.prisma.journalActivite.findMany({
+        ? (recherche?.actions ??
+          this.prisma.journalActivite.findMany({
             where: actionWhere,
             orderBy: [{ date: 'desc' }, { id: 'desc' }],
             take: limit,
-          })
+          }))
         : Promise.resolve<JournalActivite[]>([]),
       wants('navigation') && !actionOnly
         ? this.prisma.journalNavigation.findMany({
@@ -446,17 +441,31 @@ export class AuditService {
           })
         : Promise.resolve<JournalInteraction[]>([]),
     ]);
-    const cibles = await resolveEntityLabels(this.prisma, actions);
+    const dites = await decrireLignes(this.prisma, actions);
 
     const merged = [
-      ...actions.map((event) => ({
-        genre:
-          (event.statutHttp ?? 200) >= 400
-            ? ('echec' as const)
-            : ('action' as const),
-        ...event,
-        cible: cibles.get(event) ?? null,
-      })),
+      ...actions.map((event) => {
+        const { phrase, rubrique: sujet, sujet: vise } = dites.get(event)!;
+        return {
+          genre:
+            (event.statutHttp ?? 200) >= 400
+              ? ('echec' as const)
+              : ('action' as const),
+          ...event,
+          // La phrase du menu, et de qui ou de quoi elle parle.
+          action: phrase,
+          rubrique: sujet,
+          cible:
+            [vise.nom, vise.detail].filter(Boolean).join(' · ') ||
+            (event.action === ACCES_REFUSE ? sujet : null),
+          erreur:
+            event.action === ACCES_REFUSE
+              ? "Son poste n'a pas ce droit."
+              : event.erreur,
+          montant: vise.montant,
+          fiche: vise.fiche,
+        };
+      }),
       ...visites.map((visit) => ({
         genre: 'navigation' as const,
         ...visit,
@@ -470,10 +479,70 @@ export class AuditService {
       data: merged,
       // Curseur de la page suivante : tout ce qui est strictement plus ancien.
       suivant:
-        merged.length === limit
-          ? merged[merged.length - 1].date.toISOString()
-          : null,
+        (merged.length === limit
+          ? merged[merged.length - 1].date
+          : recherche?.suite
+        )?.toISOString() ?? null,
     };
+  }
+
+  // Chercher, c'est regarder ce que l'écran montre : de qui on parle, ce qui a
+  // été fait, par quel collègue, pour combien, ou une valeur saisie. On garde
+  // ce qui ressemble le plus, du plus récent au plus ancien.
+  private async actionsTrouvees(
+    where: Prisma.JournalActiviteWhereInput,
+    requete: string,
+    limit: number,
+  ) {
+    const LOT = 500;
+    const exact = requete.toLowerCase();
+    let niveau = 0;
+    let actions: JournalActivite[] = [];
+    for (let vues = 0; ; vues += LOT) {
+      const lot = await this.prisma.journalActivite.findMany({
+        where,
+        orderBy: [{ date: 'desc' }, { id: 'desc' }],
+        skip: vues,
+        take: LOT,
+      });
+      const dites = await decrireLignes(this.prisma, lot);
+      const ici = rechercheNotee(
+        lot.map((ligne) => {
+          const { phrase, rubrique, sujet } = dites.get(ligne)!;
+          return {
+            id: ligne.id,
+            textes: [
+              sujet.nom,
+              sujet.detail,
+              phrase,
+              ligne.utilisateurNom,
+              rubrique,
+              sujet.montant ? String(sujet.montant) : null,
+              ligne.erreur,
+            ],
+          };
+        }),
+        requete,
+      );
+      const saisies = lot.filter((ligne) =>
+        JSON.stringify([ligne.donnees, ligne.modifications])
+          .toLowerCase()
+          .includes(exact),
+      );
+      const atteint = saisies.length ? 4 : ici.niveau;
+      if (atteint > niveau) {
+        niveau = atteint;
+        actions = [];
+      }
+      if (atteint && atteint === niveau) {
+        const ids = new Set(saisies.map((ligne) => ligne.id));
+        if (ici.niveau === atteint) for (const id of ici.ids) ids.add(id);
+        actions.push(...lot.filter((ligne) => ids.has(ligne.id)));
+      }
+      if (lot.length < LOT) return { actions, suite: null };
+      if ((niveau === 4 && actions.length >= limit) || vues >= 4 * LOT)
+        return { actions, suite: lot[lot.length - 1].date };
+    }
   }
 
   // Volume d'activité dans le temps, par heure (périodes courtes) ou par jour.
@@ -558,7 +627,8 @@ export class AuditService {
       parcours,
       clicsParElement,
       clicsParPage,
-      actionsParType,
+      faites,
+      nombreActions,
       echecs,
       appareils,
     ] = await Promise.all([
@@ -596,13 +666,20 @@ export class AuditService {
         where: clickWhere,
         _count: { _all: true },
       }),
-      this.prisma.journalActivite.groupBy({
-        by: ['action'],
+      this.prisma.journalActivite.findMany({
         where: actionWhere,
-        _count: { _all: true },
-        orderBy: { _count: { action: 'desc' } },
-        take: 12,
+        select: {
+          action: true,
+          ressource: true,
+          entiteId: true,
+          methode: true,
+          chemin: true,
+          donnees: true,
+        },
+        orderBy: { date: 'desc' },
+        take: MAX_ACTIONS_DU_PROFIL,
       }),
+      this.prisma.journalActivite.count({ where: actionWhere }),
       this.prisma.journalActivite.count({
         where: { ...actionWhere, statutHttp: { gte: 400 } },
       }),
@@ -616,6 +693,11 @@ export class AuditService {
     const clics = new Map(
       clicsParPage.map((group) => [group.titre, group._count._all]),
     );
+    const parPhrase = new Map<string, number>();
+    for (const faite of faites) {
+      const { phrase } = decrire(faite);
+      parPhrase.set(phrase, (parPhrase.get(phrase) ?? 0) + 1);
+    }
     return {
       utilisateur: compte
         ? {
@@ -636,10 +718,7 @@ export class AuditService {
           0,
         ),
         clics: clicsParPage.reduce((sum, group) => sum + group._count._all, 0),
-        actions: actionsParType.reduce(
-          (sum, group) => sum + group._count._all,
-          0,
-        ),
+        actions: nombreActions,
         echecs,
       },
       tempsParPage: tempsParPage
@@ -656,10 +735,10 @@ export class AuditService {
         titre: group.titre,
         clics: group._count._all,
       })),
-      actionsParType: actionsParType.map((group) => ({
-        action: group.action,
-        total: group._count._all,
-      })),
+      actionsParType: [...parPhrase]
+        .map(([action, total]) => ({ action, total }))
+        .sort((first, second) => second.total - first.total)
+        .slice(0, 12),
       appareils: appareils
         .filter((group) => group.ip || group.navigateur)
         .map((group) => ({
@@ -677,27 +756,11 @@ export class AuditService {
   }
 
   private dateRange(search: SearchAuditDto): Prisma.DateTimeFilter | null {
-    const debut = parseAuditDay(search.dateDebut);
-    const fin = parseAuditDay(search.dateFin);
-    if ((search.dateDebut && !debut) || (search.dateFin && !fin)) {
-      throw new BadRequestException(
-        'Les dates doivent etre au format AAAA-MM-JJ',
-      );
-    }
-    if (!debut && !fin) return null;
-    if (debut && fin && fin < debut) {
-      throw new BadRequestException(
-        'La date de fin doit suivre la date de debut',
-      );
-    }
-    const range: Prisma.DateTimeFilter = {};
-    if (debut) range.gte = debut;
-    if (fin) {
-      const finExclusive = new Date(fin);
-      finExclusive.setUTCDate(finExclusive.getUTCDate() + 1);
-      range.lt = finExclusive;
-    }
-    return range;
+    const { dateDebut, dateFin } = search;
+    if (dateDebut && dateFin) return bornesLocales(dateDebut, dateFin);
+    if (dateDebut) return { gte: bornesLocales(dateDebut).gte };
+    if (dateFin) return { lt: bornesLocales(dateFin).lt };
+    return null;
   }
 
   private pagination(search: SearchAuditDto) {
@@ -709,9 +772,7 @@ export class AuditService {
       !Number.isInteger(limit) ||
       limit < 1
     ) {
-      throw new BadRequestException(
-        'Les paramètres de pagination sont invalides',
-      );
+      throw new BadRequestException("Cette page de la liste n'existe pas");
     }
     return { page, limit: Math.min(limit, 500) };
   }

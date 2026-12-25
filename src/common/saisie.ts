@@ -1,4 +1,5 @@
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import { aChoisir, minuscule } from './champs';
 
 // Lecture et contrôle des valeurs saisies, communs à tous les modules de gestion.
 
@@ -25,13 +26,15 @@ function nombre(value: unknown): { texte: string; valeur: number } {
 export function parseMontant(value: unknown, libelle: string): number {
   const { texte, valeur } = nombre(value);
   if (!texte || !Number.isFinite(valeur) || valeur <= 0)
-    throw new BadRequestException(`${libelle} doit être strictement positif`);
+    throw new BadRequestException(`${libelle} doit être plus grand que 0`);
   if (!/^\d+(\.\d{1,2})?$/.test(texte))
     throw new BadRequestException(
-      `${libelle} doit avoir au maximum 2 décimales`,
+      `${libelle} a deux chiffres au plus après la virgule`,
     );
   if (valeur > 9_999_999_999.99)
-    throw new BadRequestException(`${libelle} dépasse la limite autorisée`);
+    throw new BadRequestException(
+      `${libelle} est trop grand : vérifiez les zéros`,
+    );
   return roundMoney(valeur);
 }
 
@@ -45,7 +48,21 @@ export function parseNombre(
   const { texte, valeur } = nombre(value);
   if (!texte || !Number.isFinite(valeur) || valeur < min || valeur > max)
     throw new BadRequestException(
-      `${libelle} doit être compris entre ${min} et ${max}`,
+      max > 999_999
+        ? `${libelle} : écrivez un nombre, ${min} ou plus`
+        : max - min === 1
+          ? `${libelle} : écrivez ${min} ou ${max}`
+          : `${libelle} : écrivez un nombre entre ${min} et ${max}`,
+    );
+  return valeur;
+}
+
+/** Une note : au plus deux chiffres après la virgule (8,2 vaut bien 8,20). */
+export function parseNote(value: unknown, max: number): number {
+  const valeur = parseNombre(value, 'La note', 0, max);
+  if (Math.abs(valeur * 100 - Math.round(valeur * 100)) > 1e-6)
+    throw new BadRequestException(
+      'Une note a deux chiffres au plus après la virgule',
     );
   return valeur;
 }
@@ -58,7 +75,9 @@ export function parseEntier(
 ): number {
   const valeur = parseNombre(value, libelle, min, max);
   if (!Number.isInteger(valeur))
-    throw new BadRequestException(`${libelle} doit être un nombre entier`);
+    throw new BadRequestException(
+      `${libelle} : écrivez un nombre sans virgule`,
+    );
   return valeur;
 }
 
@@ -72,11 +91,13 @@ export function texteRequis(
   if (text.length < longueurMin)
     throw new BadRequestException(
       longueurMin > 1
-        ? `${libelle} : au moins ${longueurMin} caractères sont attendus`
-        : `${libelle} est obligatoire`,
+        ? `${libelle} : écrivez au moins ${longueurMin} lettres`
+        : `À remplir : ${minuscule(libelle)}`,
     );
   if (text.length > longueurMax)
-    throw new BadRequestException(`${libelle} est trop long`);
+    throw new BadRequestException(
+      `${libelle} : c'est trop long, ${longueurMax} lettres au plus`,
+    );
   return text;
 }
 
@@ -86,7 +107,9 @@ export function texteOptionnel(
 ): string | null {
   const text = typeof value === 'string' ? value.trim() : '';
   if (text.length > longueurMax)
-    throw new BadRequestException('Texte trop long');
+    throw new BadRequestException(
+      `C'est trop long : ${longueurMax} lettres au plus`,
+    );
   return text || null;
 }
 
@@ -96,10 +119,7 @@ export function choix<T extends string>(
   libelle: string,
 ): T {
   const found = valeurs.find((item) => item === value);
-  if (!found)
-    throw new BadRequestException(
-      `${libelle} : valeur attendue parmi ${valeurs.join(', ')}`,
-    );
+  if (!found) throw aChoisir(libelle);
   return found;
 }
 
@@ -115,7 +135,9 @@ export function estDansLeFutur(date: Date): boolean {
 export function parseDate(value: unknown, libelle: string): Date {
   const date = new Date(typeof value === 'string' ? value : '');
   if (Number.isNaN(date.getTime()))
-    throw new BadRequestException(`${libelle} est invalide`);
+    throw new BadRequestException(
+      `${libelle} n'est pas bonne : choisissez-la de nouveau`,
+    );
   return date;
 }
 
@@ -129,7 +151,9 @@ export function dateOptionnelle(value: unknown, libelle: string): Date | null {
 export function parseHeure(value: unknown, libelle: string): string {
   const text = typeof value === 'string' ? value.trim() : '';
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(text))
-    throw new BadRequestException(`${libelle} doit être au format HH:MM`);
+    throw new BadRequestException(
+      `${libelle} : écrivez l'heure comme ceci, 08:30`,
+    );
   return text;
 }
 
@@ -155,3 +179,7 @@ export function meta(page: number, limit: number, total: number) {
     totalPages: Math.max(1, Math.ceil(total / limit)),
   };
 }
+
+/** « 25 000 F », dans les messages. */
+export const francs = (montant: number) =>
+  `${montant.toLocaleString('fr-FR')} F`;

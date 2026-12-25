@@ -6,8 +6,8 @@ import {
 } from '@nestjs/common';
 import type { Prisma } from '../../generated/prisma/client';
 import { type Acteur, peut } from '../common/acteur';
-import { personnesCorrespondantes } from '../common/recherche';
 import { PrismaService } from '../prisma/prisma.service';
+import { paiementsCorrespondants } from './recherche-paiements';
 
 // Seuls les encaissements se remettent à la chargée des finances : les reports
 // ne déplacent pas d'argent, remboursements et annulations le rendent.
@@ -35,9 +35,7 @@ type Filtres = {
 const jour = (valeur: string | undefined, fin: boolean) => {
   if (!valeur) return undefined;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(valeur))
-    throw new BadRequestException(
-      'Date invalide (format attendu : AAAA-MM-JJ)',
-    );
+    throw new BadRequestException('Cette date est incorrecte.');
   // Journée entière, heure du Congo (UTC+1).
   return new Date(`${valeur}T${fin ? '23:59:59.999' : '00:00:00.000'}+01:00`);
 };
@@ -55,10 +53,6 @@ export class RemisesService {
     const type = TYPES_ENCAISSEMENT.find((item) => item === filtres.type);
     const mode = MODES.find((item) => item === filtres.mode);
     const q = filtres.q?.trim().slice(0, 80);
-    const personnes = q ? await personnesCorrespondantes(this.prisma, q) : [];
-    const personne = (): Prisma.PersonneWhereInput => ({
-      id: { in: personnes },
-    });
     return {
       typePaiement: type ?? { in: [...TYPES_ENCAISSEMENT] },
       ...(du || au ? { datePaiement: { gte: du, lte: au } } : {}),
@@ -75,25 +69,13 @@ export class RemisesService {
               filtres.caissier === '(inconnu)' ? null : filtres.caissier,
           }
         : {}),
-      ...(q
-        ? {
-            AND: [
-              {
-                OR: [
-                  { numeroRecu: { contains: q, mode: 'insensitive' } },
-                  { demandeBourse: { personne: personne() } },
-                  { inscription: { personne: personne() } },
-                ],
-              },
-            ],
-          }
-        : {}),
+      ...(q ? { AND: [await paiementsCorrespondants(this.prisma, q)] } : {}),
     };
   }
 
   // Les encaissements d'une période, avec leur synthèse et le détail par
   // caissier, jour et mode : ce que chacun doit remettre.
-  async liste(filtres: Filtres) {
+  async liste(filtres: Filtres, acteur: Acteur) {
     const paiements = await this.prisma.paiement.findMany({
       where: await this.where(filtres),
       include: {
@@ -124,6 +106,8 @@ export class RemisesService {
       typePaiement: paiement.typePaiement,
       modePaiement: paiement.modePaiement ?? 'ESPECES',
       caissier: paiement.saisiParNom,
+      // Celle qui encaisse ne confirme pas sa propre caisse.
+      aMoi: this.estDe(acteur, paiement),
       personne:
         paiement.demandeBourse?.personne ??
         paiement.inscription?.personne ??
@@ -156,6 +140,7 @@ export class RemisesService {
       string,
       {
         caissier: string | null;
+        aMoi: boolean;
         jour: string;
         mode: string;
         total: number;
@@ -172,6 +157,7 @@ export class RemisesService {
       const cle = `${ligne.caissier ?? ''}|${date}|${ligne.modePaiement}`;
       const groupe = groupes.get(cle) ?? {
         caissier: ligne.caissier,
+        aMoi: ligne.aMoi,
         jour: date,
         mode: ligne.modePaiement,
         total: 0,
@@ -213,12 +199,27 @@ export class RemisesService {
     };
   }
 
-  async compteur() {
+  private estDe(
+    acteur: Acteur,
+    paiement: { saisiParId: string | null; saisiParNom: string | null },
+  ) {
+    return paiement.saisiParId
+      ? paiement.saisiParId === acteur.id
+      : paiement.saisiParNom === acteur.nom;
+  }
+
+  // Ce que l'acteur peut confirmer : ses propres encaissements n'en font pas partie.
+  async compteur(acteur: Acteur) {
     const enAttente = await this.prisma.paiement.aggregate({
       where: {
         typePaiement: { in: [...TYPES_ENCAISSEMENT] },
         statutRemise: 'EN_ATTENTE',
         annulation: null,
+        OR: [
+          { saisiParId: { not: acteur.id } },
+          { saisiParId: null, saisiParNom: null },
+          { saisiParId: null, saisiParNom: { not: acteur.nom } },
+        ],
       },
       _count: true,
       _sum: { montant: true },
@@ -236,7 +237,7 @@ export class RemisesService {
   ) {
     if (!peut(acteur, 'edit:payment-validation'))
       throw new ForbiddenException(
-        'La validation des encaissements ne vous est pas attribuée',
+        "Vous n'avez pas le droit de confirmer l'argent remis",
       );
     const ids = Array.isArray(body.ids)
       ? [
@@ -247,18 +248,19 @@ export class RemisesService {
       : [];
     if (!ids.length || ids.length > 500)
       throw new BadRequestException(
-        'Sélectionnez entre 1 et 500 encaissements',
+        'Choisissez au moins un paiement (500 au plus à la fois).',
       );
     const statut = STATUTS_REMISE.find((item) => item === body.statut);
-    if (!statut) throw new BadRequestException('Statut de remise invalide');
+    if (!statut)
+      throw new BadRequestException('Dites si cet argent a été reçu ou non.');
     const motif =
       typeof body.motif === 'string' ? body.motif.trim().slice(0, 300) : '';
     // Un manque ou un retour en arrière s'explique toujours.
     if (statut !== 'VALIDE' && motif.length < 3)
       throw new BadRequestException(
         statut === 'NON_RECU'
-          ? 'Indiquez ce qui manque (ex. « 20 000 F non remis par la caisse »)'
-          : 'Indiquez pourquoi la validation est annulée',
+          ? 'Écrivez ce qui manque, par exemple « 20 000 F non remis ».'
+          : 'Écrivez pourquoi vous revenez en arrière.',
       );
 
     return this.prisma.$transaction(async (transaction) => {
@@ -275,7 +277,9 @@ export class RemisesService {
         },
       });
       if (paiements.length !== ids.length)
-        throw new BadRequestException('Encaissement introuvable');
+        throw new BadRequestException(
+          "Un de ces paiements n'existe plus. Rechargez la page.",
+        );
       const refus = (raison: string, liste: typeof paiements) => {
         if (liste.length)
           throw new ConflictException(
@@ -283,7 +287,7 @@ export class RemisesService {
           );
       };
       refus(
-        "Ce n'est pas un encaissement",
+        "Ce n'est pas de l'argent reçu",
         paiements.filter(
           (item) =>
             !(TYPES_ENCAISSEMENT as readonly string[]).includes(
@@ -292,17 +296,13 @@ export class RemisesService {
         ),
       );
       refus(
-        'Encaissement annulé, plus rien à remettre',
+        'Ce paiement a été annulé, il n’y a plus rien à remettre',
         paiements.filter((item) => item.annulation),
       );
       // Séparation des tâches : celle qui encaisse ne valide pas sa propre caisse.
       refus(
-        'Vous ne pouvez pas valider vos propres encaissements',
-        paiements.filter((item) =>
-          item.saisiParId
-            ? item.saisiParId === acteur.id
-            : item.saisiParNom === acteur.nom,
-        ),
+        "Vous avez reçu cet argent vous-même : quelqu'un d'autre doit le confirmer",
+        paiements.filter((item) => this.estDe(acteur, item)),
       );
       const resultat = await transaction.paiement.updateMany({
         where: { id: { in: ids } },

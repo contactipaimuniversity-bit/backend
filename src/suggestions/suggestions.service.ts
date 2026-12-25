@@ -17,10 +17,10 @@ export class SuggestionsService {
 
   creer(body: Record<string, unknown>, acteur: Acteur) {
     const contenu = texte(body.contenu);
-    if (!contenu) throw new BadRequestException('Décrivez votre suggestion');
+    if (!contenu) throw new BadRequestException('Écrivez votre message.');
     if (contenu.length > CONTENU_MAX)
       throw new BadRequestException(
-        `La suggestion dépasse ${CONTENU_MAX} caractères`,
+        `Votre message est trop long (${CONTENU_MAX} lettres au plus).`,
       );
     const page = texte(body.page).slice(0, 300) || '/';
     const ecran = texte(body.ecran).slice(0, 120) || page;
@@ -52,7 +52,7 @@ export class SuggestionsService {
     const suggestion = await this.prisma.suggestion.findUnique({
       where: { id },
     });
-    if (!suggestion) throw new NotFoundException('Suggestion introuvable');
+    if (!suggestion) throw new NotFoundException("Ce message n'existe plus.");
     if (suggestion.lueLe) return suggestion;
     return this.prisma.suggestion.update({
       where: { id },

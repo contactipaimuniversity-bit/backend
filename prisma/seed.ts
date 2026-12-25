@@ -29,7 +29,7 @@ async function main() {
 
   const catalog = [
     {
-      nom: 'Frais de depot de dossier',
+      nom: 'Frais de dépôt de dossier',
       categorie: $Enums.CategorieElement.FRAIS,
       contexte: $Enums.ContexteElement.BOURSE,
       niveauApplicable: $Enums.NiveauApplicable.TOUS,
@@ -43,21 +43,21 @@ async function main() {
       montantAttendu: null,
     },
     {
-      nom: "Copie de la piece d'identite",
+      nom: "Copie de la pièce d'identité",
       categorie: $Enums.CategorieElement.DOCUMENT,
       contexte: $Enums.ContexteElement.BOURSE,
       niveauApplicable: $Enums.NiveauApplicable.TOUS,
       montantAttendu: null,
     },
     {
-      nom: 'Dernier releve de notes',
+      nom: 'Dernier relevé de notes',
       categorie: $Enums.CategorieElement.DOCUMENT,
       contexte: $Enums.ContexteElement.BOURSE,
       niveauApplicable: $Enums.NiveauApplicable.TOUS,
       montantAttendu: null,
     },
     {
-      nom: "Photo d'identite",
+      nom: "Photo d'identité",
       categorie: $Enums.CategorieElement.DOCUMENT,
       contexte: $Enums.ContexteElement.BOURSE,
       niveauApplicable: $Enums.NiveauApplicable.TOUS,
@@ -107,6 +107,9 @@ async function main() {
     },
   ];
 
+  // Les premières installations ont reçu ces noms sans leurs accents.
+  const sansAccents = (nom: string) =>
+    nom.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   for (const item of catalog) {
     const isLevelRegistrationFee =
       item.categorie === $Enums.CategorieElement.FRAIS &&
@@ -120,7 +123,10 @@ async function main() {
             contexte: item.contexte,
             niveauApplicable: item.niveauApplicable,
           }
-        : { nom: item.nom, contexte: item.contexte },
+        : {
+            nom: { in: [item.nom, sansAccents(item.nom)] },
+            contexte: item.contexte,
+          },
       select: { id: true },
     });
     if (!existing) {

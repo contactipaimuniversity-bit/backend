@@ -5,5 +5,7 @@ export class CreateUtilisateurDto {
   motDePasse!: string;
   role?: string;
   posteId?: string | null;
+  /** La fiche du personnel à relier au compte, quand la personne en a une. */
+  employeId?: string | null;
   permissions?: string[];
 }

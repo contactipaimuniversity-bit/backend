@@ -21,8 +21,14 @@ import {
   toTrashSnapshot,
 } from '../corbeille/corbeille.utils';
 import { parseDateOrder } from '../common/date-order';
-import { personnesCorrespondantes } from '../common/recherche';
+import {
+  parRessemblance,
+  PERSONNE_CHERCHEE,
+  rechercheSouple,
+  textesPersonne,
+} from '../common/recherche';
 import { refuserSuppressionScolarite } from '../common/scolarite-guard';
+import { aChoisir, aRemplir, dateFausse } from '../common/champs';
 
 const NIVEAUX = ['PREMIERE_ANNEE', 'DEUXIEME_ANNEE'] as const;
 const STATUTS_DEMANDE = [
@@ -50,7 +56,7 @@ export class DemandesBourseService {
     const nouvellePersonne = createDto.nouvellePersonne;
     if (nouvellePersonne && createDto.personneId) {
       throw new BadRequestException(
-        'Choisissez une personne existante ou renseignez une nouvelle personne',
+        'Choisissez une personne, ou écrivez son nom et son prénom.',
       );
     }
     const personneId = nouvellePersonne
@@ -78,7 +84,7 @@ export class DemandesBourseService {
         select: { id: true },
       });
       if (!personne) {
-        throw new NotFoundException('Personne introuvable');
+        throw new NotFoundException("Cette personne n'existe plus.");
       }
     }
 
@@ -93,7 +99,9 @@ export class DemandesBourseService {
           requestedStatus !== undefined &&
           typeof requestedStatus !== 'string'
         ) {
-          throw new BadRequestException('Le statut d une pièce est invalide');
+          throw new BadRequestException(
+            'Dites si la pièce est reçue ou manquante.',
+          );
         }
         const statut =
           requestedStatus === undefined
@@ -101,7 +109,7 @@ export class DemandesBourseService {
             : this.parseValue(requestedStatus, STATUTS_ELEMENT, 'statut');
         if (statut === 'SUBSTITUE' && !element.elementSubstitutId) {
           throw new BadRequestException(
-            `Aucun substitut n'est configure pour ${element.nom}`,
+            `« ${element.nom} » ne peut pas être remplacé par une autre pièce.`,
           );
         }
         return {
@@ -143,6 +151,9 @@ export class DemandesBourseService {
                 tuteurTelephone: this.optionalString(
                   nouvellePersonne.tuteurTelephone,
                 ),
+                sexe: ['M', 'F'].includes(nouvellePersonne.sexe ?? '')
+                  ? nouvellePersonne.sexe
+                  : null,
                 creeParId,
                 ...(dateSaisie ? { dateEnregistrement: dateSaisie } : {}),
               },
@@ -172,9 +183,7 @@ export class DemandesBourseService {
           (item) => item.elementRequisId === preparationPayment.elementId,
         );
         if (!element) {
-          throw new BadRequestException(
-            'La pièce choisie ne fait pas partie du dossier',
-          );
+          throw new BadRequestException("Cette pièce n'est pas demandée.");
         }
         await transaction.paiement.create({
           data: {
@@ -212,15 +221,17 @@ export class DemandesBourseService {
     if (!value) return null;
     if (!/^\d+(\.\d{1,2})?$/.test(value)) {
       throw new BadRequestException(
-        'Le montant doit être un nombre positif avec au maximum deux décimales',
+        'Écrivez le montant en chiffres, par exemple 25000.',
       );
     }
     const amount = Number(value);
     if (!Number.isFinite(amount) || amount <= 0) {
-      throw new BadRequestException('Le montant doit être strictement positif');
+      throw new BadRequestException('Le montant doit être plus grand que 0.');
     }
     if (amount > 99_999_999.99) {
-      throw new BadRequestException('Le montant dépasse la limite autorisée');
+      throw new BadRequestException(
+        'Ce montant est trop grand : vérifiez les zéros.',
+      );
     }
     const elementId = this.requiredString(preparation?.elementId, 'elementId');
     const element = catalogue.find((item) => item.id === elementId);
@@ -229,26 +240,22 @@ export class DemandesBourseService {
       element.montantAttendu === null ||
       element.montantAttendu === undefined
     ) {
-      throw new BadRequestException(
-        'Choisissez une obligation financière valide pour ce paiement',
-      );
+      throw new BadRequestException('Choisissez le frais payé.');
     }
     const expectedAmount = Number(element.montantAttendu);
     if (!Number.isFinite(expectedAmount) || expectedAmount <= 0) {
-      throw new BadRequestException(
-        'Cette obligation ne possède pas de montant attendu valide',
-      );
+      throw new BadRequestException("Ce frais n'a pas de prix.");
     }
     if (amount > expectedAmount) {
       throw new BadRequestException(
-        'Le paiement dépasse le montant attendu de cette obligation',
+        "C'est trop : le paiement dépasse le prix de ce frais.",
       );
     }
     const requestedType = preparation?.typePaiement?.trim().toUpperCase();
     // Une demande de bourse ne se règle qu'en frais de dépôt (compte 7061).
     if (requestedType !== 'FRAIS_DEPOT') {
       throw new BadRequestException(
-        "Une demande de bourse ne se règle qu'en frais de dépôt",
+        'Sur une demande de bourse, on paie seulement les frais de dépôt.',
       );
     }
     const typePaiement = 'FRAIS_DEPOT' as const;
@@ -382,7 +389,7 @@ export class DemandesBourseService {
       statut?: StatutDemandeValue;
       niveauDemande?: NiveauValue;
       typeBourseId?: string;
-      OR?: Array<Record<string, unknown>>;
+      id?: { in: string[] };
     } = {};
 
     if (search.statut) {
@@ -401,26 +408,44 @@ export class DemandesBourseService {
       where.typeBourseId = typeBourseId;
     }
 
-    if (query) {
-      where.OR = [
-        { filiereSouhaitee: { contains: query, mode: 'insensitive' } },
-        { ecoleOrigine: { contains: query, mode: 'insensitive' } },
-        // Nom, prénom, téléphone ou matricule, en recherche souple.
-        {
-          personneId: {
-            in: await personnesCorrespondantes(this.prisma, query),
-          },
-        },
-      ];
-    }
+    // La personne, la filière ou l'école d'avant, même mal écrites.
+    const trouves = query
+      ? rechercheSouple(
+          (
+            await this.prisma.demandeBourse.findMany({
+              where,
+              select: {
+                id: true,
+                filiereSouhaitee: true,
+                ecoleOrigine: true,
+                personne: { select: PERSONNE_CHERCHEE },
+              },
+              orderBy: { dateDepot: 'desc' },
+            })
+          ).map((demande) => ({
+            id: demande.id,
+            textes: [
+              ...textesPersonne(demande.personne),
+              demande.filiereSouhaitee,
+              { ferme: demande.ecoleOrigine },
+            ],
+          })),
+          query,
+          { voisins: true },
+        )
+      : null;
+    if (trouves) where.id = { in: trouves };
+    const choisies = trouves?.slice((page - 1) * limit, page * limit);
 
-    const [total, data] = await this.prisma.$transaction([
+    const [total, lignes] = await this.prisma.$transaction([
       this.prisma.demandeBourse.count({ where }),
       this.prisma.demandeBourse.findMany({
-        where,
+        where: choisies ? { id: { in: choisies } } : where,
         include: {
           personne: true,
           typeBourse: true,
+          // Une bourse accordée sans inscription : il reste à inscrire la personne.
+          inscriptions: { select: { id: true } },
           elementsDossier: {
             select: {
               statut: true,
@@ -431,10 +456,12 @@ export class DemandesBourseService {
           },
         },
         orderBy: [{ dateDepot: ordreDate }, { id: ordreDate }],
-        skip: (page - 1) * limit,
-        take: limit,
+        ...(choisies ? {} : { skip: (page - 1) * limit, take: limit }),
       }),
     ]);
+    const data = choisies
+      ? parRessemblance(lignes, choisies, ({ id }) => id)
+      : lignes;
 
     return {
       data: data.map((demande) => ({
@@ -487,9 +514,7 @@ export class DemandesBourseService {
   ): number {
     const parsed = Number(value ?? fallback);
     if (!Number.isInteger(parsed) || parsed < 1) {
-      throw new BadRequestException(
-        'Les paramètres de pagination sont invalides',
-      );
+      throw new BadRequestException("Cette page de la liste n'existe pas.");
     }
     return Math.min(parsed, maximum);
   }
@@ -501,7 +526,7 @@ export class DemandesBourseService {
     });
 
     if (!demande) {
-      throw new NotFoundException('Demande de bourse introuvable');
+      throw new NotFoundException("Cette demande de bourse n'existe plus.");
     }
 
     return demande;
@@ -518,6 +543,9 @@ export class DemandesBourseService {
           inscriptions: {
             include: {
               personne: true,
+              lignesScolarite: true,
+              exceptionsScolarite: true,
+              cartes: true,
               elementsDossier: {
                 include: {
                   elementRequis: true,
@@ -544,7 +572,7 @@ export class DemandesBourseService {
         },
       });
       if (!demande) {
-        throw new NotFoundException('Demande de bourse introuvable');
+        throw new NotFoundException("Cette demande de bourse n'existe plus.");
       }
 
       await refuserSuppressionScolarite(transaction, { demandeBourseId: id });
@@ -632,7 +660,7 @@ export class DemandesBourseService {
       select: { niveauDemande: true, _count: { select: { paiements: true } } },
     });
     if (!current) {
-      throw new NotFoundException('Demande de bourse introuvable');
+      throw new NotFoundException("Cette demande de bourse n'existe plus.");
     }
     const data: {
       niveauDemande?: NiveauValue;
@@ -664,14 +692,14 @@ export class DemandesBourseService {
         // Les frais dépendent du niveau : une fois de l'argent reçu, on ne les change plus.
         if (current._count.paiements > 0) {
           throw new ConflictException(
-            'Des paiements sont déjà enregistrés sur ce dossier : son niveau ne peut plus changer',
+            'Des paiements sont déjà notés : le niveau ne peut plus changer.',
           );
         }
         data.niveauDemande = niveau;
       }
     }
     if (Object.keys(data).length === 0) {
-      throw new BadRequestException('Aucune information a modifier');
+      throw new BadRequestException("Rien n'a changé.");
     }
 
     return this.prisma.$transaction(async (transaction) => {
@@ -723,11 +751,11 @@ export class DemandesBourseService {
       select: { statut: true, dateEntretien: true },
     });
     if (!current) {
-      throw new NotFoundException('Demande de bourse introuvable');
+      throw new NotFoundException("Cette demande de bourse n'existe plus.");
     }
     if (current.statut === 'ACCEPTEE' || current.statut === 'REFUSEE') {
       throw new ConflictException(
-        "L'entretien ne peut plus être modifié après la décision",
+        "La réponse est déjà donnée : l'entretien ne peut plus changer après la décision.",
       );
     }
     const data: {
@@ -746,7 +774,7 @@ export class DemandesBourseService {
     }
 
     if (Object.keys(data).length === 0) {
-      throw new BadRequestException('Aucune information a modifier');
+      throw new BadRequestException("Rien n'a changé.");
     }
 
     const dateEntretien =
@@ -779,9 +807,7 @@ export class DemandesBourseService {
     );
     const typeBourseId = this.optionalString(updateDto.typeBourseId);
     if (statut === 'ACCEPTEE' && !typeBourseId) {
-      throw new BadRequestException(
-        'typeBourseId est obligatoire pour accepter une demande',
-      );
+      throw new BadRequestException('Choisissez la bourse donnée.');
     }
     if (typeBourseId) {
       const typeBourse = await this.prisma.typeBourse.findUnique({
@@ -789,7 +815,7 @@ export class DemandesBourseService {
         select: { id: true },
       });
       if (!typeBourse) {
-        throw new NotFoundException('Type de bourse introuvable');
+        throw new NotFoundException("Cette bourse n'existe plus.");
       }
     }
 
@@ -839,7 +865,7 @@ export class DemandesBourseService {
       },
     });
     if (!demande) {
-      throw new NotFoundException('Demande de bourse introuvable');
+      throw new NotFoundException("Cette demande de bourse n'existe plus.");
     }
     const obligations = demande.elementsDossier.map((element) => {
       const montantAttendu = Number(element.montantAttendu ?? 0);
@@ -895,7 +921,7 @@ export class DemandesBourseService {
     });
 
     if (!element) {
-      throw new NotFoundException('Element de dossier introuvable');
+      throw new NotFoundException("Cette pièce n'existe plus.");
     }
 
     let elementSubstitutUtiliseId: string | null = null;
@@ -906,7 +932,7 @@ export class DemandesBourseService {
       );
       if (element.elementRequis.elementSubstitutId !== substituteId) {
         throw new BadRequestException(
-          'Le substitut fourni ne correspond pas au catalogue',
+          'Cette pièce ne peut pas être remplacée par celle-là.',
         );
       }
       elementSubstitutUtiliseId = substituteId;
@@ -955,7 +981,7 @@ export class DemandesBourseService {
       select: { id: true },
     });
     if (!exists) {
-      throw new NotFoundException('Demande de bourse introuvable');
+      throw new NotFoundException("Cette demande de bourse n'existe plus.");
     }
   }
 
@@ -966,9 +992,7 @@ export class DemandesBourseService {
   ): T[number] {
     const normalized = value?.trim().toUpperCase();
     if (!normalized || !allowed.includes(normalized)) {
-      throw new BadRequestException(
-        `${field} doit etre parmi: ${allowed.join(', ')}`,
-      );
+      throw aChoisir(field);
     }
     return normalized;
   }
@@ -976,7 +1000,7 @@ export class DemandesBourseService {
   private requiredString(value: string | undefined, field: string): string {
     const normalized = value?.trim();
     if (!normalized) {
-      throw new BadRequestException(`${field} est obligatoire`);
+      throw aRemplir(field);
     }
     return normalized;
   }
@@ -1002,7 +1026,7 @@ export class DemandesBourseService {
     }
     const date = new Date(value);
     if (Number.isNaN(date.getTime())) {
-      throw new BadRequestException(`${field} doit etre une date valide`);
+      throw dateFausse(field);
     }
     return date;
   }

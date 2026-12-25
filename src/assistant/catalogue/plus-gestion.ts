@@ -1,7 +1,10 @@
+import { jourLocal } from '../../rapports/suivi-finances.rules';
 import { STATUTS_ENGAGES, montantRetenu } from '../../depenses/depenses.rules';
 import {
   anneeScolaireCourante,
   date,
+  enJours,
+  etapeDepense,
   libelle,
   liste,
   montant,
@@ -20,16 +23,14 @@ import {
   joursEntre,
   moyenne,
   periodeDe,
+  phraseSalaires,
   porteeDepenses,
+  recettesEtDepenses,
   totauxPar,
   voitToutesDepenses,
 } from './aides';
 
 // Scolarité (retards, recouvrement, échéances), dépenses et comptabilité.
-
-const ECRAN_SCOLARITE = { libelle: 'Scolarité', chemin: '/finances/scolarite' };
-const ECRAN_DEPENSES = { libelle: 'Dépenses', chemin: '/depenses/execution' };
-const ECRAN_COMPTA = { libelle: 'Comptabilité', chemin: '/comptabilite' };
 
 // La situation de chaque étudiant, avec ce qu'il faut savoir de lui.
 async function situationsDetaillees(contexte: Contexte) {
@@ -98,11 +99,11 @@ function retardsPar(
 ): Question {
   return {
     id,
-    domaine: 'Scolarité',
+    domaine: 'Mois à payer',
     question,
     motsCles,
     droits: D.scolarite,
-    ecran: ECRAN_SCOLARITE,
+    ecran: '/paiements?vue=mensualites',
     async repondre(contexte) {
       const situations = await situationsDetaillees(contexte);
       const groupes = new Map<
@@ -136,9 +137,9 @@ function retardsPar(
       );
       const reste = somme(lignes.map(([, groupe]) => groupe.reste));
       return {
-        texte: `${montant(reste)} de scolarité échue restent impayés, répartis en ${pluriel(lignes.length, colonne.toLowerCase())}.`,
+        texte: `${montant(reste)} à payer pour les mois déjà passés.`,
         liste: liste(
-          [colonne, 'Échu impayé', 'Recouvré', 'Étudiants en retard'],
+          [colonne, 'Reste à payer', 'Déjà payé', 'Étudiants en retard'],
           lignes.map(([libelleGroupe, groupe]) => [
             libelleGroupe,
             montant(groupe.reste),
@@ -154,17 +155,19 @@ function retardsPar(
 const scolarite: Question[] = [
   {
     id: 'taux-recouvrement',
-    domaine: 'Scolarité',
-    question: 'Quel est le taux de recouvrement de la scolarité échue ?',
+    domaine: 'Mois à payer',
+    question: 'Quelle part des mois déjà passés a été payée ?',
     motsCles: [
       'taux',
       'recouvrement',
       'recouvré',
       'pourcentage payé',
       'performance',
+      'scolarité',
+      'échue',
     ],
     droits: D.scolarite,
-    ecran: ECRAN_SCOLARITE,
+    ecran: '/paiements?vue=mensualites',
     async repondre(contexte) {
       const situations = await situationsDetaillees(contexte);
       const du = somme(situations.map((situation) => situation.du));
@@ -173,49 +176,48 @@ const scolarite: Question[] = [
         (situation) => situation.resteEchu > 0,
       ).length;
       return {
-        texte: `Sur ${montant(du)} échus à ce jour, ${montant(paye)} ont été payés : ${pourcent(paye, du)} de recouvrement. ${pluriel(enRetard, 'étudiant est', 'étudiants sont')} en retard sur ${nb(situations.length)}.`,
+        texte: `Pour les mois déjà passés, ${montant(paye)} ont été payés sur ${montant(du)} (${pourcent(paye, du)}). ${pluriel(enRetard, 'étudiant est', 'étudiants sont')} en retard sur ${nb(situations.length)}.`,
         chiffres: [
-          { libelle: 'Échu', valeur: montant(du) },
+          { libelle: 'Mois déjà passés', valeur: montant(du) },
           { libelle: 'Payé', valeur: montant(paye) },
-          { libelle: 'Impayé', valeur: montant(du - paye) },
-          { libelle: 'Recouvrement', valeur: pourcent(paye, du) },
+          { libelle: 'Reste à payer', valeur: montant(du - paye) },
+          { libelle: 'Part payée', valeur: pourcent(paye, du) },
         ],
       };
     },
   },
   retardsPar(
     'retards-par-filiere',
-    'Quelle filière a le plus d’impayés de scolarité ?',
+    "Quelle filière doit le plus d'argent ?",
     ['filière', 'impayés', 'retards', 'dette', 'scolarité'],
     'Filière',
     filiereDe,
   ),
   retardsPar(
     'retards-par-niveau',
-    'Les impayés de scolarité par niveau (L1, L2…) ?',
+    'Combien doit chaque niveau (L1, L2…) ?',
     ['niveau', 'impayés', 'L1', 'L2', 'retards'],
     'Niveau',
     (situation) => situation.inscription.niveau,
   ),
   retardsPar(
     'retards-par-classe',
-    'Quelle classe doit le plus de scolarité ?',
+    "Quelle classe doit le plus d'argent ?",
     ['classe', 'impayés', 'doit', 'retards', 'dette'],
     'Classe',
     classeDe,
   ),
   retardsPar(
     'retards-par-regime',
-    'Les impayés de scolarité selon le régime (bourse, réduction, plein tarif) ?',
+    'Combien doivent les étudiants avec une bourse, une réduction ou au prix ordinaire ?',
     ['régime', 'bourse', 'réduction', 'plein tarif', 'boursiers', 'impayés'],
-    'Régime',
-    (situation) => libelle(situation.regime),
+    'Prix',
+    (situation) => situation.regime,
   ),
   {
     id: 'retards-trois-mois',
-    domaine: 'Scolarité',
-    question:
-      'Quels étudiants ont au moins trois mois de scolarité en retard ?',
+    domaine: 'Mois à payer',
+    question: 'Quels étudiants ont trois mois de retard ou plus ?',
     motsCles: [
       'trois mois',
       '3 mois',
@@ -223,9 +225,10 @@ const scolarite: Question[] = [
       'gros retard',
       'mauvais payeurs',
       'relance',
+      'scolarité',
     ],
     droits: D.scolarite,
-    ecran: ECRAN_SCOLARITE,
+    ecran: '/paiements?vue=mensualites',
     async repondre(contexte) {
       const lignes = (await situationsDetaillees(contexte))
         .filter((situation) => situation.moisEnRetard >= 3)
@@ -237,8 +240,8 @@ const scolarite: Question[] = [
             'Étudiant',
             'Classe',
             'Mois en retard',
-            'Échu impayé',
-            'Téléphone du tuteur',
+            'En retard',
+            'Téléphone du parent',
           ],
           lignes.map((ligne) => [
             nom(ligne.inscription.personne),
@@ -255,8 +258,8 @@ const scolarite: Question[] = [
   },
   {
     id: 'plus-gros-impayes',
-    domaine: 'Scolarité',
-    question: 'Qui doit le plus d’argent à l’établissement ?',
+    domaine: 'Mois à payer',
+    question: "Qui doit le plus d'argent à l'école ?",
     motsCles: [
       'doit le plus',
       'plus gros',
@@ -264,17 +267,18 @@ const scolarite: Question[] = [
       'impayé',
       'débiteurs',
       'top',
+      'établissement',
     ],
     droits: D.scolarite,
-    ecran: ECRAN_SCOLARITE,
+    ecran: '/paiements?vue=mensualites',
     async repondre(contexte) {
       const lignes = (await situationsDetaillees(contexte))
         .filter((situation) => situation.resteEchu > 0)
         .sort((a, b) => b.resteEchu - a.resteEchu);
       return {
-        texte: `Les ${nb(Math.min(20, lignes.length))} plus gros impayés échus, sur ${pluriel(lignes.length, 'étudiant en retard', 'étudiants en retard')}.`,
+        texte: `Ceux qui doivent le plus, sur ${pluriel(lignes.length, 'étudiant')} en retard.`,
         liste: liste(
-          ['Étudiant', 'Classe', 'Échu impayé', 'Reste sur l’année'],
+          ['Étudiant', 'Classe', 'En retard', 'Reste pour l’année'],
           lignes
             .slice(0, 20)
             .map((ligne) => [
@@ -289,11 +293,11 @@ const scolarite: Question[] = [
   },
   {
     id: 'boursiers-en-retard',
-    domaine: 'Scolarité',
+    domaine: 'Mois à payer',
     question: 'Quels boursiers sont en retard de paiement ?',
     motsCles: ['boursiers', 'bourse', 'retard', 'impayé', 'en retard'],
     droits: D.scolarite,
-    ecran: ECRAN_SCOLARITE,
+    ecran: '/paiements?vue=mensualites',
     async repondre(contexte) {
       const lignes = (await situationsDetaillees(contexte)).filter(
         (situation) =>
@@ -302,12 +306,12 @@ const scolarite: Question[] = [
       return {
         texte: `${pluriel(lignes.length, 'boursier est', 'boursiers sont')} en retard, pour ${montant(somme(lignes.map((ligne) => ligne.resteEchu)))}.`,
         liste: liste(
-          ['Étudiant', 'Classe', 'Échu impayé', 'Régime'],
+          ['Étudiant', 'Classe', 'En retard', 'Prix'],
           lignes.map((ligne) => [
             nom(ligne.inscription.personne),
             classeDe(ligne),
             montant(ligne.resteEchu),
-            libelle(ligne.regime),
+            ligne.regime,
           ]),
         ),
       };
@@ -315,7 +319,7 @@ const scolarite: Question[] = [
   },
   {
     id: 'scolarite-soldee',
-    domaine: 'Scolarité',
+    domaine: 'Mois à payer',
     question: 'Quels étudiants ont déjà payé toute leur année ?',
     motsCles: [
       'soldé',
@@ -325,20 +329,20 @@ const scolarite: Question[] = [
       'rien à payer',
     ],
     droits: D.scolarite,
-    ecran: ECRAN_SCOLARITE,
+    ecran: '/paiements?vue=mensualites',
     async repondre(contexte) {
       const situations = await situationsDetaillees(contexte);
       const lignes = situations.filter(
         (situation) => situation.lignes.length && situation.resteTotal <= 0,
       );
       return {
-        texte: `${pluriel(lignes.length, 'étudiant a', 'étudiants ont')} soldé toute leur scolarité de l'année, sur ${nb(situations.length)}.`,
+        texte: `${pluriel(lignes.length, 'étudiant a', 'étudiants ont')} payé toute leur année, sur ${nb(situations.length)}.`,
         liste: liste(
-          ['Étudiant', 'Classe', 'Régime'],
+          ['Étudiant', 'Classe', 'Prix'],
           lignes.map((ligne) => [
             nom(ligne.inscription.personne),
             classeDe(ligne),
-            libelle(ligne.regime),
+            ligne.regime,
           ]),
         ),
       };
@@ -346,8 +350,8 @@ const scolarite: Question[] = [
   },
   {
     id: 'attendu-ce-mois',
-    domaine: 'Scolarité',
-    question: 'Combien de scolarité doit-on encaisser ce mois-ci ?',
+    domaine: 'Mois à payer',
+    question: 'Combien doit-on encaisser ce mois-ci ?',
     motsCles: [
       'attendu',
       'prévu',
@@ -355,10 +359,11 @@ const scolarite: Question[] = [
       'ce mois',
       'prévision',
       'échéance du mois',
+      'scolarité',
     ],
     droits: D.scolarite,
     periode: true,
-    ecran: ECRAN_SCOLARITE,
+    ecran: '/paiements?vue=mensualites',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
       const lignes = (await contexte.situations()).flatMap((situation) =>
@@ -372,7 +377,7 @@ const scolarite: Question[] = [
       const du = somme(lignes.map((ligne) => ligne.montant));
       const paye = somme(lignes.map((ligne) => ligne.paye));
       return {
-        texte: `${quand}, ${pluriel(lignes.length, 'échéance arrive', 'échéances arrivent')} à terme pour ${montant(du)} ; ${montant(paye)} sont déjà payés, il reste ${montant(du - paye)}.`,
+        texte: `${quand}, les étudiants doivent payer ${montant(du)}. ${montant(paye)} sont déjà payés, il reste ${montant(du - paye)}.`,
         chiffres: [
           { libelle: 'Attendu', valeur: montant(du) },
           { libelle: 'Déjà payé', valeur: montant(paye) },
@@ -383,8 +388,8 @@ const scolarite: Question[] = [
   },
   {
     id: 'echeances-sept-jours',
-    domaine: 'Scolarité',
-    question: 'Quels étudiants ont une échéance dans les 7 prochains jours ?',
+    domaine: 'Mois à payer',
+    question: 'Quels étudiants doivent payer dans les 7 prochains jours ?',
     motsCles: [
       'prochains jours',
       'bientôt',
@@ -394,7 +399,7 @@ const scolarite: Question[] = [
       'semaine prochaine',
     ],
     droits: D.scolarite,
-    ecran: ECRAN_SCOLARITE,
+    ecran: '/paiements?vue=mensualites',
     async repondre(contexte) {
       const fin = dansJours(contexte.maintenant, 7);
       const lignes = (await situationsDetaillees(contexte)).flatMap(
@@ -410,9 +415,9 @@ const scolarite: Question[] = [
             .map((ligne) => ({ situation, ligne })),
       );
       return {
-        texte: `${pluriel(lignes.length, 'échéance non payée tombe', 'échéances non payées tombent')} dans les 7 prochains jours, pour ${montant(somme(lignes.map(({ ligne }) => ligne.reste)))}.`,
+        texte: `${pluriel(lignes.length, 'paiement est attendu', 'paiements sont attendus')} dans les 7 prochains jours, pour ${montant(somme(lignes.map(({ ligne }) => ligne.reste)))}.`,
         liste: liste(
-          ['Étudiant', 'Classe', 'Échéance', 'Date limite', 'Reste'],
+          ['Étudiant', 'Classe', 'Mois', 'Date limite', 'Reste'],
           lignes.map(({ situation, ligne }) => [
             nom(situation.inscription.personne),
             classeDe(situation),
@@ -426,12 +431,21 @@ const scolarite: Question[] = [
   },
   {
     id: 'frais-annexes-impayes',
-    domaine: 'Scolarité',
-    question:
-      'Quels frais annexes restent impayés, et par combien d’étudiants ?',
-    motsCles: ['frais annexe', 'polo', 'badge', 'impayé', 'pas payé'],
+    domaine: 'Mois à payer',
+    question: 'Quels autres frais ne sont pas encore payés (polo, badge…) ?',
+    motsCles: [
+      'frais annexe',
+      'polo',
+      'badge',
+      'impayé',
+      'pas payé',
+      'annexes',
+      'restent',
+      'impayés',
+      'étudiants',
+    ],
     droits: D.scolarite,
-    ecran: ECRAN_SCOLARITE,
+    ecran: '/paiements?vue=mensualites',
     async repondre(contexte) {
       const lignes = (await contexte.situations()).flatMap((situation) =>
         situation.lignes.filter((ligne) => ligne.type !== 'MENSUALITE'),
@@ -454,9 +468,9 @@ const scolarite: Question[] = [
         groupes.set(ligne.libelle, groupe);
       }
       return {
-        texte: `${montant(somme(lignes.map((ligne) => ligne.reste)))} de frais annexes restent à payer.`,
+        texte: `${montant(somme(lignes.map((ligne) => ligne.reste)))} restent à payer pour les autres frais.`,
         liste: liste(
-          ['Frais', 'Reste', 'Impayés', 'Recouvré'],
+          ['Frais', 'Reste à payer', 'Étudiants', 'Déjà payé'],
           [...groupes.entries()].map(([frais, groupe]) => [
             frais,
             montant(groupe.reste),
@@ -469,17 +483,19 @@ const scolarite: Question[] = [
   },
   {
     id: 'inscrits-sans-echeancier',
-    domaine: 'Scolarité',
-    question: 'Quels inscrits n’ont pas encore d’échéancier de scolarité ?',
+    domaine: 'Mois à payer',
+    question:
+      "Pour quels étudiants le prix de la scolarité n'est-il pas fixé ?",
     motsCles: [
       'échéancier',
       'sans échéancier',
       'pas de mois',
       'manquant',
       'tarif absent',
+      'inscrits',
     ],
     droits: D.scolarite,
-    ecran: ECRAN_SCOLARITE,
+    ecran: '/finances/scolarite?vue=tarifs',
     async repondre(contexte) {
       const annee = await anneeScolaireCourante(contexte);
       const lignes = await contexte.prisma.inscription.findMany({
@@ -491,7 +507,7 @@ const scolarite: Question[] = [
         include: { personne: { select: { nom: true, prenom: true } } },
       });
       return {
-        texte: `${pluriel(lignes.length, 'inscrit n’a', 'inscrits n’ont')} pas d’échéancier : vérifiez qu'un tarif existe pour leur niveau et leur filière.`,
+        texte: `${pluriel(lignes.length, 'étudiant n’a', 'étudiants n’ont')} pas encore de mois à payer : il manque sans doute le prix de leur niveau.`,
         liste: liste(
           ['Étudiant', 'Niveau', 'Filière'],
           lignes.map((ligne) => [
@@ -522,12 +538,12 @@ function depensesPar(
 ): Question {
   return {
     id,
-    domaine: 'Dépenses et budget',
+    domaine: 'Dépenses',
     question,
     motsCles,
     droits: D.depenses,
     periode: true,
-    ecran: ECRAN_DEPENSES,
+    ecran: '/etats-de-besoin',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'annee');
       const lignes = await contexte.prisma.depense.findMany({
@@ -548,7 +564,7 @@ function depensesPar(
       );
       const total = somme(lignes.map(montantRetenu));
       return {
-        texte: `${quand}, ${montant(total)} de ${sesDepenses(contexte)}s engagées (${nb(lignes.length)}).`,
+        texte: `${quand}, ${montant(total)} pour ${pluriel(lignes.length, sesDepenses(contexte, 'dépense acceptée'))}.`,
         liste: liste(
           [colonne, 'Montant', 'Dépenses', 'Part'],
           groupes.map(([libelleGroupe, total2, nombre]) => [
@@ -566,7 +582,7 @@ function depensesPar(
 const depenses: Question[] = [
   depensesPar(
     'depenses-par-categorie-periode',
-    'Sur une période donnée, combien a-t-on dépensé par catégorie ?',
+    'Combien a-t-on dépensé par catégorie sur une période ?',
     ['catégorie', 'poste de dépense', 'nature', 'dépensé', 'charges'],
     'Catégorie',
     (depense) => depense.categorie.nom,
@@ -587,8 +603,8 @@ const depenses: Question[] = [
   ),
   {
     id: 'decaissements-par-mode',
-    domaine: 'Dépenses et budget',
-    question: 'Combien a-t-on décaissé, par mode de paiement ?',
+    domaine: 'Dépenses',
+    question: 'Combien de dépenses a-t-on payées en espèces, par virement… ?',
     motsCles: [
       'décaissé',
       'sorti',
@@ -597,10 +613,11 @@ const depenses: Question[] = [
       'virement',
       'chèque',
       'mode',
+      'paiement',
     ],
     droits: D.controleDepenses,
     periode: true,
-    ecran: ECRAN_DEPENSES,
+    ecran: '/depenses/execution',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
       const lignes = await contexte.prisma.decaissement.findMany({
@@ -613,9 +630,9 @@ const depenses: Question[] = [
       );
       const total = somme(lignes.map((ligne) => ligne.montant));
       return {
-        texte: `${quand}, ${montant(total)} décaissés en ${pluriel(lignes.length, 'paiement')}.`,
+        texte: `${quand}, ${montant(total)} payés en ${pluriel(lignes.length, 'fois')}.`,
         liste: liste(
-          ['Mode', 'Montant', 'Paiements', 'Part'],
+          ['Payé en', 'Montant', 'Paiements', 'Part'],
           groupes.map(([mode, total2, nombre]) => [
             mode,
             montant(total2),
@@ -628,20 +645,22 @@ const depenses: Question[] = [
   },
   {
     id: 'decaissements-liste',
-    domaine: 'Dépenses et budget',
-    question: 'Quels paiements de dépenses ont été faits sur une période ?',
+    domaine: 'Dépenses',
+    question: 'Quelles dépenses ont été payées sur une période ?',
     motsCles: [
       'décaissements',
       'paiements fournisseurs',
+      'combien dépensé',
+      'total des dépenses',
       'sorties',
       'liste',
       'payé à',
     ],
     droits: D.controleDepenses,
     periode: true,
-    ecran: ECRAN_DEPENSES,
+    ecran: '/depenses/execution',
     async repondre(contexte) {
-      const { bornes, quand } = await periodeDe(contexte, 'semaine');
+      const { bornes, quand } = await periodeDe(contexte, 'mois');
       const lignes = await contexte.prisma.decaissement.findMany({
         where: bornes ? { datePaiement: bornes } : {},
         include: {
@@ -656,16 +675,16 @@ const depenses: Question[] = [
         orderBy: { datePaiement: 'desc' },
       });
       return {
-        texte: `${quand}, ${pluriel(lignes.length, 'décaissement')} pour ${montant(somme(lignes.map((ligne) => ligne.montant)))}.`,
+        texte: `${quand}, ${lignes.length ? `${montant(somme(lignes.map((ligne) => ligne.montant)))} payés pour les dépenses, en ${pluriel(lignes.length, 'paiement')}` : "aucune dépense n'a été payée"}.${await phraseSalaires(contexte, bornes)}`,
         liste: liste(
-          ['Date', 'Dépense', 'Objet', 'Bénéficiaire', 'Montant', 'Payé par'],
+          ['Date', 'Pour quoi', 'À qui', 'Montant', 'Payé par', 'Numéro'],
           lignes.map((ligne) => [
             date(ligne.datePaiement),
-            ligne.depense.numero,
             ligne.depense.objet,
             ligne.depense.fournisseur?.nom ?? '—',
             montant(ligne.montant),
             ligne.payeParNom,
+            ligne.depense.numero,
           ]),
         ),
       };
@@ -673,11 +692,11 @@ const depenses: Question[] = [
   },
   {
     id: 'depenses-hors-budget',
-    domaine: 'Dépenses et budget',
-    question: 'Quelles dépenses ont été faites hors budget ?',
+    domaine: 'Dépenses',
+    question: "Quelles dépenses n'étaient pas prévues au budget ?",
     motsCles: ['hors budget', 'sans budget', 'dépassement', 'non prévu'],
     droits: D.depenses,
-    ecran: ECRAN_DEPENSES,
+    ecran: '/budget',
     async repondre(contexte) {
       const lignes = await contexte.prisma.depense.findMany({
         where: {
@@ -697,7 +716,7 @@ const depenses: Question[] = [
             ligne.objet,
             ligne.categorie.nom,
             montant(montantRetenu(ligne)),
-            libelle(ligne.statut),
+            etapeDepense(ligne.statut),
           ]),
         ),
       };
@@ -705,9 +724,8 @@ const depenses: Question[] = [
   },
   {
     id: 'depenses-double-validation',
-    domaine: 'Dépenses et budget',
-    question:
-      'Quelles dépenses attendent la validation finale (double signature) ?',
+    domaine: 'Dépenses',
+    question: 'Quelles dépenses attendent le deuxième accord ?',
     motsCles: [
       'validation finale',
       'double validation',
@@ -716,19 +734,16 @@ const depenses: Question[] = [
       'gros montant',
     ],
     droits: D.controleDepenses,
-    ecran: {
-      libelle: 'Validation des dépenses',
-      chemin: '/depenses/validation',
-    },
+    ecran: '/depenses/validation',
     async repondre({ prisma, maintenant }) {
       const lignes = await prisma.depense.findMany({
         where: { statut: 'VALIDATION_FINALE' },
         orderBy: { dateValidation1: 'asc' },
       });
       return {
-        texte: `${pluriel(lignes.length, 'dépense attend', 'dépenses attendent')} la validation finale, pour ${montant(somme(lignes.map(montantRetenu)))}.`,
+        texte: `${pluriel(lignes.length, 'dépense attend', 'dépenses attendent')} le deuxième accord, pour ${montant(somme(lignes.map(montantRetenu)))}.`,
         liste: liste(
-          ['Numéro', 'Objet', 'Montant', 'Première validation', 'Attente'],
+          ['Numéro', 'Objet', 'Montant', 'Premier accord', 'Attente'],
           lignes.map((ligne) => [
             ligne.numero,
             ligne.objet,
@@ -744,8 +759,8 @@ const depenses: Question[] = [
   },
   {
     id: 'receptions-non-conformes',
-    domaine: 'Dépenses et budget',
-    question: 'Quelles livraisons ont été reçues non conformes ?',
+    domaine: 'Dépenses',
+    question: "Quelles livraisons n'étaient pas bonnes ?",
     motsCles: [
       'non conforme',
       'livraison',
@@ -753,9 +768,11 @@ const depenses: Question[] = [
       'problème',
       'défaut',
       'manque',
+      'reçues',
+      'conformes',
     ],
     droits: D.depenses,
-    ecran: ECRAN_DEPENSES,
+    ecran: '/depenses/execution',
     async repondre(contexte) {
       const lignes = await contexte.prisma.depense.findMany({
         where: { ...porteeDepenses(contexte), receptionConforme: false },
@@ -763,9 +780,9 @@ const depenses: Question[] = [
         orderBy: { dateReception: 'desc' },
       });
       return {
-        texte: `${pluriel(lignes.length, 'réception non conforme', 'réceptions non conformes')}.`,
+        texte: `${pluriel(lignes.length, 'livraison avec un problème', 'livraisons avec un problème')}.`,
         liste: liste(
-          ['Numéro', 'Objet', 'Fournisseur', 'Reçue le', 'Commentaire'],
+          ['Numéro', 'Objet', 'Fournisseur', 'Reçue le', 'Problème'],
           lignes.map((ligne) => [
             ligne.numero,
             ligne.objet,
@@ -779,7 +796,7 @@ const depenses: Question[] = [
   },
   {
     id: 'dettes-fournisseurs',
-    domaine: 'Dépenses et budget',
+    domaine: 'Dépenses',
     question: 'Combien doit-on encore à nos fournisseurs ?',
     motsCles: [
       'dette',
@@ -787,9 +804,13 @@ const depenses: Question[] = [
       'reste à payer',
       'facture impayée',
       'on doit',
+      'fournisseur à payer',
+      'fournisseurs à payer',
+      'payer les fournisseurs',
+      'payer',
     ],
     droits: D.controleDepenses,
-    ecran: ECRAN_DEPENSES,
+    ecran: '/depenses/execution',
     async repondre({ prisma }) {
       const lignes = await prisma.depense.findMany({
         where: {
@@ -816,7 +837,7 @@ const depenses: Question[] = [
         (item) => item.reste,
       );
       return {
-        texte: `${montant(somme(restes.map((item) => item.reste)))} restent à payer sur ${pluriel(restes.length, 'dépense engagée', 'dépenses engagées')}.`,
+        texte: `${montant(somme(restes.map((item) => item.reste)))} restent à payer pour ${pluriel(restes.length, 'dépense acceptée')}.`,
         liste: liste(
           ['Fournisseur', 'Reste à payer', 'Dépenses'],
           groupes.map(([fournisseur, total, nombre]) => [
@@ -830,8 +851,8 @@ const depenses: Question[] = [
   },
   {
     id: 'delai-validation-depenses',
-    domaine: 'Dépenses et budget',
-    question: 'Combien de temps faut-il en moyenne pour valider une dépense ?',
+    domaine: 'Dépenses',
+    question: "Combien de temps faut-il pour avoir l'accord d'une dépense ?",
     motsCles: [
       'délai',
       'temps',
@@ -839,10 +860,12 @@ const depenses: Question[] = [
       'combien de jours',
       'validation',
       'rapidité',
+      'moyenne',
+      'valider',
     ],
     droits: D.controleDepenses,
     periode: true,
-    ecran: ECRAN_DEPENSES,
+    ecran: '/etats-de-besoin',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'annee');
       const lignes = await contexte.prisma.depense.findMany({
@@ -873,24 +896,25 @@ const depenses: Question[] = [
           ),
       );
       return {
-        texte: `${quand}, une dépense est validée en ${validation === null ? '—' : nb(validation)} jour(s) en moyenne après sa soumission${paiement === null ? '' : `, et payée en ${nb(paiement)} jour(s)`} (${pluriel(lignes.length, 'dépense')}).`,
+        texte: `${quand}, il faut en moyenne ${enJours(validation)} pour avoir l'accord${paiement === null ? '' : ` et ${enJours(paiement)} pour être payé`} (${pluriel(lignes.length, 'dépense')}).`,
       };
     },
   },
   {
     id: 'plus-grosses-depenses',
-    domaine: 'Dépenses et budget',
-    question: 'Quelles sont les plus grosses dépenses de l’exercice ?',
+    domaine: 'Dépenses',
+    question: "Quelles sont les plus grosses dépenses de l'année ?",
     motsCles: [
       'plus grosse',
       'plus chère',
       'gros montant',
       'top',
       'importante',
+      'exercice',
     ],
     droits: D.depenses,
     periode: true,
-    ecran: ECRAN_DEPENSES,
+    ecran: '/etats-de-besoin',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'annee');
       const lignes = await contexte.prisma.depense.findMany({
@@ -905,7 +929,7 @@ const depenses: Question[] = [
         .sort((a, b) => montantRetenu(b) - montantRetenu(a))
         .slice(0, 15);
       return {
-        texte: `${quand}, les ${nb(triees.length)} plus grosses ${sesDepenses(contexte)}s engagées.`,
+        texte: `${quand}, les ${nb(triees.length)} plus grosses dépenses acceptées${voitToutesDepenses(contexte) ? '' : ' (les vôtres)'}.`,
         liste: liste(
           ['Numéro', 'Objet', 'Catégorie', 'Montant', 'Étape'],
           triees.map((ligne) => [
@@ -913,7 +937,7 @@ const depenses: Question[] = [
             ligne.objet,
             ligne.categorie.nom,
             montant(montantRetenu(ligne)),
-            libelle(ligne.statut),
+            etapeDepense(ligne.statut),
           ]),
         ),
       };
@@ -921,12 +945,12 @@ const depenses: Question[] = [
   },
   {
     id: 'depenses-annulees',
-    domaine: 'Dépenses et budget',
+    domaine: 'Dépenses',
     question: 'Quelles dépenses ont été annulées, et pourquoi ?',
     motsCles: ['annulée', 'annulation', 'abandonnée', 'motif'],
     droits: D.depenses,
     periode: true,
-    ecran: ECRAN_DEPENSES,
+    ecran: '/etats-de-besoin',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'annee');
       const lignes = await contexte.prisma.depense.findMany({
@@ -940,7 +964,7 @@ const depenses: Question[] = [
       return {
         texte: `${quand}, ${pluriel(lignes.length, sesDepenses(contexte, 'dépense annulée'))}.`,
         liste: liste(
-          ['Numéro', 'Objet', 'Montant', 'Motif'],
+          ['Numéro', 'Objet', 'Montant', 'Raison'],
           lignes.map((ligne) => [
             ligne.numero,
             ligne.objet,
@@ -953,18 +977,19 @@ const depenses: Question[] = [
   },
   {
     id: 'brouillons-oublies',
-    domaine: 'Dépenses et budget',
+    domaine: 'Dépenses',
     question:
-      'Quelles demandes de dépense sont restées en brouillon depuis plus d’une semaine ?',
+      "Quelles demandes de dépense n'ont pas été envoyées depuis plus d'une semaine ?",
     motsCles: [
       'brouillon',
       'oubliée',
       'pas soumise',
       'en suspens',
       'non envoyée',
+      'restées',
     ],
     droits: D.depenses,
-    ecran: { libelle: 'États de besoin', chemin: '/etats-de-besoin' },
+    ecran: '/etats-de-besoin',
     async repondre(contexte) {
       const lignes = await contexte.prisma.depense.findMany({
         where: {
@@ -975,7 +1000,7 @@ const depenses: Question[] = [
         orderBy: { dateCreation: 'asc' },
       });
       return {
-        texte: `${pluriel(lignes.length, 'brouillon attend', 'brouillons attendent')} depuis plus de 7 jours.`,
+        texte: `${pluriel(lignes.length, 'demande attend', 'demandes attendent')} d'être envoyée${lignes.length > 1 ? 's' : ''} depuis plus de 7 jours.`,
         liste: liste(
           ['Numéro', 'Objet', 'Montant', 'Créé le', 'Par'],
           lignes.map((ligne) => [
@@ -991,8 +1016,8 @@ const depenses: Question[] = [
   },
   {
     id: 'budget-depasse',
-    domaine: 'Dépenses et budget',
-    question: 'Quelles lignes du budget sont presque épuisées ou dépassées ?',
+    domaine: 'Dépenses',
+    question: "Pour quelles catégories n'y a-t-il presque plus de budget ?",
     motsCles: [
       'dépassé',
       'épuisé',
@@ -1000,9 +1025,12 @@ const depenses: Question[] = [
       'alerte budget',
       '80 %',
       'consommé',
+      'lignes',
+      'épuisées',
+      'dépassées',
     ],
     droits: D.controleDepenses,
-    ecran: { libelle: 'Budget', chemin: '/budget' },
+    ecran: '/budget',
     async repondre({ prisma, maintenant }) {
       const exercice =
         (await prisma.exerciceBudgetaire.findFirst({
@@ -1016,7 +1044,7 @@ const depenses: Question[] = [
           where: { cloture: false },
           orderBy: { dateDebut: 'desc' },
         }));
-      if (!exercice) return { texte: 'Aucun exercice budgétaire ouvert.' };
+      if (!exercice) return { texte: 'Aucune année de budget n’est ouverte.' };
       const [lignes, engagees] = await Promise.all([
         prisma.ligneBudget.findMany({
           where: { exerciceId: exercice.id },
@@ -1047,9 +1075,9 @@ const depenses: Question[] = [
         .filter((item) => item.taux >= 0.8)
         .sort((a, b) => b.taux - a.taux);
       return {
-        texte: `${pluriel(alertes.length, 'ligne du budget', 'lignes du budget')} ${exercice.libelle} consommée${alertes.length > 1 ? 's' : ''} à 80 % ou plus.`,
+        texte: `${pluriel(alertes.length, 'catégorie a', 'catégories ont')} déjà utilisé 80 % de leur budget ${exercice.libelle}, ou plus.`,
         liste: liste(
-          ['Catégorie', 'Budget', 'Engagé', 'Consommé'],
+          ['Catégorie', 'Prévu', 'Accepté', 'Utilisé'],
           alertes.map((item) => [
             item.ligne.categorie.nom,
             montant(item.ligne.montant),
@@ -1062,7 +1090,7 @@ const depenses: Question[] = [
   },
   {
     id: 'categories-sans-budget',
-    domaine: 'Dépenses et budget',
+    domaine: 'Dépenses',
     question: 'Quelles catégories de dépense n’ont pas de budget cette année ?',
     motsCles: [
       'sans budget',
@@ -1071,19 +1099,19 @@ const depenses: Question[] = [
       'non budgétisé',
     ],
     droits: D.controleDepenses,
-    ecran: { libelle: 'Budget', chemin: '/budget' },
+    ecran: '/budget',
     async repondre({ prisma }) {
       const exercice = await prisma.exerciceBudgetaire.findFirst({
         where: { cloture: false },
         orderBy: { dateDebut: 'desc' },
       });
-      if (!exercice) return { texte: 'Aucun exercice budgétaire ouvert.' };
+      if (!exercice) return { texte: 'Aucune année de budget n’est ouverte.' };
       const categories = await prisma.categorieDepense.findMany({
         where: { actif: true, budgets: { none: { exerciceId: exercice.id } } },
         orderBy: { nom: 'asc' },
       });
       return {
-        texte: `${pluriel(categories.length, 'catégorie active n’a', 'catégories actives n’ont')} pas de ligne dans le budget ${exercice.libelle}.`,
+        texte: `${pluriel(categories.length, 'catégorie n’a', 'catégories n’ont')} rien de prévu dans le budget ${exercice.libelle}.`,
         liste: liste(
           ['Catégorie'],
           categories.map((categorie) => [categorie.nom]),
@@ -1093,9 +1121,8 @@ const depenses: Question[] = [
   },
   {
     id: 'payees-sans-preuve',
-    domaine: 'Dépenses et budget',
-    question:
-      'Quelles dépenses payées n’ont pas de facture ou de preuve de paiement jointe ?',
+    domaine: 'Dépenses',
+    question: 'À quelles dépenses payées manque-t-il la facture ou la preuve ?',
     motsCles: [
       'preuve',
       'facture',
@@ -1103,9 +1130,11 @@ const depenses: Question[] = [
       'justificatif',
       'contrôle',
       'audit',
+      'paiement',
+      'jointe',
     ],
     droits: D.controleDepenses,
-    ecran: ECRAN_DEPENSES,
+    ecran: '/depenses/execution',
     async repondre({ prisma }) {
       const lignes = await prisma.depense.findMany({
         where: { statut: { in: ['PAYEE', 'PAYEE_PARTIELLEMENT'] } },
@@ -1138,8 +1167,8 @@ const depenses: Question[] = [
   },
   {
     id: 'solde-tresorerie-periode',
-    domaine: 'Dépenses et budget',
-    question: 'Sur une période, combien est entré et combien est sorti ?',
+    domaine: 'Dépenses',
+    question: "Combien d'argent est entré et sorti sur une période ?",
     motsCles: [
       'entrées',
       'sorties',
@@ -1152,31 +1181,19 @@ const depenses: Question[] = [
     ],
     droits: ['view:reports', 'view:accounting', 'view:finance-settings'],
     periode: true,
-    ecran: { libelle: 'Journal', chemin: '/journal' },
+    ecran: '/journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
-      const [paiements, decaissements] = await Promise.all([
-        contexte.prisma.paiement.findMany({
-          where: {
-            typePaiement: { not: 'REPORT' },
-            ...(bornes ? { datePaiement: bornes } : {}),
-          },
-          select: { montant: true },
-        }),
-        contexte.prisma.decaissement.findMany({
-          where: bornes ? { datePaiement: bornes } : {},
-          select: { montant: true },
-        }),
-      ]);
-      const entrees = somme(paiements.map((ligne) => ligne.montant));
-      const sorties = somme(decaissements.map((ligne) => ligne.montant));
+      // Le même calcul que l'écran « Argent entré et sorti ».
+      const { totalEntrees, totalSorties, solde } =
+        await contexte.suivi.journal({
+          debut: bornes ? jourLocal(bornes.gte) : undefined,
+          fin: bornes
+            ? jourLocal(new Date(bornes.lt.getTime() - 1))
+            : undefined,
+        });
       return {
-        texte: `${quand}, ${montant(entrees)} sont entrés (net des annulations et remboursements) et ${montant(sorties)} sont sortis pour les dépenses : solde de ${montant(entrees - sorties)}.`,
-        chiffres: [
-          { libelle: 'Entrées', valeur: montant(entrees) },
-          { libelle: 'Sorties', valeur: montant(sorties) },
-          { libelle: 'Solde', valeur: montant(entrees - sorties) },
-        ],
+        texte: `${quand}, ${montant(totalEntrees)} sont entrés et ${montant(totalSorties)} sont sortis. ${solde < 0 ? `Il est sorti ${montant(-solde)} de plus.` : `Il reste ${montant(solde)}.`}`,
       };
     },
   },
@@ -1190,7 +1207,7 @@ const comptabilite: Question[] = [
     motsCles: ['solde', 'compte', 'numéro de compte', '571', '521', 'balance'],
     droits: D.comptabilite,
     parametre: { type: 'nom', libelle: 'Numéro ou libellé du compte' },
-    ecran: ECRAN_COMPTA,
+    ecran: '/comptabilite?vue=comptes',
     async repondre({ prisma, parametre }): Promise<Reponse> {
       const cherche = parametre?.trim() ?? '';
       if (cherche.length < 2)
@@ -1248,7 +1265,7 @@ const comptabilite: Question[] = [
       'total crédit',
     ],
     droits: D.comptabilite,
-    ecran: ECRAN_COMPTA,
+    ecran: '/comptabilite?vue=comptes',
     async repondre({ prisma }) {
       const lignes = await prisma.ligneEcriture.findMany({
         where: { ecriture: { statut: 'VALIDEE' } },
@@ -1294,7 +1311,7 @@ const comptabilite: Question[] = [
     motsCles: ['écritures', 'journal', 'période', 'saisies', 'volume'],
     droits: D.comptabilite,
     periode: true,
-    ecran: ECRAN_COMPTA,
+    ecran: '/comptabilite?vue=journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'semaine');
       const lignes = await contexte.prisma.ecritureComptable.findMany({
@@ -1307,7 +1324,7 @@ const comptabilite: Question[] = [
           ['Journal', 'Écritures'],
           totauxPar(
             lignes,
-            (ligne) => ligne.journal,
+            (ligne) => libelle(ligne.journal),
             () => 1,
           ).map(([journal, , nombre]) => [journal, nb(nombre)]),
         ),
@@ -1318,7 +1335,7 @@ const comptabilite: Question[] = [
     id: 'ecritures-par-origine',
     domaine: 'Comptabilité',
     question:
-      'D’où viennent les écritures comptables (caisse, dépenses, paie, saisie manuelle) ?',
+      "D'où viennent les écritures (paiements, dépenses, paie, à la main) ?",
     motsCles: [
       'origine',
       'source',
@@ -1326,10 +1343,12 @@ const comptabilite: Question[] = [
       'manuelle',
       'paie',
       'caisse',
+      'comptables',
+      'saisie',
     ],
     droits: D.comptabilite,
     periode: true,
-    ecran: ECRAN_COMPTA,
+    ecran: '/comptabilite?vue=journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
       const lignes = await contexte.prisma.ecritureComptable.findMany({
@@ -1337,9 +1356,9 @@ const comptabilite: Question[] = [
         select: { sourceType: true },
       });
       return {
-        texte: `${quand}, ${pluriel(lignes.length, 'écriture')}, par origine.`,
+        texte: `${quand}, ${pluriel(lignes.length, 'écriture')}.`,
         liste: liste(
-          ['Origine', 'Écritures', 'Part'],
+          ['Vient de', 'Écritures', 'Part'],
           totauxPar(
             lignes,
             (ligne) => libelle(ligne.sourceType),
@@ -1356,30 +1375,31 @@ const comptabilite: Question[] = [
   {
     id: 'ecritures-extournees',
     domaine: 'Comptabilité',
-    question:
-      'Quelles écritures ont été extournées (annulées par une écriture inverse) ?',
+    question: 'Quelles écritures ont été annulées ?',
     motsCles: [
       'extourne',
       'extournée',
       'contre-passation',
       'annulée',
       'inverse',
+      'extournées',
+      'écriture',
     ],
     droits: D.comptabilite,
-    ecran: ECRAN_COMPTA,
+    ecran: '/comptabilite?vue=journal',
     async repondre({ prisma }) {
       const lignes = await prisma.ecritureComptable.findMany({
         where: { extourneParId: { not: null } },
         orderBy: { date: 'desc' },
       });
       return {
-        texte: `${pluriel(lignes.length, 'écriture extournée', 'écritures extournées')}.`,
+        texte: `${pluriel(lignes.length, 'écriture annulée', 'écritures annulées')}.`,
         liste: liste(
           ['Numéro', 'Date', 'Journal', 'Libellé'],
           lignes.map((ligne) => [
             ligne.numero,
             date(ligne.date),
-            ligne.journal,
+            libelle(ligne.journal),
             ligne.libelle,
           ]),
         ),
@@ -1390,7 +1410,7 @@ const comptabilite: Question[] = [
     id: 'resultat-exercice',
     domaine: 'Comptabilité',
     question:
-      'Quel est le résultat (produits moins charges) depuis le début de l’année ?',
+      "L'école a-t-elle gagné ou perdu de l'argent depuis le début de l'année ?",
     motsCles: [
       'résultat',
       'bénéfice',
@@ -1401,52 +1421,21 @@ const comptabilite: Question[] = [
     ],
     droits: [...D.comptabilite, 'view:reports'],
     periode: true,
-    ecran: ECRAN_COMPTA,
-    async repondre(contexte) {
-      const { bornes, quand } = await periodeDe(contexte, 'annee');
-      const lignes = await contexte.prisma.ligneEcriture.findMany({
-        where: {
-          ecriture: { statut: 'VALIDEE', ...(bornes ? { date: bornes } : {}) },
-          compte: { classe: { in: [6, 7] } },
-        },
-        select: {
-          debit: true,
-          credit: true,
-          compte: { select: { classe: true } },
-        },
-      });
-      const charges = somme(
-        lignes
-          .filter((ligne) => ligne.compte.classe === 6)
-          .map((ligne) => Number(ligne.debit) - Number(ligne.credit)),
-      );
-      const produits = somme(
-        lignes
-          .filter((ligne) => ligne.compte.classe === 7)
-          .map((ligne) => Number(ligne.credit) - Number(ligne.debit)),
-      );
-      return {
-        texte: `${quand}, ${montant(produits)} de produits et ${montant(charges)} de charges : ${produits - charges >= 0 ? 'excédent' : 'déficit'} de ${montant(Math.abs(produits - charges))}.`,
-        chiffres: [
-          { libelle: 'Produits', valeur: montant(produits) },
-          { libelle: 'Charges', valeur: montant(charges) },
-          { libelle: 'Résultat', valeur: montant(produits - charges) },
-        ],
-      };
-    },
+    ecran: '/comptabilite?vue=etats',
+    repondre: (contexte) => recettesEtDepenses(contexte, 'annee'),
   },
   ...(
     [
       [
         6,
         'charges-par-compte',
-        'Quelles sont nos principales charges, compte par compte ?',
+        'Quelles sont nos plus grosses dépenses, compte par compte ?',
         ['charges', 'coûts', 'classe 6', 'dépenses comptables'],
       ],
       [
         7,
         'produits-par-compte',
-        'Quels sont nos principaux produits, compte par compte ?',
+        "D'où viennent nos recettes, compte par compte ?",
         ['produits', 'recettes', 'classe 7', 'revenus'],
       ],
     ] as const
@@ -1457,7 +1446,7 @@ const comptabilite: Question[] = [
     motsCles: [...motsCles],
     droits: D.comptabilite,
     periode: true,
-    ecran: ECRAN_COMPTA,
+    ecran: '/comptabilite?vue=etats',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'annee');
       const lignes = await contexte.prisma.ligneEcriture.findMany({
@@ -1481,7 +1470,7 @@ const comptabilite: Question[] = [
       );
       const total = somme(groupes.map(([, valeur]) => valeur));
       return {
-        texte: `${quand}, ${montant(total)} de ${classe === 6 ? 'charges' : 'produits'}.`,
+        texte: `${quand}, ${montant(total)} de ${classe === 6 ? 'dépenses' : 'recettes'}.`,
         liste: liste(
           ['Compte', 'Montant', 'Part'],
           groupes.map(([compte, valeur]) => [
@@ -1506,7 +1495,7 @@ const comptabilite: Question[] = [
       'anomalie',
     ],
     droits: D.comptabilite,
-    ecran: ECRAN_COMPTA,
+    ecran: '/comptabilite?vue=journal',
     async repondre({ prisma }) {
       const ecritures = await prisma.ecritureComptable.findMany({
         include: { lignes: { select: { debit: true, credit: true } } },
@@ -1540,10 +1529,10 @@ const comptabilite: Question[] = [
   {
     id: 'dernieres-ecritures',
     domaine: 'Comptabilité',
-    question: 'Quelles sont les dernières écritures saisies ?',
+    question: 'Quelles sont les dernières écritures ?',
     motsCles: ['dernières', 'récentes', 'saisies', 'nouvelles écritures'],
     droits: D.comptabilite,
-    ecran: ECRAN_COMPTA,
+    ecran: '/comptabilite?vue=journal',
     async repondre({ prisma }) {
       const lignes = await prisma.ecritureComptable.findMany({
         orderBy: { dateSaisie: 'desc' },
@@ -1551,13 +1540,13 @@ const comptabilite: Question[] = [
         include: { lignes: { select: { debit: true } } },
       });
       return {
-        texte: `Les ${nb(lignes.length)} dernières écritures saisies.`,
+        texte: `Les ${nb(lignes.length)} dernières écritures.`,
         liste: liste(
-          ['Numéro', 'Date', 'Journal', 'Libellé', 'Montant', 'Statut'],
+          ['Numéro', 'Date', 'Journal', 'Libellé', 'Montant', 'État'],
           lignes.map((ligne) => [
             ligne.numero,
             date(ligne.date),
-            ligne.journal,
+            libelle(ligne.journal),
             ligne.libelle,
             montant(somme(ligne.lignes.map((item) => item.debit))),
             libelle(ligne.statut),
@@ -1569,18 +1558,18 @@ const comptabilite: Question[] = [
   {
     id: 'mouvements-tresorerie-jour',
     domaine: 'Comptabilité',
-    question:
-      'Quels mouvements de trésorerie (caisse et banque) a-t-on enregistrés aujourd’hui ?',
+    question: "Qu'est-ce qui a bougé en caisse et en banque aujourd'hui ?",
     motsCles: [
       'trésorerie',
       'banque',
       'mouvements de trésorerie',
       'classe 5',
       'comptes de trésorerie',
+      'enregistrés',
     ],
     droits: D.comptabilite,
     periode: true,
-    ecran: ECRAN_COMPTA,
+    ecran: '/comptabilite?vue=comptes',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'jour');
       const lignes = await contexte.prisma.ligneEcriture.findMany({
@@ -1593,10 +1582,24 @@ const comptabilite: Question[] = [
           ecriture: { select: { libelle: true, date: true } },
         },
       });
-      const entrees = somme(lignes.map((ligne) => ligne.debit));
-      const sorties = somme(lignes.map((ligne) => ligne.credit));
+      // De la caisse à la banque, l'argent change seulement de place.
+      const soldes = new Map<string, number>();
+      for (const ligne of lignes)
+        soldes.set(
+          ligne.ecritureId,
+          somme([
+            soldes.get(ligne.ecritureId),
+            ligne.debit,
+            -Number(ligne.credit),
+          ]),
+        );
+      const mouvements = lignes.filter(
+        (ligne) => soldes.get(ligne.ecritureId) !== 0,
+      );
+      const entrees = somme(mouvements.map((ligne) => ligne.debit));
+      const sorties = somme(mouvements.map((ligne) => ligne.credit));
       return {
-        texte: `${quand}, ${montant(entrees)} sont entrés et ${montant(sorties)} sont sortis des comptes de trésorerie (${pluriel(lignes.length, 'mouvement')}).`,
+        texte: `${quand}, ${entrees ? `${montant(entrees)} sont entrés` : "rien n'est entré"} et ${sorties ? `${montant(sorties)} sont sortis` : "rien n'est sorti"}.${mouvements.length < lignes.length ? " L'argent passé de la caisse à la banque n'est pas compté." : ''}`,
         liste: liste(
           ['Date', 'Compte', 'Libellé', 'Entrée', 'Sortie'],
           lignes.map((ligne) => [

@@ -1,8 +1,9 @@
+import { CHAMPS_RECETTE, recettes, recettesPar } from '../../common/recettes';
 import { STATUTS_ENGAGES, montantRetenu } from '../../depenses/depenses.rules';
 import {
-  ENCAISSEMENTS,
   anneeAcademiqueCourante,
   date,
+  ENCAISSEMENTS,
   libelle,
   liste,
   montant,
@@ -11,6 +12,7 @@ import {
   nomClasse,
   pluriel,
   pourcent,
+  quandResultat,
   somme,
 } from '../assistant.outils';
 import type { Question } from '../assistant.types';
@@ -25,6 +27,7 @@ import {
   sesCours,
   tableauRepartition,
   totauxPar,
+  estPaiement,
 } from './aides';
 
 // Questions de contrôle et de suivi qui complètent les autres domaines.
@@ -42,18 +45,19 @@ const avecClasse = {
 export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
   {
     id: 'paiements-sans-recu',
-    domaine: 'Caisse et paiements',
-    question: 'Y a-t-il des encaissements sans numéro de reçu ?',
+    domaine: 'Paiements',
+    question: 'Y a-t-il des paiements sans numéro de reçu ?',
     motsCles: [
       'sans reçu',
       'reçu manquant',
       'contrôle',
       'numéro de reçu',
       'anomalie',
+      'encaissements',
     ],
     droits: D.remises,
     periode: true,
-    ecran: { libelle: 'Paiements', chemin: '/paiements' },
+    ecran: '/paiements?vue=journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'annee');
       const lignes = await contexte.prisma.paiement.findMany({
@@ -66,10 +70,10 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
       });
       return {
         texte: lignes.length
-          ? `${quand}, ${pluriel(lignes.length, 'encaissement n’a', 'encaissements n’ont')} pas de numéro de reçu.`
-          : `${quand}, tous les encaissements ont un numéro de reçu.`,
+          ? `${quand}, ${pluriel(lignes.length, 'paiement n’a', 'paiements n’ont')} pas de numéro de reçu.`
+          : `${quand}, tous les paiements ont un numéro de reçu.`,
         liste: liste(
-          ['Date', 'Type', 'Montant', 'Caissier'],
+          ['Date', 'Payé pour', 'Montant', 'Encaissé par'],
           lignes.map((ligne) => [
             date(ligne.datePaiement),
             libelle(ligne.typePaiement),
@@ -82,36 +86,36 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
   },
   {
     id: 'encaisse-par-classe',
-    domaine: 'Caisse et paiements',
+    domaine: 'Paiements',
     question: 'Combien chaque classe a-t-elle payé ?',
     motsCles: ['classe', 'payé', 'recette par classe', 'encaissé', 'rapporte'],
     droits: D.paiements,
     periode: true,
-    ecran: { libelle: 'Paiements', chemin: '/paiements' },
+    ecran: '/paiements?vue=journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'annee');
       const lignes = await contexte.prisma.paiement.findMany({
         where: {
-          typePaiement: { in: [...ENCAISSEMENTS] },
-          annulation: { is: null },
+          typePaiement: { in: [...ENCAISSEMENTS, 'ANNULATION'] },
           inscriptionId: { not: null },
           ...(bornes ? { datePaiement: bornes } : {}),
         },
-        select: { montant: true, inscription: { select: avecClasse } },
+        select: { ...CHAMPS_RECETTE, inscription: { select: avecClasse } },
       });
       const groupes = totauxPar(
-        lignes,
+        recettes(lignes),
         (ligne) =>
           ligne.inscription?.classe
             ? nomClasse(ligne.inscription.classe)
             : 'Sans classe',
         (ligne) => ligne.montant,
+        estPaiement,
       );
       const total = somme(lignes.map((ligne) => ligne.montant));
       return {
-        texte: `${quand}, ${montant(total)} encaissés auprès des étudiants inscrits.`,
+        texte: `${quand}, ${montant(total)} payés par les étudiants.`,
         liste: liste(
-          ['Classe', 'Montant', 'Versements', 'Part'],
+          ['Classe', 'Montant', 'Paiements', 'Part'],
           groupes.map(([classe, valeur, nombre]) => [
             classe,
             montant(valeur),
@@ -124,7 +128,7 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
   },
   {
     id: 'encaisse-mois-par-mois',
-    domaine: 'Caisse et paiements',
+    domaine: 'Paiements',
     question: 'Combien a-t-on encaissé chaque mois depuis la rentrée ?',
     motsCles: [
       'mois par mois',
@@ -136,26 +140,26 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
     ],
     droits: [...D.paiements, ...D.rapports],
     periode: true,
-    ecran: { libelle: 'Rapports', chemin: '/rapports' },
+    ecran: '/rapports?vue=activite',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'annee');
       const lignes = await contexte.prisma.paiement.findMany({
         where: {
-          typePaiement: { in: [...ENCAISSEMENTS] },
-          annulation: { is: null },
+          typePaiement: { in: [...ENCAISSEMENTS, 'ANNULATION'] },
           ...(bornes ? { datePaiement: bornes } : {}),
         },
-        select: { montant: true, datePaiement: true },
+        select: { ...CHAMPS_RECETTE, datePaiement: true },
       });
       const groupes = totauxPar(
-        lignes,
+        recettesPar(lignes, (ligne) => moisDe(ligne.datePaiement)),
         (ligne) => moisDe(ligne.datePaiement),
         (ligne) => ligne.montant,
+        estPaiement,
       ).sort((a, b) => ordreMois(a[0]).localeCompare(ordreMois(b[0])));
       return {
         texte: `${quand}, ${montant(somme(lignes.map((ligne) => ligne.montant)))} encaissés.`,
         liste: liste(
-          ['Mois', 'Encaissé', 'Versements'],
+          ['Mois', 'Encaissé', 'Paiements'],
           groupes.map(([mois, valeur, nombre]) => [
             mois,
             montant(valeur),
@@ -167,18 +171,19 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
   },
   {
     id: 'depenses-mois-par-mois',
-    domaine: 'Dépenses et budget',
-    question: 'Combien a-t-on engagé de dépenses chaque mois ?',
+    domaine: 'Dépenses',
+    question: 'Combien a-t-on dépensé chaque mois ?',
     motsCles: [
       'mois par mois',
       'évolution',
       'dépenses mensuelles',
       'tendance',
       'chaque mois',
+      'engagé',
     ],
     droits: D.depenses,
     periode: true,
-    ecran: { libelle: 'Dépenses', chemin: '/depenses/execution' },
+    ecran: '/etats-de-besoin',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'annee');
       const lignes = await contexte.prisma.depense.findMany({
@@ -195,9 +200,9 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
         (ligne) => montantRetenu(ligne),
       ).sort((a, b) => ordreMois(a[0]).localeCompare(ordreMois(b[0])));
       return {
-        texte: `${quand}, ${montant(somme(lignes.map((ligne) => montantRetenu(ligne))))} de dépenses engagées.`,
+        texte: `${quand}, ${montant(somme(lignes.map((ligne) => montantRetenu(ligne))))} de dépenses acceptées.`,
         liste: liste(
-          ['Mois', 'Engagé', 'Dépenses'],
+          ['Mois', 'Montant', 'Dépenses'],
           groupes.map(([mois, valeur, nombre]) => [
             mois,
             montant(valeur),
@@ -209,18 +214,20 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
   },
   {
     id: 'decaissements-par-payeur',
-    domaine: 'Dépenses et budget',
-    question: 'Qui a effectué les paiements de dépenses, et pour combien ?',
+    domaine: 'Dépenses',
+    question: 'Qui a payé les dépenses, et pour combien ?',
     motsCles: [
       'qui a payé',
       'payeur',
       'trésorier',
       'décaissements',
       'contrôle',
+      'effectué',
+      'paiements',
     ],
     droits: D.controleDepenses,
     periode: true,
-    ecran: { libelle: 'Dépenses', chemin: '/depenses/execution' },
+    ecran: '/depenses/execution',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
       const lignes = await contexte.prisma.decaissement.findMany({
@@ -228,7 +235,7 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
         select: { montant: true, payeParNom: true },
       });
       return {
-        texte: `${quand}, ${montant(somme(lignes.map((ligne) => ligne.montant)))} décaissés.`,
+        texte: `${quand}, ${montant(somme(lignes.map((ligne) => ligne.montant)))} payés.`,
         liste: liste(
           ['Payé par', 'Montant', 'Paiements'],
           totauxPar(
@@ -242,18 +249,19 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
   },
   {
     id: 'fournisseurs-sans-identifiant',
-    domaine: 'Dépenses et budget',
+    domaine: 'Dépenses',
     question:
-      'Quels fournisseurs actifs n’ont pas d’identifiant fiscal ou de téléphone ?',
+      'À quels fournisseurs manque-t-il le téléphone ou le numéro fiscal ?',
     motsCles: [
       'fournisseur',
       'NIU',
       'identifiant fiscal',
       'fiche incomplète',
       'contrôle',
+      'actifs',
     ],
     droits: D.controleDepenses,
-    ecran: { libelle: 'Dépenses', chemin: '/depenses/execution' },
+    ecran: '/finances/parametres?vue=fournisseurs',
     async repondre({ prisma }) {
       const lignes = await prisma.fournisseur.findMany({
         where: {
@@ -263,9 +271,9 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
         orderBy: { nom: 'asc' },
       });
       return {
-        texte: `${pluriel(lignes.length, 'fournisseur actif a', 'fournisseurs actifs ont')} une fiche incomplète.`,
+        texte: `${pluriel(lignes.length, 'fournisseur a', 'fournisseurs ont')} une fiche à compléter.`,
         liste: liste(
-          ['Fournisseur', 'Identifiant fiscal', 'Téléphone'],
+          ['Fournisseur', 'Numéro fiscal', 'Téléphone'],
           lignes.map((ligne) => [
             ligne.nom,
             ligne.identifiantFiscal ?? 'Manque',
@@ -277,8 +285,8 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
   },
   {
     id: 'notes-saisies-par-enseignant',
-    domaine: 'Notes et délibérations',
-    question: 'Qui a saisi des notes récemment, et combien ?',
+    domaine: 'Notes et résultats',
+    question: 'Qui a mis des notes récemment, et combien ?',
     motsCles: [
       'saisie des notes',
       'qui a saisi',
@@ -288,7 +296,7 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
     ],
     droits: D.notes,
     periode: true,
-    ecran: { libelle: 'Notes', chemin: '/academique/notes' },
+    ecran: '/academique/notes',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'semaine');
       const lignes = await contexte.prisma.note.findMany({
@@ -299,9 +307,9 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
         select: { saisieParNom: true },
       });
       return {
-        texte: `${quand}, ${pluriel(lignes.length, 'note saisie', 'notes saisies')}.`,
+        texte: `${quand}, ${pluriel(lignes.length, 'note mise', 'notes mises')}.`,
         liste: liste(
-          ['Saisi par', 'Notes'],
+          ['Par', 'Notes'],
           totauxPar(
             lignes,
             (ligne) => ligne.saisieParNom,
@@ -313,8 +321,8 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
   },
   {
     id: 'evaluations-sans-salle',
-    domaine: 'Notes et délibérations',
-    question: 'Quelles évaluations à venir n’ont ni salle ni surveillant ?',
+    domaine: 'Notes et résultats',
+    question: "Quels examens à venir n'ont ni salle ni surveillant ?",
     motsCles: [
       'salle',
       'surveillant',
@@ -322,9 +330,10 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
       'examen',
       'manque',
       'logistique',
+      'évaluations',
     ],
     droits: [...D.notes, ...D.structure],
-    ecran: { libelle: 'Notes', chemin: '/academique/notes' },
+    ecran: '/academique/notes?vue=examens',
     async repondre(contexte) {
       const lignes = await contexte.prisma.evaluation.findMany({
         where: {
@@ -343,7 +352,7 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
         orderBy: { date: 'asc' },
       });
       return {
-        texte: `${pluriel(lignes.length, 'évaluation des 30 prochains jours manque', 'évaluations des 30 prochains jours manquent')} de salle ou de surveillant.`,
+        texte: `${pluriel(lignes.length, 'examen des 30 prochains jours n’a', 'examens des 30 prochains jours n’ont')} pas de salle ou de surveillant.`,
         liste: liste(
           ['Date', 'Classe', 'Matière', 'Salle', 'Surveillant'],
           lignes.map((ligne) => [
@@ -359,19 +368,20 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
   },
   {
     id: 'seances-sans-pointage-enseignant',
-    domaine: 'Assiduité et emploi du temps',
+    domaine: 'Emploi du temps et présences',
     question:
-      'Quelles séances n’ont pas d’heure d’arrivée ou de départ de l’enseignant ?',
+      "Pour quels cours manque-t-il l'heure d'arrivée ou de départ du professeur ?",
     motsCles: [
       'pointage',
       'heure d’arrivée',
       'présence enseignant',
       'contrôle',
       'émargement',
+      'séances',
     ],
     droits: [...D.structure, ...D.rh],
     periode: true,
-    ecran: { libelle: 'Enseignement', chemin: '/academique/enseignement' },
+    ecran: '/academique/enseignement?vue=cahier',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
       const lignes = await contexte.prisma.seanceCours.findMany({
@@ -388,9 +398,9 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
         orderBy: { date: 'desc' },
       });
       return {
-        texte: `${quand}, ${pluriel(lignes.length, 'séance sans arrivée ou départ noté', 'séances sans arrivée ou départ notés')}.`,
+        texte: `${quand}, ${pluriel(lignes.length, 'cours', 'cours')} sans l'heure d'arrivée ou de départ du professeur.`,
         liste: liste(
-          ['Date', 'Enseignant', 'Classe', 'Matière'],
+          ['Date', 'Professeur', 'Classe', 'Matière'],
           lignes.map((ligne) => [
             date(ligne.date),
             nom(ligne.enseignant),
@@ -403,8 +413,8 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
   },
   {
     id: 'seances-jour-par-jour',
-    domaine: 'Assiduité et emploi du temps',
-    question: 'Combien de séances de cours ont eu lieu chaque jour ?',
+    domaine: 'Emploi du temps et présences',
+    question: 'Combien de cours ont eu lieu chaque jour ?',
     motsCles: [
       'séances',
       'chaque jour',
@@ -414,7 +424,7 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
     ],
     droits: D.academique,
     periode: true,
-    ecran: { libelle: 'Enseignement', chemin: '/academique/enseignement' },
+    ecran: '/academique/enseignement?vue=cahier',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'semaine');
       const lignes = await contexte.prisma.seanceCours.findMany({
@@ -436,9 +446,9 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
           .localeCompare(b[0].split('/').reverse().join('')),
       );
       return {
-        texte: `${quand}, ${pluriel(lignes.length, 'séance')} pour ${heuresDe(lignes.reduce((total, ligne) => total + ligne.dureeMinutes, 0))}.`,
+        texte: `${quand}, ${pluriel(lignes.length, 'cours')}, soit ${heuresDe(lignes.reduce((total, ligne) => total + ligne.dureeMinutes, 0))}.`,
         liste: liste(
-          ['Jour', 'Séances', 'Heures'],
+          ['Jour', 'Cours', 'Heures'],
           groupes.map(([jour, minutes, nombre]) => [
             jour,
             nb(nombre),
@@ -450,21 +460,27 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
   },
   {
     id: 'annonces-expirent',
-    domaine: 'Académique',
-    question:
-      'Quelles annonces aux étudiants expirent dans les 7 prochains jours ?',
-    motsCles: ['annonce', 'expire', 'fin', 'communication', 'étudiants'],
+    domaine: 'Classes et cours',
+    question: 'Quelles annonces seront retirées dans les 7 prochains jours ?',
+    motsCles: [
+      'annonce',
+      'expire',
+      'fin',
+      'communication',
+      'étudiants',
+      'expirent',
+    ],
     droits: ['view:announcements', 'view:academics'],
-    ecran: { libelle: 'Annonces', chemin: '/annonces' },
+    ecran: '/annonces',
     async repondre({ prisma, maintenant }) {
       const lignes = await prisma.annonce.findMany({
         where: { expireLe: { gte: maintenant, lt: dansJours(maintenant, 7) } },
         orderBy: { expireLe: 'asc' },
       });
       return {
-        texte: `${pluriel(lignes.length, 'annonce expire', 'annonces expirent')} dans les 7 prochains jours.`,
+        texte: `${pluriel(lignes.length, 'annonce sera retirée', 'annonces seront retirées')} dans les 7 prochains jours.`,
         liste: liste(
-          ['Titre', 'Importance', 'Expire le', 'Par'],
+          ['Titre', 'Importance', 'Retirée le', 'Par'],
           lignes.map((ligne) => [
             ligne.titre,
             libelle(ligne.importance),
@@ -477,8 +493,8 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
   },
   {
     id: 'annonces-publiees-periode',
-    domaine: 'Académique',
-    question: 'Combien d’annonces a-t-on publiées, et de quelle importance ?',
+    domaine: 'Classes et cours',
+    question: "Combien d'annonces a-t-on publiées ?",
     motsCles: [
       'annonces publiées',
       'communication',
@@ -488,7 +504,7 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
     ],
     droits: ['view:announcements', 'view:academics'],
     periode: true,
-    ecran: { libelle: 'Annonces', chemin: '/annonces' },
+    ecran: '/annonces',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
       const lignes = await contexte.prisma.annonce.findMany({
@@ -506,7 +522,7 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
   },
   {
     id: 'conges-refuses',
-    domaine: 'Ressources humaines',
+    domaine: 'Personnel',
     question: 'Quelles demandes de congé ont été refusées, et pourquoi ?',
     motsCles: [
       'congé refusé',
@@ -517,7 +533,7 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
     ],
     droits: D.rh,
     periode: true,
-    ecran: { libelle: 'Personnel', chemin: '/personnel' },
+    ecran: '/personnel?vue=dossiers',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'annee');
       const lignes = await contexte.prisma.conge.findMany({
@@ -543,7 +559,7 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
   },
   {
     id: 'presence-moyenne-personnel',
-    domaine: 'Ressources humaines',
+    domaine: 'Personnel',
     question:
       'Combien d’heures par jour le personnel est-il présent en moyenne ?',
     motsCles: [
@@ -555,7 +571,7 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
     ],
     droits: D.rh,
     periode: true,
-    ecran: { libelle: 'Personnel', chemin: '/personnel' },
+    ecran: '/personnel?vue=pointage',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
       const pointages = await contexte.prisma.pointagePersonnel.findMany({
@@ -579,9 +595,11 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
       }
       const toutes = [...durees.values()].flat();
       return {
-        texte: `${quand}, ${heuresDe(moyenne(toutes) ?? 0)} de présence par jour en moyenne (${pluriel(toutes.length, 'journée pointée', 'journées pointées')}).`,
+        texte: toutes.length
+          ? `${quand}, ${heuresDe(moyenne(toutes) ?? 0)} de présence par jour en moyenne (${pluriel(toutes.length, 'journée notée', 'journées notées')}).`
+          : `${quand}, aucune journée n'a son heure d'arrivée et son heure de départ.`,
         liste: liste(
-          ['Nom', 'Présence moyenne', 'Jours pointés'],
+          ['Nom', 'Présence moyenne', 'Jours notés'],
           [...durees.entries()]
             .sort((a, b) => (moyenne(a[1]) ?? 0) - (moyenne(b[1]) ?? 0))
             .map(([qui, valeurs]) => [
@@ -595,7 +613,7 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
   },
   {
     id: 'credits-acquis-par-classe',
-    domaine: 'Notes et délibérations',
+    domaine: 'Notes et résultats',
     question:
       'Combien de crédits les étudiants ont-ils validés en moyenne, par classe ?',
     motsCles: [
@@ -607,7 +625,7 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
       'classe',
     ],
     droits: [...D.jury, ...D.stats],
-    ecran: { libelle: 'Délibérations', chemin: '/academique/deliberations' },
+    ecran: '/academique/deliberations',
     async repondre(contexte) {
       const annee = await anneeAcademiqueCourante(contexte);
       const resultats = await contexte.prisma.resultatDeliberation.findMany({
@@ -630,7 +648,7 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
       });
       const groupes = new Map<string, { acquis: number[]; total: number }>();
       for (const resultat of resultats) {
-        const cle = `${nomClasse(resultat.deliberation.classe)} S${resultat.deliberation.semestre}`;
+        const cle = `${nomClasse(resultat.deliberation.classe)} · ${quandResultat(resultat.deliberation.semestre)}`;
         const groupe = groupes.get(cle) ?? {
           acquis: [],
           total: resultat.creditsTotal,
@@ -639,14 +657,9 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
         groupes.set(cle, groupe);
       }
       return {
-        texte: `Crédits validés en moyenne aux délibérations clôturées de cette année.`,
+        texte: `Crédits obtenus en moyenne, dans les résultats validés cette année.`,
         liste: liste(
-          [
-            'Classe et semestre',
-            'Crédits validés (moyenne)',
-            'Sur',
-            'Tout validé',
-          ],
+          ['Classe et semestre', 'Crédits obtenus', 'Sur', 'Tout validé'],
           [...groupes.entries()]
             .sort((a, b) => a[0].localeCompare(b[0]))
             .map(([cle, groupe]) => [

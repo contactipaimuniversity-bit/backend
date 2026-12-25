@@ -4,6 +4,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import type { Acteur } from '../common/acteur';
+import { parRessemblance, personnesCorrespondantes } from '../common/recherche';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsPushService } from './notifications-push.service';
 
@@ -23,7 +24,9 @@ function dateOuNull(value: unknown, libelle: string) {
     typeof value === 'string' || typeof value === 'number' ? value : NaN,
   );
   if (Number.isNaN(date.getTime()))
-    throw new BadRequestException(`${libelle} n'est pas une date valide`);
+    throw new BadRequestException(
+      `${libelle} n'est pas bonne : choisissez-la de nouveau`,
+    );
   return date;
 }
 
@@ -45,27 +48,29 @@ export class AnnoncesService {
     if (!partiel || body.titre !== undefined) {
       const titre = texte(body.titre);
       if (!titre)
-        throw new BadRequestException("Le titre de l'annonce est requis");
+        throw new BadRequestException("Écrivez le titre de l'annonce");
       if (titre.length > TITRE_MAX)
         throw new BadRequestException(
-          `Le titre dépasse ${TITRE_MAX} caractères`,
+          `Le titre est trop long : ${TITRE_MAX} lettres au plus`,
         );
       data.titre = titre;
     }
     if (!partiel || body.contenu !== undefined) {
       const contenu = texte(body.contenu);
       if (!contenu)
-        throw new BadRequestException("Le message de l'annonce est requis");
+        throw new BadRequestException("Écrivez le message de l'annonce");
       if (contenu.length > CONTENU_MAX)
         throw new BadRequestException(
-          `Le message dépasse ${CONTENU_MAX} caractères`,
+          `Le message est trop long : ${CONTENU_MAX} lettres au plus`,
         );
       data.contenu = contenu;
     }
     if (!partiel || body.importance !== undefined) {
       const importance = texte(body.importance) || 'NORMALE';
       if (!IMPORTANCES.includes(importance))
-        throw new BadRequestException('Importance inconnue');
+        throw new BadRequestException(
+          'Ce choix est inconnu : actualisez la page',
+        );
       data.importance = importance;
     }
     if (!partiel || body.epinglee !== undefined)
@@ -76,7 +81,7 @@ export class AnnoncesService {
         filiereId &&
         !(await this.prisma.filiere.count({ where: { id: filiereId } }))
       )
-        throw new BadRequestException('Filière introuvable');
+        throw new BadRequestException("Cette filière n'existe plus");
       data.filiereId = filiereId;
     }
     if (!partiel || body.niveau !== undefined)
@@ -87,7 +92,7 @@ export class AnnoncesService {
         classeId &&
         !(await this.prisma.classe.count({ where: { id: classeId } }))
       )
-        throw new BadRequestException('Classe introuvable');
+        throw new BadRequestException("Cette classe n'existe plus");
       data.classeId = classeId;
     }
     if (!partiel || body.personneId !== undefined) {
@@ -96,7 +101,7 @@ export class AnnoncesService {
         personneId &&
         !(await this.prisma.personne.count({ where: { id: personneId } }))
       )
-        throw new BadRequestException('Étudiant introuvable');
+        throw new BadRequestException("Cet étudiant n'existe plus");
       data.personneId = personneId;
       // Pour un étudiant précis, les autres cibles n'ont plus de sens.
       if (personneId) {
@@ -114,7 +119,7 @@ export class AnnoncesService {
     const expireLe = data.expireLe as Date | null | undefined;
     if (publieeLe && expireLe && expireLe <= publieeLe)
       throw new BadRequestException(
-        "La fin d'affichage doit venir après la publication",
+        'Le dernier jour doit être après le premier',
       );
     return data;
   }
@@ -185,18 +190,11 @@ export class AnnoncesService {
   async etudiants(rawQ: unknown) {
     const q = texte(rawQ);
     if (q.length < 2) return [];
-    const mots = q.split(/\s+/).filter(Boolean).slice(0, 4);
+    const trouves = await personnesCorrespondantes(this.prisma, q, {
+      voisins: true,
+    });
     const personnes = await this.prisma.personne.findMany({
-      where: {
-        matricule: { not: null },
-        AND: mots.map((mot) => ({
-          OR: [
-            { nom: { contains: mot, mode: 'insensitive' as const } },
-            { prenom: { contains: mot, mode: 'insensitive' as const } },
-            { matricule: { contains: mot, mode: 'insensitive' as const } },
-          ],
-        })),
-      },
+      where: { matricule: { not: null }, id: { in: trouves } },
       select: {
         id: true,
         nom: true,
@@ -216,10 +214,10 @@ export class AnnoncesService {
           },
         },
       },
-      orderBy: [{ nom: 'asc' }, { prenom: 'asc' }],
-      take: 15,
     });
-    return personnes.map((personne) => {
+    // Le nom le plus ressemblant d'abord.
+    const rangees = parRessemblance(personnes, trouves, ({ id }) => id);
+    return rangees.slice(0, 15).map((personne) => {
       const compte = personne.compteEtudiant;
       const actif = Boolean(compte?.motDePasse && !compte.desactiveLe);
       return {
@@ -285,7 +283,7 @@ export class AnnoncesService {
 
   async modifier(id: string, body: Body) {
     const existe = await this.prisma.annonce.findUnique({ where: { id } });
-    if (!existe) throw new NotFoundException('Annonce introuvable');
+    if (!existe) throw new NotFoundException("Cette annonce n'existe plus");
     const data = await this.donnees(body, true);
     const publieeLe = (data.publieeLe as Date | undefined) ?? existe.publieeLe;
     const expireLe =
@@ -294,7 +292,7 @@ export class AnnoncesService {
         : existe.expireLe;
     if (expireLe && expireLe <= publieeLe)
       throw new BadRequestException(
-        "La fin d'affichage doit venir après la publication",
+        'Le dernier jour doit être après le premier',
       );
     const annonce = await this.prisma.annonce.update({ where: { id }, data });
     // Une annonce programmée avancée à maintenant part tout de suite.
@@ -304,7 +302,7 @@ export class AnnoncesService {
 
   async supprimer(id: string) {
     const existe = await this.prisma.annonce.count({ where: { id } });
-    if (!existe) throw new NotFoundException('Annonce introuvable');
+    if (!existe) throw new NotFoundException("Cette annonce n'existe plus");
     await this.prisma.annonce.delete({ where: { id } });
     return { id };
   }

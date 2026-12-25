@@ -30,7 +30,7 @@ export function parseModePaiement(value: unknown): ModePaiement {
   const mode = MODES_PAIEMENT.find((item) => item === normalise);
   if (!mode)
     throw new BadRequestException(
-      `modePaiement doit etre parmi: ${MODES_PAIEMENT.join(', ')}`,
+      "Choisissez comment c'est payé : espèces, mobile money, virement ou chèque.",
     );
   return mode;
 }

@@ -30,6 +30,16 @@ import { niveauSuivant, niveauxConnus } from './niveaux';
 
 const PARAMETRES_ID = 'academique';
 const STATUTS_ANNEE = ['PREPARATION', 'EN_COURS', 'CLOTUREE'] as const;
+/** Un cours déjà commencé : des leçons ou des notes. Sa matière ne se supprime plus. */
+const COURS_COMMENCE = {
+  OR: [{ seances: { some: {} } }, { evaluations: { some: {} } }],
+};
+/** Les classes dont on attend encore les résultats de l'année : des étudiants, des matières, rien de validé. */
+const RESULTATS_ATTENDUS = {
+  inscriptions: { some: { statut: { not: 'ABANDONNEE' as const } } },
+  cours: { some: {} },
+  deliberations: { none: { semestre: 0, statut: 'CLOTUREE' as const } },
+};
 const JOURS = ['', 'lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi'];
 
 type Body = Record<string, unknown>;
@@ -117,7 +127,7 @@ export class StructureService {
     if (body.moyenneValidation !== undefined)
       data.moyenneValidation = parseNombre(
         body.moyenneValidation,
-        'La moyenne de validation',
+        'La moyenne pour réussir',
         1,
         20,
       );
@@ -155,33 +165,37 @@ export class StructureService {
 
   // ---------- Années ----------
 
-  annees() {
-    return this.prisma.anneeAcademique.findMany({
+  async annees() {
+    const annees = await this.prisma.anneeAcademique.findMany({
       orderBy: { dateDebut: 'desc' },
-      include: { _count: { select: { classes: true } } },
+      include: {
+        _count: { select: { classes: true } },
+        classes: { where: RESULTATS_ATTENDUS, select: { id: true } },
+      },
     });
+    // Ce qu'il reste à valider avant de pouvoir terminer l'année.
+    return annees.map(({ classes, ...annee }) => ({
+      ...annee,
+      resultatsAttendus: classes.length,
+    }));
   }
 
   async createAnnee(body: Body) {
     const libelle = texteRequis(body.libelle, "Le libellé de l'année");
     const [debut, fin] = libelle.split('-').map(Number);
     if (!/^\d{4}-\d{4}$/.test(libelle) || fin !== debut + 1)
-      throw new BadRequestException(
-        "Le libellé de l'année doit avoir la forme 2026-2027",
-      );
+      throw new BadRequestException("Écrivez l'année comme ceci : 2026-2027");
     const dateDebut = parseDate(body.dateDebut, 'La date de rentrée');
     const dateFin = parseDate(body.dateFin, "La date de fin d'année");
     if (dateFin <= dateDebut)
-      throw new BadRequestException(
-        'La date de fin doit suivre la date de rentrée',
-      );
+      throw new BadRequestException('La fin doit être après la rentrée');
     const finSemestre1 = this.finSemestre1(body, dateDebut, dateFin);
     const annee = await this.unique(
       () =>
         this.prisma.anneeAcademique.create({
           data: { libelle, dateDebut, dateFin, finSemestre1 },
         }),
-      'Cette année académique existe déjà',
+      'Cette année existe déjà',
     );
     // Les maquettes posées avant toute année la rejoignent ; sinon l'année
     // repart des maquettes de l'année la plus proche, modifiables sans effet
@@ -215,7 +229,7 @@ export class StructureService {
     const date = parseDate(body.finSemestre1, 'La fin du premier semestre');
     if (date <= dateDebut || date >= dateFin)
       throw new BadRequestException(
-        "La fin du premier semestre doit se situer entre la rentrée et la fin de l'année",
+        "La fin du premier semestre doit être entre la rentrée et la fin de l'année",
       );
     return date;
   }
@@ -245,7 +259,7 @@ export class StructureService {
     const annee = await this.prisma.anneeAcademique.findUnique({
       where: { id },
     });
-    if (!annee) throw new NotFoundException('Année académique introuvable');
+    if (!annee) throw new NotFoundException("Cette année n'existe plus");
     const data: Record<string, unknown> = {};
     if (body.dateDebut !== undefined)
       data.dateDebut = parseDate(body.dateDebut, 'La date de rentrée');
@@ -262,16 +276,12 @@ export class StructureService {
       if (statut === 'CLOTUREE' && annee.statut !== 'CLOTUREE') {
         // On ne ferme pas une année dont une classe attend encore ses résultats.
         const enAttente = await this.prisma.classe.findMany({
-          where: {
-            anneeAcademiqueId: id,
-            inscriptions: { some: {} },
-            deliberations: { none: { semestre: 0, statut: 'CLOTUREE' } },
-          },
+          where: { anneeAcademiqueId: id, ...RESULTATS_ATTENDUS },
           include: { filiere: true },
         });
         if (enAttente.length)
           throw new ConflictException(
-            `Délibération annuelle non clôturée pour : ${enAttente
+            `Les résultats de l'année ne sont pas encore validés pour : ${enAttente
               .map((classe) => this.nomClasse(classe))
               .join(', ')}`,
           );
@@ -289,12 +299,30 @@ export class StructureService {
     return niveauxConnus(this.prisma);
   }
 
+  // Les niveaux à l'écran, avec le nombre de classes qui s'en servent cette
+  // année : un niveau utilisé ne se ferme pas, et cela se dit d'avance.
+  async listeNiveaux() {
+    const [niveaux, classes] = await Promise.all([
+      this.niveaux(),
+      this.prisma.classe.groupBy({
+        by: ['niveau'],
+        where: { anneeAcademique: { statut: { not: 'CLOTUREE' } } },
+        _count: { _all: true },
+      }),
+    ]);
+    return niveaux.map((niveau) => ({
+      ...niveau,
+      classes:
+        classes.find((ligne) => ligne.niveau === niveau.code)?._count._all ?? 0,
+    }));
+  }
+
   async exigerNiveau(value: unknown): Promise<string> {
     const code = texteRequis(value, 'Le niveau', 1, 12);
     const niveau = (await this.niveaux()).find((item) => item.code === code);
     if (!niveau?.actif)
       throw new BadRequestException(
-        `Le niveau ${code} n'existe pas : ajoutez-le dans « Structure académique »`,
+        `Le niveau ${code} n'existe pas, ou il est fermé`,
       );
     return niveau.code;
   }
@@ -302,13 +330,13 @@ export class StructureService {
   private niveauData(body: Body) {
     return {
       ...(body.libelle !== undefined
-        ? { libelle: texteRequis(body.libelle, 'Le libellé', 2, 80) }
+        ? { libelle: texteRequis(body.libelle, 'Le nom', 2, 80) }
         : {}),
       ...(body.cycle !== undefined
-        ? { cycle: texteRequis(body.cycle, 'Le cycle', 2, 40) }
+        ? { cycle: texteRequis(body.cycle, 'Le diplôme préparé', 2, 40) }
         : {}),
       ...(body.rang !== undefined
-        ? { rang: parseEntier(body.rang, 'Le rang', 1, 12) }
+        ? { rang: parseEntier(body.rang, "L'année du diplôme", 1, 12) }
         : {}),
       ...(body.diplome !== undefined
         ? {
@@ -324,11 +352,11 @@ export class StructureService {
 
   async createNiveau(body: Body) {
     await this.niveaux();
-    const code = texteRequis(body.code, 'Le code', 1, 12)
+    const code = texteRequis(body.code, 'Le nom court', 1, 12)
       .toUpperCase()
       .replace(/\s+/g, '');
-    texteRequis(body.libelle, 'Le libellé', 2, 80);
-    parseEntier(body.rang, 'Le rang', 1, 12);
+    texteRequis(body.libelle, 'Le nom', 2, 80);
+    parseEntier(body.rang, "L'année du diplôme", 1, 12);
     return this.unique(
       () =>
         this.prisma.niveau.create({
@@ -338,13 +366,13 @@ export class StructureService {
             rang: number;
           },
         }),
-      'Ce code existe déjà, ou un autre niveau occupe ce rang dans le cycle',
+      'Ce nom court existe déjà, ou un autre niveau est déjà cette année du diplôme',
     );
   }
 
   async updateNiveau(id: string, body: Body) {
     const niveau = await this.prisma.niveau.findUnique({ where: { id } });
-    if (!niveau) throw new NotFoundException('Niveau introuvable');
+    if (!niveau) throw new NotFoundException("Ce niveau n'existe plus");
     if (body.actif === false) {
       // Un niveau qui porte des classes ouvertes ne se désactive pas.
       const classes = await this.prisma.classe.count({
@@ -355,7 +383,7 @@ export class StructureService {
       });
       if (classes)
         throw new ConflictException(
-          `${classes} classe(s) d'une année ouverte sont en ${niveau.code}`,
+          `${classes > 1 ? `${classes} classes de cette année sont` : 'Une classe de cette année est'} en ${niveau.code}`,
         );
     }
     return this.unique(
@@ -364,7 +392,7 @@ export class StructureService {
           where: { id },
           data: this.niveauData(body),
         }),
-      'Un autre niveau occupe déjà ce rang dans le cycle',
+      'Un autre niveau est déjà cette année du diplôme',
     );
   }
 
@@ -555,7 +583,7 @@ export class StructureService {
     const filiere = await this.prisma.filiere.findUnique({
       where: { id: texteRequis(body.filiereId, 'La filière', 1, 60) },
     });
-    if (!filiere) throw new NotFoundException('Filière introuvable');
+    if (!filiere) throw new NotFoundException("Cette filière n'existe plus");
     const concernees = await this.prisma.inscription.findMany({
       where: { filiere: texte, filiereId: null },
       select: { id: true },
@@ -578,7 +606,7 @@ export class StructureService {
     const pole = await this.prisma.pole.findUnique({
       where: { id: texteRequis(body.poleId, 'Le pôle', 1, 60) },
     });
-    if (!pole) throw new NotFoundException('Pôle introuvable');
+    if (!pole) throw new NotFoundException("Ce pôle n'existe plus");
     return { poleId: pole.id };
   }
 
@@ -660,7 +688,7 @@ export class StructureService {
             capacite:
               body.capacite === null || body.capacite === ''
                 ? null
-                : parseEntier(body.capacite, 'La capacité', 1, 5000),
+                : parseEntier(body.capacite, 'Le nombre de places', 1, 5000),
           }
         : {}),
       ...(body.actif !== undefined ? { actif: body.actif === true } : {}),
@@ -819,10 +847,15 @@ export class StructureService {
       }),
       this.prisma.filiere.findUnique({ where: { id: filiereId } }),
     ]);
-    if (!annee) throw new NotFoundException('Année académique introuvable');
+    if (!annee) throw new NotFoundException("Cette année n'existe plus");
     if (annee.statut === 'CLOTUREE')
-      throw new ConflictException('Cette année académique est clôturée');
-    if (!filiere?.actif) throw new BadRequestException('Filière indisponible');
+      throw new ConflictException(
+        'Cette année est terminée : plus rien ne peut y être changé',
+      );
+    if (!filiere?.actif)
+      throw new BadRequestException(
+        "Cette filière n'est plus utilisée : choisissez-en une autre",
+      );
     const classe = await this.unique(
       () =>
         this.prisma.classe.create({
@@ -836,7 +869,7 @@ export class StructureService {
               body.capacite === null ||
               body.capacite === ''
                 ? null
-                : parseEntier(body.capacite, 'La capacité', 1, 5000),
+                : parseEntier(body.capacite, 'Le nombre de places', 1, 5000),
           },
         }),
       'Cette classe existe déjà pour cette année',
@@ -854,10 +887,10 @@ export class StructureService {
       where: { id: classeId },
       include: { anneeAcademique: true, filiere: true },
     });
-    if (!classe) throw new NotFoundException('Classe introuvable');
+    if (!classe) throw new NotFoundException("Cette classe n'existe plus");
     if (classe.anneeAcademique.statut === 'CLOTUREE')
       throw new ConflictException(
-        `L'année ${classe.anneeAcademique.libelle} est clôturée : plus aucune modification n'y est possible`,
+        `L'année ${classe.anneeAcademique.libelle} est terminée : plus rien ne peut y être changé`,
       );
     return classe;
   }
@@ -907,7 +940,7 @@ export class StructureService {
         deliberations: { select: { semestre: true, statut: true } },
       },
     });
-    if (!classe) throw new NotFoundException('Classe introuvable');
+    if (!classe) throw new NotFoundException("Cette classe n'existe plus");
     return { ...classe, nom: this.nomClasse(classe) };
   }
 
@@ -958,7 +991,7 @@ export class StructureService {
         ]
       : [];
     if (!ids.length)
-      throw new BadRequestException('Sélectionnez au moins un étudiant');
+      throw new BadRequestException('Choisissez au moins un étudiant');
     const resultat = await this.prisma.$transaction(async (transaction) => {
       const classe = await this.classeOuverte(classeId, transaction);
       const inscriptions = await transaction.inscription.findMany({
@@ -966,13 +999,13 @@ export class StructureService {
         include: { personne: true },
       });
       if (inscriptions.length !== ids.length)
-        throw new NotFoundException('Inscription introuvable');
+        throw new NotFoundException("Cette inscription n'existe plus");
       for (const inscription of inscriptions) {
         const nom = `${inscription.personne.prenom} ${inscription.personne.nom}`;
         if (inscription.classeId)
           throw new ConflictException(`${nom} est déjà dans une classe`);
         if (inscription.statut === 'ABANDONNEE')
-          throw new ConflictException(`L'inscription de ${nom} est abandonnée`);
+          throw new ConflictException(`${nom} a quitté l'école`);
         if (
           inscription.anneeScolaire !== classe.anneeAcademique.libelle ||
           inscription.niveau !== classe.niveau
@@ -987,7 +1020,7 @@ export class StructureService {
         });
         if (effectif + ids.length > classe.capacite)
           throw new ConflictException(
-            `Capacité dépassée : ${classe.capacite} places, ${effectif} occupées`,
+            `Il n'y a pas assez de places : ${classe.capacite} places, ${effectif} déjà prises`,
           );
       }
       // L'affectation fixe la filière de l'inscription : celle de la classe.
@@ -1018,7 +1051,14 @@ export class StructureService {
     const inscription = await this.prisma.inscription.findFirst({
       where: { id: inscriptionId, classeId },
       include: {
-        _count: { select: { notes: true, absences: true, resultats: true } },
+        _count: {
+          select: {
+            notes: true,
+            absences: true,
+            retards: true,
+            resultats: true,
+          },
+        },
       },
     });
     if (!inscription)
@@ -1026,11 +1066,12 @@ export class StructureService {
     if (
       inscription._count.notes +
         inscription._count.absences +
+        inscription._count.retards +
         inscription._count.resultats >
       0
     )
       throw new ConflictException(
-        "Cet étudiant a déjà des notes ou des absences dans la classe : il ne peut plus en être retiré. Marquez son inscription « abandonnée » s'il a quitté l'établissement.",
+        "Il y a déjà des notes ou des absences dans cette classe : on ne peut plus l'en retirer. Pour un départ, choisissez « Départ de l'école » dans sa fiche.",
       );
     // Un retrait corrige une erreur d'affectation : ce passage n'a pas eu lieu.
     await this.prisma.$transaction([
@@ -1060,10 +1101,11 @@ export class StructureService {
         classe: { include: { filiere: true, anneeAcademique: true } },
       },
     });
-    if (!inscription) throw new NotFoundException('Inscription introuvable');
+    if (!inscription)
+      throw new NotFoundException("Cette inscription n'existe plus");
     if (inscription.statut === 'ABANDONNEE')
       throw new ConflictException(
-        "L'inscription de cet étudiant est abandonnée",
+        "Cette personne a quitté l'école : notez d'abord son retour dans sa fiche",
       );
     return inscription;
   }
@@ -1181,14 +1223,16 @@ export class StructureService {
       );
     if (inscription.classe) {
       if (inscription.classe.anneeAcademique.statut === 'CLOTUREE')
-        throw new ConflictException('Cette année académique est clôturée');
+        throw new ConflictException(
+          'Cette année est terminée : plus rien ne peut y être changé',
+        );
       const manquants = await this.semestresNonDeliberes(
         inscriptionId,
         inscription.classe.id,
       );
       if (manquants.length)
         throw new ConflictException(
-          `${inscription.personne.prenom} ${inscription.personne.nom} a déjà des notes en ${this.nomClasse(inscription.classe)} : clôturez d'abord la délibération du semestre ${manquants.join(' et ')} de cette classe, ses résultats y seront gardés`,
+          `${inscription.personne.prenom} ${inscription.personne.nom} a déjà des notes en ${this.nomClasse(inscription.classe)} : validez d'abord les résultats du semestre ${manquants.join(' et ')} de cette classe, ils seront gardés`,
         );
     }
     const motif =
@@ -1284,9 +1328,9 @@ export class StructureService {
                     creee: true,
                   },
             bloque: !inscription.filiereRef
-              ? "Sa filière n'est pas rattachée à la structure académique"
+              ? "Sa filière n'est pas connue : corrigez-la dans sa fiche"
               : manquants.length
-                ? `Semestre ${manquants.join(' et ')} à délibérer d'abord dans ${this.nomClasse(classe)}`
+                ? `Les résultats du semestre ${manquants.join(' et ')} de ${this.nomClasse(classe)} sont à valider d'abord`
                 : null,
           };
         }),
@@ -1304,7 +1348,7 @@ export class StructureService {
         : [],
     );
     if (!choisis.size)
-      throw new BadRequestException('Sélectionnez au moins un étudiant');
+      throw new BadRequestException('Choisissez au moins un étudiant');
     const classe = await this.classeTroncCommun(classeId);
     const motif =
       typeof body.motif === 'string' && body.motif.trim()
@@ -1371,7 +1415,7 @@ export class StructureService {
     const annee = await this.prisma.anneeAcademique.findUnique({
       where: { id: anneeId },
     });
-    if (!annee) throw new NotFoundException('Année académique introuvable');
+    if (!annee) throw new NotFoundException("Cette année n'existe plus");
     return annee;
   }
 
@@ -1380,7 +1424,7 @@ export class StructureService {
   ) {
     if (annee?.statut === 'CLOTUREE')
       throw new ConflictException(
-        `L'année ${annee.libelle} est clôturée : sa maquette ne se modifie plus`,
+        `L'année ${annee.libelle} est terminée : ses matières ne changent plus`,
       );
   }
 
@@ -1388,12 +1432,25 @@ export class StructureService {
     const annee = await this.anneeMaquette(anneeId);
     const unites = await this.prisma.uniteEnseignement.findMany({
       where: { filiereId, niveau, anneeAcademiqueId: annee?.id ?? null },
-      include: { matieres: { orderBy: { code: 'asc' } } },
+      include: {
+        matieres: {
+          orderBy: { code: 'asc' },
+          include: {
+            _count: { select: { cours: { where: COURS_COMMENCE } } },
+          },
+        },
+      },
       orderBy: [{ semestre: 'asc' }, { ordre: 'asc' }, { code: 'asc' }],
     });
     return {
       annee,
-      unites,
+      unites: unites.map((unite) => ({
+        ...unite,
+        matieres: unite.matieres.map(({ _count, ...matiere }) => ({
+          ...matiere,
+          commencee: _count.cours > 0,
+        })),
+      })),
       // Un semestre compte normalement 30 crédits.
       credits: [1, 2].map((semestre) => ({
         semestre,
@@ -1451,10 +1508,7 @@ export class StructureService {
     const existante = await this.prisma.uniteEnseignement.findFirst({
       where: { anneeAcademiqueId: annee?.id ?? null, filiereId, niveau, code },
     });
-    if (existante)
-      throw new ConflictException(
-        'Une unité porte déjà ce code dans cette maquette',
-      );
+    if (existante) throw new ConflictException('Une unité a déjà ce code');
     return this.unique(
       () =>
         this.prisma.uniteEnseignement.create({
@@ -1472,7 +1526,7 @@ export class StructureService {
                 : parseEntier(body.ordre, "L'ordre", 0, 999),
           },
         }),
-      'Une unité porte déjà ce code dans cette maquette',
+      'Une unité a déjà ce code',
     );
   }
 
@@ -1484,7 +1538,7 @@ export class StructureService {
         _count: { select: { matieres: true } },
       },
     });
-    if (!unite) throw new NotFoundException('Unité introuvable');
+    if (!unite) throw new NotFoundException("Cette unité n'existe plus");
     this.refuserAnneeCloturee(unite.anneeAcademique);
     return unite;
   }
@@ -1510,7 +1564,7 @@ export class StructureService {
               : {}),
           },
         }),
-      'Une unité porte déjà ce code dans cette maquette',
+      'Une unité a déjà ce code',
     );
   }
 
@@ -1637,9 +1691,7 @@ export class StructureService {
       (unite) => !choisies || choisies.has(unite.code),
     );
     if (!unites.length)
-      throw new BadRequestException(
-        "La maquette à copier n'a aucune unité d'enseignement",
-      );
+      throw new BadRequestException("Il n'y a aucune matière à copier");
     const cibles: CibleMaquette[] = [];
     for (const item of Array.isArray(body.cibles)
       ? (body.cibles as Body[])
@@ -1649,7 +1701,7 @@ export class StructureService {
           id: texteRequis(item?.filiereId, 'La filière de destination'),
         },
       });
-      if (!filiere) throw new NotFoundException('Filière introuvable');
+      if (!filiere) throw new NotFoundException("Cette filière n'existe plus");
       const cible = {
         anneeId: anneeCible?.id ?? null,
         filiereId: filiere.id,
@@ -1664,7 +1716,7 @@ export class StructureService {
     }
     if (!cibles.length)
       throw new BadRequestException(
-        'Choisissez au moins une maquette de destination, différente de la source',
+        'Choisissez au moins une autre filière ou un autre niveau',
       );
     const bilan = await this.prisma.$transaction(async (transaction) => {
       const total = { maquettes: 0, unites: 0, matieres: 0, dejaPresentes: 0 };
@@ -1738,15 +1790,19 @@ export class StructureService {
     const filiere = await this.prisma.filiere.findUnique({
       where: { id: texteRequis(body.filiereId, 'La filière') },
     });
-    if (!filiere) throw new NotFoundException('Filière introuvable');
+    if (!filiere) throw new NotFoundException("Cette filière n'existe plus");
     const niveau = await this.exigerNiveau(body.niveau);
     const lignes = Array.isArray(body.lignes) ? (body.lignes as Body[]) : [];
     if (!lignes.length) throw new BadRequestException('Le fichier est vide');
     if (lignes.length > 1000)
-      throw new BadRequestException('Le fichier dépasse 1 000 lignes');
+      throw new BadRequestException(
+        'Le fichier est trop long : 1 000 lignes au plus',
+      );
     const unites = new Map<string, UniteMaquette>();
     lignes.forEach((ligne, index) => {
-      const ou = `Ligne ${index + 1}`;
+      // Le numéro de la ligne dans la feuille Excel, quand il est donné.
+      const numero = Number(ligne?.numero);
+      const ou = `Ligne ${Number.isInteger(numero) && numero > 0 ? numero : index + 1}`;
       try {
         const code = texteRequis(
           ligne?.codeUnite,
@@ -1785,19 +1841,23 @@ export class StructureService {
           ),
           volumeHoraire: parseEntier(
             vide(ligne.volumeHoraire) ? 0 : ligne.volumeHoraire,
-            'Le volume horaire',
+            "Le nombre d'heures",
             0,
             1000,
           ),
         };
         if (unite.matieres.some((item) => item.code === matiere.code))
           throw new BadRequestException(
-            `la matière ${matiere.code} apparaît deux fois dans l'unité ${code}`,
+            `la matière « ${matiere.nom} » est écrite deux fois dans « ${unite.nom} »`,
           );
         unite.matieres.push(matiere);
       } catch (error) {
+        const raison =
+          error instanceof Error
+            ? error.message
+            : "cette ligne n'est pas lisible";
         throw new BadRequestException(
-          `${ou} : ${error instanceof Error ? error.message : 'ligne invalide'}`,
+          `${ou}. ${raison.charAt(0).toUpperCase()}${raison.slice(1)}`,
         );
       }
     });
@@ -1863,7 +1923,7 @@ export class StructureService {
             ),
             volumeHoraire: parseEntier(
               body.volumeHoraire ?? 0,
-              'Le volume horaire',
+              "Le nombre d'heures",
               0,
               1000,
             ),
@@ -1884,7 +1944,7 @@ export class StructureService {
       where: { id },
       include: { ue: { include: { anneeAcademique: true } } },
     });
-    if (!matiere) throw new NotFoundException('Matière introuvable');
+    if (!matiere) throw new NotFoundException("Cette matière n'existe plus");
     this.refuserAnneeCloturee(matiere.ue.anneeAcademique);
     return matiere;
   }
@@ -1916,7 +1976,7 @@ export class StructureService {
               ? {
                   volumeHoraire: parseEntier(
                     body.volumeHoraire,
-                    'Le volume horaire',
+                    "Le nombre d'heures",
                     0,
                     1000,
                   ),
@@ -1941,14 +2001,11 @@ export class StructureService {
   async removeMatiere(id: string) {
     await this.matiereModifiable(id);
     const utilises = await this.prisma.cours.count({
-      where: {
-        matiereId: id,
-        OR: [{ seances: { some: {} } }, { evaluations: { some: {} } }],
-      },
+      where: { matiereId: id, ...COURS_COMMENCE },
     });
     if (utilises > 0)
       throw new ConflictException(
-        'Cette matière a déjà des séances ou des notes : désactivez-la au lieu de la supprimer',
+        'Cette matière a déjà des cours ou des notes : elle ne peut plus être supprimée, seulement arrêtée',
       );
     await this.prisma.$transaction([
       this.prisma.cours.deleteMany({ where: { matiereId: id } }),
@@ -1979,10 +2036,15 @@ export class StructureService {
         enseignant: true,
       },
     });
-    if (!cours) throw new NotFoundException('Cours introuvable');
+    if (!cours)
+      throw new NotFoundException(
+        "Cette matière n'existe plus dans cette classe",
+      );
     const restreint = await this.enseignantRestreint(acteur);
     if (restreint && cours.enseignantId !== restreint)
-      throw new ForbiddenException('Ce cours ne vous est pas attribué');
+      throw new ForbiddenException(
+        "Cette matière est donnée par un autre professeur : vous ne pouvez pas l'ouvrir",
+      );
     return cours;
   }
 
@@ -2018,9 +2080,23 @@ export class StructureService {
         { matiere: { code: 'asc' } },
       ],
     });
+    const valides = await this.prisma.deliberation.findMany({
+      where: {
+        classeId: { in: [...new Set(cours.map((item) => item.classeId))] },
+        statut: 'CLOTUREE',
+      },
+      select: { classeId: true, semestre: true },
+    });
+    const semestres = new Set(
+      valides.map((item) => `${item.classeId}|${item.semestre}`),
+    );
     return cours.map(({ seances, ...item }) => ({
       ...item,
       classeNom: this.nomClasse(item.classe),
+      // Semestre validé ou année terminée : ses notes ne changent plus.
+      termine:
+        item.classe.anneeAcademique.statut === 'CLOTUREE' ||
+        semestres.has(`${item.classeId}|${item.matiere.ue.semestre}`),
       // Avancement du programme : heures tenues face au volume prévu.
       heuresFaites:
         Math.round(
@@ -2038,7 +2114,10 @@ export class StructureService {
       where: { id },
       include: { matiere: true, classe: true },
     });
-    if (!cours) throw new NotFoundException('Cours introuvable');
+    if (!cours)
+      throw new NotFoundException(
+        "Cette matière n'existe plus dans cette classe",
+      );
     const autres = await this.prisma.cours.findMany({
       where: {
         id: { not: id },
@@ -2065,7 +2144,10 @@ export class StructureService {
 
   async updateCours(id: string, body: Body) {
     const cours = await this.prisma.cours.findUnique({ where: { id } });
-    if (!cours) throw new NotFoundException('Cours introuvable');
+    if (!cours)
+      throw new NotFoundException(
+        "Cette matière n'existe plus dans cette classe",
+      );
     await this.classeOuverte(cours.classeId);
     const enseignantId =
       typeof body.enseignantId === 'string' && body.enseignantId
@@ -2081,7 +2163,7 @@ export class StructureService {
         !enseignant.categorie.startsWith('ENSEIGNANT')
       )
         throw new BadRequestException(
-          'Choisissez un enseignant en activité dans le personnel',
+          "Choisissez un professeur qui travaille encore à l'école",
         );
       // Les créneaux déjà posés ne doivent pas mettre cet enseignant à deux endroits.
       const creneaux = await this.prisma.creneau.findMany({
@@ -2242,7 +2324,7 @@ export class StructureService {
       const quand = `le ${JOURS[autre.jour]} de ${autre.heureDebut} à ${autre.heureFin}`;
       const quoi = `${autre.cours.matiere.nom} (${this.nomClasse(autre.cours.classe)})`;
       if (enseignantId && autre.cours.enseignantId === enseignantId)
-        throw new ConflictException(`L'enseignant a déjà ${quoi} ${quand}`);
+        throw new ConflictException(`Le professeur a déjà ${quoi} ${quand}`);
       if (enseignantSeulement) continue;
       if (autre.cours.classeId === classeId)
         throw new ConflictException(`La classe a déjà ${quoi} ${quand}`);
@@ -2253,31 +2335,76 @@ export class StructureService {
     }
   }
 
-  async createCreneau(body: Body) {
-    const coursId = texteRequis(body.coursId, 'Le cours');
-    const cours = await this.prisma.cours.findUnique({
-      where: { id: coursId },
+  // Toute la semaine de l'école, en court : l'écran montre ce qui est déjà pris
+  // et propose une heure libre, plutôt que de refuser après coup.
+  async semaineOccupee(classeId?: string) {
+    const classe = await this.prisma.classe.findUnique({
+      where: { id: classeId ?? '' },
+      select: { anneeAcademiqueId: true },
     });
-    if (!cours) throw new NotFoundException('Cours introuvable');
-    await this.classeOuverte(cours.classeId);
-    const creneau = {
-      coursId,
+    if (!classe) throw new NotFoundException("Cette classe n'existe plus");
+    const creneaux = await this.prisma.creneau.findMany({
+      where: { cours: { classe: classe } },
+      include: {
+        cours: {
+          include: {
+            matiere: { select: { nom: true } },
+            classe: { include: { filiere: true } },
+          },
+        },
+      },
+      orderBy: [{ jour: 'asc' }, { heureDebut: 'asc' }],
+    });
+    return creneaux.map((creneau) => ({
+      id: creneau.id,
+      regroupement: creneau.regroupement,
+      jour: creneau.jour,
+      heureDebut: creneau.heureDebut,
+      heureFin: creneau.heureFin,
+      salleId: creneau.salleId,
+      enseignantId: creneau.cours.enseignantId,
+      classeId: creneau.cours.classeId,
+      classe: this.nomClasse(creneau.cours.classe),
+      matiere: creneau.cours.matiere.nom,
+    }));
+  }
+
+  // Le jour, les heures et la salle d'un cours de la semaine.
+  private async placeDansLaSemaine(body: Body) {
+    const place = {
       jour: parseEntier(body.jour, 'Le jour', 1, 6),
       heureDebut: parseHeure(body.heureDebut, "L'heure de début"),
       heureFin: parseHeure(body.heureFin, "L'heure de fin"),
       salleId:
         typeof body.salleId === 'string' && body.salleId ? body.salleId : null,
     };
-    if (minutes(creneau.heureFin) <= minutes(creneau.heureDebut))
+    if (minutes(place.heureFin) <= minutes(place.heureDebut))
       throw new BadRequestException(
-        "L'heure de fin doit suivre l'heure de début",
+        "L'heure de fin doit être après l'heure de début",
       );
-    if (creneau.salleId) {
+    if (place.salleId) {
       const salle = await this.prisma.salle.findUnique({
-        where: { id: creneau.salleId },
+        where: { id: place.salleId },
       });
-      if (!salle?.actif) throw new BadRequestException('Salle indisponible');
+      if (!salle?.actif)
+        throw new BadRequestException(
+          "Cette salle n'est plus utilisée : choisissez-en une autre",
+        );
     }
+    return place;
+  }
+
+  async createCreneau(body: Body) {
+    const coursId = texteRequis(body.coursId, 'Le cours');
+    const cours = await this.prisma.cours.findUnique({
+      where: { id: coursId },
+    });
+    if (!cours)
+      throw new NotFoundException(
+        "Cette matière n'existe plus dans cette classe",
+      );
+    await this.classeOuverte(cours.classeId);
+    const creneau = { coursId, ...(await this.placeDansLaSemaine(body)) };
     // Cours commun : le même créneau pour d'autres classes de l'année, chacune
     // avec son propre cours de cette matière.
     const liesIds = Array.isArray(body.coursLies)
@@ -2296,7 +2423,9 @@ export class StructureService {
         })
       : [];
     if (lies.length !== liesIds.length)
-      throw new NotFoundException('Cours introuvable');
+      throw new NotFoundException(
+        "Cette matière n'existe plus dans cette classe",
+      );
     const classe = await this.prisma.classe.findUniqueOrThrow({
       where: { id: cours.classeId },
     });
@@ -2304,12 +2433,10 @@ export class StructureService {
     for (const lie of lies) {
       if (lie.classe.anneeAcademiqueId !== classe.anneeAcademiqueId)
         throw new BadRequestException(
-          'Un cours commun réunit des classes de la même année',
+          'Choisissez des classes de la même année',
         );
       if (classes.has(lie.classeId))
-        throw new BadRequestException(
-          'Une classe ne peut figurer qu’une fois dans un cours commun',
-        );
+        throw new BadRequestException('La même classe est choisie deux fois');
       classes.add(lie.classeId);
     }
     // Un cours commun n'a qu'un enseignant.
@@ -2320,7 +2447,7 @@ export class StructureService {
     );
     if (enseignants.size > 1)
       throw new BadRequestException(
-        "Un cours commun n'a qu'un enseignant : ces classes en ont un différent pour cette matière",
+        "Un cours commun n'a qu'un professeur : ces classes en ont un différent pour cette matière",
       );
     const enseignantId = [...enseignants][0] ?? null;
     const regroupement = lies.length ? randomUUID() : null;
@@ -2350,12 +2477,51 @@ export class StructureService {
     });
   }
 
+  // Déplacer un cours : autre jour, autres heures ou autre salle. Un cours
+  // commun se déplace d'un seul coup pour toutes ses classes.
+  async updateCreneau(id: string, body: Body) {
+    const creneau = await this.prisma.creneau.findUnique({
+      where: { id },
+      include: { cours: true },
+    });
+    if (!creneau)
+      throw new NotFoundException("Ce cours n'est plus dans l'emploi du temps");
+    await this.classeOuverte(creneau.cours.classeId);
+    const place = await this.placeDansLaSemaine({
+      jour: body.jour ?? creneau.jour,
+      heureDebut: body.heureDebut ?? creneau.heureDebut,
+      heureFin: body.heureFin ?? creneau.heureFin,
+      salleId: body.salleId === undefined ? creneau.salleId : body.salleId,
+    });
+    const lies = creneau.regroupement
+      ? await this.prisma.creneau.findMany({
+          where: { regroupement: creneau.regroupement },
+          include: { cours: true },
+        })
+      : [creneau];
+    for (const lie of lies)
+      await this.verifierConflits(
+        { ...place, coursId: lie.coursId },
+        lie.cours.classeId,
+        lie.cours.enseignantId,
+        lie.id,
+        false,
+        lie.regroupement,
+      );
+    await this.prisma.creneau.updateMany({
+      where: { id: { in: lies.map((lie) => lie.id) } },
+      data: place,
+    });
+    return { id, ...place };
+  }
+
   async removeCreneau(id: string) {
     const creneau = await this.prisma.creneau.findUnique({
       where: { id },
       include: { cours: true },
     });
-    if (!creneau) throw new NotFoundException('Créneau introuvable');
+    if (!creneau)
+      throw new NotFoundException("Ce cours n'est plus dans l'emploi du temps");
     await this.classeOuverte(creneau.cours.classeId);
     if (creneau.regroupement)
       await this.prisma.creneau.deleteMany({

@@ -33,8 +33,8 @@ export class AcademiqueController {
   ) {}
 
   @Get('tableau-de-bord')
-  tableauDeBord() {
-    return this.tableau.aujourdhui();
+  tableauDeBord(@Req() request: AuthenticatedRequest) {
+    return this.tableau.aujourdhui(acteurDe(request));
   }
 
   @Get('parametres')
@@ -69,7 +69,7 @@ export class AcademiqueController {
 
   @Get('niveaux')
   niveaux() {
-    return this.structure.niveaux();
+    return this.structure.listeNiveaux();
   }
 
   @Post('niveaux')
@@ -295,9 +295,20 @@ export class AcademiqueController {
     return this.structure.emploiDuTemps(query, acteurDe(request));
   }
 
+  // Ce qui est déjà pris dans la semaine de l'école.
+  @Get('creneaux/occupes')
+  semaineOccupee(@Query('classeId') classeId?: string) {
+    return this.structure.semaineOccupee(classeId);
+  }
+
   @Post('creneaux')
   createCreneau(@Body() body: Body) {
     return this.structure.createCreneau(body);
+  }
+
+  @Patch('creneaux/:id')
+  updateCreneau(@Param('id') id: string, @Body() body: Body) {
+    return this.structure.updateCreneau(id, body);
   }
 
   @Delete('creneaux/:id')
@@ -362,8 +373,11 @@ export class NotesController {
   constructor(private readonly evaluations: EvaluationsService) {}
 
   @Get('calendrier')
-  calendrier(@Query() query: { anneeId?: string; du?: string; au?: string }) {
-    return this.evaluations.calendrier(query);
+  calendrier(
+    @Query() query: { anneeId?: string; du?: string; au?: string },
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.evaluations.calendrier(query, acteurDe(request));
   }
 
   @Get('cours/:coursId')

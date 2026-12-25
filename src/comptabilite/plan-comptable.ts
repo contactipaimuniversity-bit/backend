@@ -129,12 +129,13 @@ const centimes = (value: number) => Math.round(value * 100);
 
 // Une écriture est équilibrée, et chaque ligne est soit au débit, soit au crédit.
 export function controleEcriture(lignes: LigneSaisie[]): string | null {
-  if (lignes.length < 2) return 'Une écriture comporte au moins deux lignes';
+  if (lignes.length < 2)
+    return "Il faut au moins deux lignes : d'où vient l'argent, et où il va";
   for (const ligne of lignes) {
     if (ligne.debit < 0 || ligne.credit < 0)
       return 'Un montant ne peut pas être négatif';
     if (ligne.debit > 0 === ligne.credit > 0)
-      return `La ligne du compte ${ligne.compte} doit porter un montant, au débit ou au crédit, pas les deux`;
+      return `Compte ${ligne.compte} : écrivez un montant au débit ou au crédit, pas les deux`;
   }
   const debit = lignes.reduce(
     (total, ligne) => total + centimes(ligne.debit),
@@ -145,7 +146,7 @@ export function controleEcriture(lignes: LigneSaisie[]): string | null {
     0,
   );
   if (debit !== credit)
-    return `Écriture déséquilibrée : ${(debit / 100).toLocaleString('fr-FR')} au débit pour ${(credit / 100).toLocaleString('fr-FR')} au crédit`;
+    return `Le débit et le crédit doivent être égaux : ${(debit / 100).toLocaleString('fr-FR')} F d'un côté, ${(credit / 100).toLocaleString('fr-FR')} F de l'autre`;
   return null;
 }
 

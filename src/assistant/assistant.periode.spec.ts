@@ -55,6 +55,23 @@ describe('période lue sans modèle de langage', () => {
     );
   });
 
+  it('lit « depuis octobre » et « en 2026 »', () => {
+    expect(
+      lirePeriodeTexte('combien encaissé depuis octobre', AUJOURDHUI),
+    ).toEqual({
+      du: '2026-10-01',
+      au: AUJOURDHUI,
+      libelle: 'depuis octobre 2026',
+    });
+    expect(lirePeriodeTexte('les paiements en 2025', AUJOURDHUI)).toEqual({
+      du: '2025-01-01',
+      au: '2025-12-31',
+      libelle: 'en 2025',
+    });
+    // Une année scolaire n'est pas une année civile.
+    expect(lirePeriodeTexte('inscrits en 2026-2027', AUJOURDHUI)).toBeNull();
+  });
+
   it('ne voit pas de période là où il n’y en a pas', () => {
     expect(
       lirePeriodeTexte('qui doit le plus d argent', AUJOURDHUI),

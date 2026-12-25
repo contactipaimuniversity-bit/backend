@@ -400,7 +400,7 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
     const niveau = await api('scolarite')
       .patch(`/inscriptions/${ids.c}`, { niveau: 'L2' })
       .expect(409);
-    expect(niveau.body.message).toMatch(/affecté à une classe/);
+    expect(niveau.body.message).toMatch(/déjà dans une classe/);
     await api('scolarite')
       .patch(`/inscriptions/${ids.c}`, { anneeScolaire: '2099-2100' })
       .expect(409);
@@ -449,6 +449,37 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
     await creneau('ALGO', '10:00', '12:00').expect(201);
     await creneau('ANG', '12:00', '11:00').expect(400);
 
+    // Les heures déjà prises, pour ne proposer que des heures libres.
+    const prises = await api('scolarite')
+      .get(`/academique/creneaux/occupes?classeId=${ids.classe}`)
+      .expect(200);
+    expect(
+      prises.body.map((item: Body) => [item.heureDebut, item.matiere]),
+    ).toEqual([
+      ['08:00', 'Matière MATH'],
+      ['10:00', 'Matière ALGO'],
+    ]);
+    // Un cours change d'heure sans être refait, mais pas sur un autre cours.
+    ids.creneauALGO = prises.body[1].id;
+    const deplacer = (heureDebut: string, heureFin: string) =>
+      api('scolarite').patch(`/academique/creneaux/${ids.creneauALGO}`, {
+        heureDebut,
+        heureFin,
+      });
+    await deplacer('09:00', '11:00').expect(409);
+    await deplacer('13:00', '15:00').expect(200);
+    await deplacer('10:00', '12:00').expect(200);
+
+    // Les matières sans professeur se complètent sur place ; un professeur n'y voit rien.
+    const sansProfesseur = async (user: string) =>
+      (
+        await api(user).get('/academique/tableau-de-bord').expect(200)
+      ).body.aCompleter.matieresSansProfesseur.map(
+        (item: Body) => item.matiere,
+      );
+    expect(await sansProfesseur('scolarite')).toEqual(['Matière PROJ']);
+    expect(await sansProfesseur('prof')).toEqual([]);
+
     // L'enseignant ne voit que ses trois cours.
     const mesCours = await api('prof').get('/academique/cours');
     expect(mesCours.body).toHaveLength(3);
@@ -469,7 +500,20 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
       .toISOString()
       .slice(0, 10);
     await seance('prof', 'MATH', demain).expect(400);
-    await seance('prof', 'MATH', jour).expect(201);
+    const commencees = async () =>
+      (
+        await api('scolarite').get(
+          `/academique/maquette?filiereId=${ids.filiere}&niveau=L1`,
+        )
+      ).body.unites
+        .flatMap((unite: Body) => unite.matieres)
+        .filter((matiere: Body) => matiere.commencee)
+        .map((matiere: Body) => matiere.code);
+    expect(await commencees()).toEqual([]);
+    const premiere = await seance('prof', 'MATH', jour).expect(201);
+    ids.seance = premiere.body.id;
+    // Une matière commencée ne se retire plus : l'écran le sait d'avance.
+    expect(await commencees()).toEqual(['MATH']);
     await seance('prof', 'MATH', jour).expect(409);
     // Un cours qui n'est pas le sien lui est fermé.
     await seance('prof', 'PROJ', jour).expect(403);
@@ -561,7 +605,7 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
     const manque = await api('scolarite')
       .post(`/notes/evaluations/${examen}/valider`)
       .expect(409);
-    expect(manque.body.message).toMatch(/Note manquante pour 1 étudiant/);
+    expect(manque.body.message).toMatch(/Il manque la note d'un étudiant/);
     await noter('prof', examen, 14, 8, 4).expect(200);
     await api('scolarite')
       .post(`/notes/evaluations/${examen}/valider`)
@@ -580,7 +624,7 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
         president: 'Pr Okemba',
       })
       .expect(409);
-    expect(tropTot.body.message).toMatch(/aucune évaluation/);
+    expect(tropTot.body.message).toMatch(/aucun devoir ni examen/);
 
     for (const [code, a, b, c] of [
       ['ALGO', 12, 14, 5],
@@ -619,6 +663,16 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
     });
     expect(resultat('c')).toMatchObject({ creditsAcquis: 10, rang: 3 });
     expect(cloture.body.synthese).toMatchObject({ effectif: 3, reussis: 1 });
+
+    // Le jury du premier semestre est proposé d'avance pour la suite.
+    const second = await api('scolarite').get(
+      `/deliberations/classes/${ids.classe}/semestres/2`,
+    );
+    expect(second.body.dernierJury).toEqual({
+      president: 'Pr Okemba',
+      membres: 'M. Mabiala, Mme Ngoma',
+    });
+    expect(second.body.manques.length).toBeGreaterThan(0);
 
     // Semestre délibéré : plus aucune évaluation ni note.
     await api('prof')
@@ -755,7 +809,7 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
       10,
       10,
     ).expect(409);
-    expect(refusNominatif.body.message).toMatch(/anonymat est obligatoire/);
+    expect(refusNominatif.body.message).toMatch(/sans voir les noms/);
     await api('scolarite')
       .patch('/academique/parametres', { anonymatObligatoire: false })
       .expect(200);
@@ -808,12 +862,30 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
       'ADMIS_AVEC_DETTES',
       'AJOURNE',
     ]);
-    // Un semestre ne se rouvre pas sous une délibération annuelle clôturée.
-    await api('scolarite')
-      .post(`/deliberations/classes/${ids.classe}/semestres/1/rouvrir`, {
-        motif: 'Erreur de saisie à corriger',
-      })
-      .expect(409);
+    // L'année s'appuie sur le semestre : les deux se rouvrent ensemble, et seulement si on l'a dit.
+    const rouvrir = (corps: Body) =>
+      api('scolarite').post(
+        `/deliberations/classes/${ids.classe}/semestres/1/rouvrir`,
+        { motif: 'Erreur de saisie à corriger', ...corps },
+      );
+    await rouvrir({}).expect(409);
+    const semestreValide = await api('scolarite').get(
+      `/deliberations/classes/${ids.classe}/semestres/1`,
+    );
+    expect(semestreValide.body.anneeValidee).toBe(true);
+    const deuxRouverts = await rouvrir({ avecAnnee: true }).expect(201);
+    expect(deuxRouverts.body.statut).toBe('OUVERTE');
+    const anneeRouverte = await api('scolarite').get(
+      `/deliberations/classes/${ids.classe}/semestres/0`,
+    );
+    expect(anneeRouverte.body.statut).toBe('OUVERTE');
+    await cloturer(1).expect(201);
+    const revalidee = await cloturer(0).expect(201);
+    expect(
+      revalidee.body.resultats.map((item: Body) => item.decision).sort(),
+    ).toEqual(
+      annuelle.body.resultats.map((item: Body) => item.decision).sort(),
+    );
 
     // Le passage exige que l'année suivante soit ouverte.
     const tous = { inscriptionIds: [ids.a, ids.b, ids.c] };
@@ -906,6 +978,11 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
       })
       .expect(409);
     expect(rouverte.body.message).toMatch(/rattrapage/);
+    // L'écran le sait d'avance : il ne propose pas de les rouvrir.
+    const figes = await api('scolarite').get(
+      `/deliberations/classes/${ids.classe}/semestres/0`,
+    );
+    expect(figes.body.rattrapageNote).toBe(true);
 
     // Relevé annuel : les deux semestres, le résultat, et ce qui reste dû.
     const releve = await api('scolarite')
@@ -1085,6 +1162,15 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
     await api('scolarite')
       .post('/academique/niveaux', { ...troisieme, code: 'LX' })
       .expect(409);
+    // Un niveau qui a des classes cette année le dit, et ne se ferme pas.
+    const connus = await api('scolarite').get('/academique/niveaux');
+    const niveauDe = (code: string) =>
+      connus.body.find((item: Body) => item.code === code);
+    expect(niveauDe('L1').classes).toBeGreaterThan(0);
+    expect(niveauDe('L3').classes).toBe(0);
+    await api('scolarite')
+      .patch(`/academique/niveaux/${niveauDe('L1').id}`, { actif: false })
+      .expect(409);
 
     // Le nouveau niveau s'inscrit ; un niveau inconnu est refusé.
     const inscrire = (niveau: string, filiere: string) =>
@@ -1183,7 +1269,15 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
       { ...unite, codeMatiere: 'M1', nomMatiere: 'Matière 1' },
       { ...unite, codeUnite: 'UEB', semestre: 3 },
     ]).expect(400);
-    expect(refuse.body.message).toMatch(/^Ligne 2/);
+    expect(refuse.body.message).toBe('Ligne 2. Le semestre : écrivez 1 ou 2');
+    // Le numéro est celui de la ligne dans la feuille Excel, quand il est connu.
+    const enDouble = await importer([
+      { ...unite, numero: 6, codeMatiere: 'M1', nomMatiere: 'Matière 1' },
+      { ...unite, numero: 9, codeMatiere: 'M1', nomMatiere: 'Matière 1' },
+    ]).expect(400);
+    expect(enDouble.body.message).toBe(
+      'Ligne 9. La matière « Matière 1 » est écrite deux fois dans « Bases des réseaux »',
+    );
     const importe = await importer([
       {
         ...unite,
@@ -1285,9 +1379,60 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
     await api('rh')
       .post(`/rh/employes/${ids.secretaire}/absences`, { date: jour, jours: 1 })
       .expect(409);
+    const presences = await api('rh')
+      .get(`/rh/pointage/personnel?date=${jour}`)
+      .expect(200);
+    expect(
+      presences.body.lignes.find(
+        (item: Body) => item.employe.id === ids.secretaire,
+      ).paieFaite,
+    ).toBe(true);
     await api('paie')
       .post(`/paie/periodes/${ids.periode}/recalculer`)
       .expect(409);
+
+    // L'appel d'un cours payé se corrige encore ; ses heures, non.
+    const seance = `/scolarite/seances/${ids.seance}`;
+    const corrige = await api('prof')
+      .patch(seance, {
+        dureeMinutes: 120,
+        absents: [{ inscriptionId: ids.a }],
+      })
+      .expect(200);
+    expect(corrige.body.absences).toHaveLength(1);
+    await api('prof')
+      .patch(seance, { absents: [{ inscriptionId: ids.c }] })
+      .expect(200);
+    await api('scolarite').patch(seance, { dureeMinutes: 60 }).expect(409);
+    await api('scolarite').delete(seance).expect(409);
+    const jourDit = `/rh/pointage/enseignants?date=${jour}`;
+    const feuille = await api('scolarite').get(jourDit).expect(200);
+    const ligne = (corps: Body, id: string) =>
+      [...corps.lignes, ...corps.exceptionnelles].find(
+        (item: Body) => item.seance?.id === id || item.creneauId === id,
+      );
+    expect(ligne(feuille.body, ids.seance).heuresFigees).toBe(true);
+    if (horsCreneau) return;
+
+    // Un cours oublié : l'administration note sa présence, l'appel se fait ensuite.
+    const duJour = await api('prof')
+      .get('/enseignant/cours-du-jour')
+      .expect(200);
+    if (duJour.body.date.slice(0, 10) === jour)
+      expect(
+        duJour.body.cours.map((item: Body) => Boolean(item.presenceAttendue)),
+      ).toEqual([false, true]);
+    const creneauId = ids.creneauALGO;
+    const venu = await api('scolarite')
+      .post('/rh/pointage/enseignants/presence', { creneauId, date: jour })
+      .expect(201);
+    expect(ligne(venu.body, creneauId)).toMatchObject({
+      etat: 'PRESENT',
+      heuresFigees: false,
+    });
+    await api('scolarite')
+      .delete(`/rh/pointage/enseignants/${creneauId}?date=${jour}`)
+      .expect(200);
   });
 
   it('retrouve les bulletins de paie depuis la fiche de l’agent', async () => {
@@ -1402,7 +1547,7 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
         ],
       });
     const desequilibre = await saisie(900).expect(400);
-    expect(desequilibre.body.message).toMatch(/déséquilibrée/);
+    expect(desequilibre.body.message).toMatch(/doivent être égaux/);
     const brouillon = await saisie(1000).expect(201);
     expect(brouillon.body.statut).toBe('BROUILLON');
     // Un brouillon ne compte pas dans les états.
@@ -1584,7 +1729,7 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
         ...extra,
       });
     const refus = await seance('13:00').expect(400);
-    expect(refus.body.message).toMatch(/pas de créneau/);
+    expect(refus.body.message).toMatch(/n'est pas prévu/);
 
     // Émargement par la scolarité, sur le créneau du jour uniquement.
     const feuille = await api('scolarite').get(
@@ -1881,7 +2026,7 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
         heureFin: '19:00',
       })
       .expect(409);
-    expect(conflit.body.message).toMatch(/enseignant/i);
+    expect(conflit.body.message).toMatch(/professeur/i);
     const grille = (
       await api('admin')
         .get(`/academique/emploi-du-temps?classeId=${classeTronc2}`)
@@ -2062,7 +2207,7 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
       repartition.etudiants.find(
         (item: Body) => item.inscriptionId === etudiantA.id,
       );
-    expect(ligneA().bloque).toMatch(/Semestre 1/);
+    expect(ligneA().bloque).toMatch(/semestre 1/);
     await api('admin')
       .post(`/academique/classes/${classeTronc}/repartition`, {
         inscriptionIds: [etudiantA.id],
@@ -2200,7 +2345,7 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
       ...fiche,
       nom: '<script>alert(1)</script>',
     }).expect(400);
-    expect(refus.body.message).toMatch(/caractères non autorisés/);
+    expect(refus.body.message).toMatch(/n'est pas accepté/);
     // Robot qui remplit le champ caché : réponse normale, rien d'enregistré.
     await envoyer({ ...fiche, prenom: 'Robot', site: 'http://spam' }).expect(
       200,
@@ -2249,6 +2394,10 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
   });
 
   it('clôture l’année académique et la rend définitive', async () => {
+    const annees = await api('scolarite').get('/academique/annees');
+    expect(
+      annees.body.find((item: Body) => item.id === ids.annee).resultatsAttendus,
+    ).toBe(0);
     await api('scolarite')
       .patch(`/academique/annees/${ids.annee}`, { statut: 'CLOTUREE' })
       .expect(200);
@@ -2597,18 +2746,20 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
         new Date(item.dateFin) >= new Date(),
     )!;
 
+    expect(exercice.depensesEnCours).toBe(0);
+
     // Encaissé avant la clôture, pas encore passé en comptabilité : la clôture l'y fait entrer.
     const avant = await verser(700);
     await api('gestionnaire')
       .patch(`/finances/exercices/${exercice.id}`, { cloture: true })
       .expect(200);
     const dansExercice = await ecritureDe(avant);
-    expect(dansExercice.libelle).not.toContain('exercice clôturé');
+    expect(dansExercice.libelle).not.toContain('année de budget terminée');
     expect(dansExercice.exerciceId).toBe(exercice.id);
 
     // Encaissé après : l'écriture existe, mais plus dans l'exercice fermé.
     const apres = await ecritureDe(await verser(800));
-    expect(apres.libelle).toContain('exercice clôturé');
+    expect(apres.libelle).toContain('année de budget terminée');
     expect(apres.exerciceId).toBeNull();
 
     await api('gestionnaire')
@@ -2851,6 +3002,7 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
     expect(partiel.cartes.map((item) => item.inscriptionId)).toEqual([ids.a]);
     expect(partiel.sansCarte).toEqual([
       {
+        inscriptionId: sansClasse.body.id,
         nom: 'Etu Sanscarte',
         raison: expect.stringMatching(/^pas encore de matricule : /),
       },
@@ -2886,7 +3038,7 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
         .expect(201);
     const attente = await editer([libre.body.id]).expect(409);
     expect(attente.body.message).toMatch(
-      /filière « Informatique de test » à rattacher au référentiel/,
+      /filière « Informatique de test » à choisir dans la liste/,
     );
     expect(attente.body.message).not.toMatch(/reste/);
     await api('scolarite')
@@ -3011,11 +3163,26 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
       .expect(201);
 
     // Personne ne valide sa propre caisse, même avec les deux droits.
+    const compter = async (qui: string) =>
+      (await api(qui).get('/paiements/remises/compteur').expect(200)).body
+        .montant as number;
+    const avant = [await compter('chefFinances'), await compter('finances')];
     const sien = await encaisser('chefFinances', 1500);
+    expect([await compter('chefFinances'), await compter('finances')]).toEqual([
+      avant[0],
+      avant[1] + 1500,
+    ]);
+    const sesRemises = (
+      await api('chefFinances')
+        .get(`/paiements/remises?du=${aujourdHui}&au=${aujourdHui}`)
+        .expect(200)
+    ).body.lignes as Body[];
+    expect(ligne(sien, sesRemises)).toMatchObject({ aMoi: true });
+    expect(ligne(mobile, sesRemises)).toMatchObject({ aMoi: false });
     const refus = await api('chefFinances')
       .post('/paiements/remises', { ids: [sien], statut: 'VALIDE' })
       .expect(409);
-    expect(refus.body.message).toMatch(/propres encaissements/);
+    expect(refus.body.message).toMatch(/reçu cet argent vous-même/);
     // Un encaissement annulé a été rendu : plus rien à remettre.
     await api('admin')
       .post(`/paiements/${sien}/annulation`, { motif: 'Saisi par erreur' })
@@ -3089,7 +3256,7 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
     // Inscrit direct : tous les mois au prix de sa filière.
     const direct = await inscrire('Direct');
     let situation = await plan(direct);
-    expect(situation.regime).toBe('Inscription directe · tarif normal');
+    expect(situation.regime).toBe('Prix ordinaire');
     expect(situation.mensualites.map((ligne: Body) => ligne.montant)).toEqual([
       35000, 35000, 35000, 35000,
     ]);
@@ -3324,7 +3491,7 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
       })
       .expect(201);
     situation = await plan(boursierReduit);
-    expect(situation.regime).toBe('Tarif normal (bourse retirée)');
+    expect(situation.regime).toBe('Prix ordinaire (bourse perdue)');
     // Les mois déjà échus gardent leur prix ; ceux à venir passent au tarif normal.
     expect(situation.mensualites.map((ligne: Body) => ligne.montant)).toEqual([
       17500, 17500, 35000, 35000,
@@ -3379,7 +3546,7 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
         .expect(200);
     const parametres = (
       await api('admin')
-        .get(`/frais-scolarite/parametres?anneeScolaire=${anneeScolarite}`)
+        .get(`/frais-scolarite/parametres?annee=${anneeScolarite}`)
         .expect(200)
     ).body;
     const moisActuels = parametres.mois.map((item: Body) => ({
@@ -3990,6 +4157,8 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
       'dingaz',
       'dominik dingazou',
       'dingazu',
+      'dinguasou domiik',
+      'domnique dingazo',
       '066123457',
     ])
       expect(await trouve('/inscriptions', q)).toContain(inscription.body.id);
@@ -4465,7 +4634,7 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
     const paiements = await prisma.paiement.findMany({
       where: { typePaiement: { notIn: ['REPORT', 'REMBOURSEMENT'] } },
     });
-    const manuelles = sorte('Opération comptable')
+    const manuelles = sorte('Écriture de la comptabilité')
       .filter((item: Body) => item.sens === 'ENTREE')
       .reduce((total: number, item: Body) => total + item.montant, 0);
     const attendu = paiements.reduce(
@@ -4554,5 +4723,179 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
         .expect(200);
       expect(feuille.heures).toBeCloseTo(avecHeures.heuresFaites, 0);
     }
+  });
+
+  // ---------- Commencer et finir au même endroit ----------
+
+  it('embauche avec le contrat dans la même fenêtre, ou n’enregistre rien', async () => {
+    const embaucher = (nom: string, contrat: Body) =>
+      api('rh').post('/rh/employes', {
+        nom,
+        prenom: 'Enune',
+        categorie: 'ADMINISTRATIF',
+        fonction: 'Agent',
+        dateEmbauche: jour,
+        contrat,
+      });
+    // Un CDD sans date de fin : ni contrat, ni fiche à moitié remplie.
+    await embaucher('Moitie', {
+      type: 'CDD',
+      dateDebut: jour,
+      salaireBase: 100000,
+    }).expect(400);
+    const cherche = async (user: string, q: string) =>
+      (await api(user).get(`/rh/employes?q=${q}`).expect(200)).body
+        .data as Body[];
+    expect(await cherche('rh', 'Moitie')).toEqual([]);
+    const { body: agent } = await embaucher('Contratfois', {
+      type: 'CDI',
+      dateDebut: jour,
+      salaireBase: 100000,
+    }).expect(201);
+    const { body: fiche } = await api('rh')
+      .get(`/rh/employes/${agent.id}`)
+      .expect(200);
+    expect(fiche.contrats).toHaveLength(1);
+    expect(fiche.contrats[0]).toMatchObject({
+      type: 'CDI',
+      statut: 'ACTIF',
+      salaireBase: '100000',
+    });
+    // La scolarité lit cette liste pour choisir un professeur : sans les salaires.
+    expect(JSON.stringify(await cherche('rh', 'Contratfois'))).toContain(
+      '100000',
+    );
+    expect(
+      JSON.stringify(await cherche('scolarite', 'Contratfois')),
+    ).not.toContain('100000');
+  });
+
+  it('remet une demande supprimée avec la fiche de la personne et son argent', async () => {
+    const admin = api('admin');
+    const { body: demande } = await admin
+      .post('/demandes-bourse', {
+        nouvellePersonne: {
+          nom: 'Corbeille',
+          prenom: 'Etu',
+          ville: 'Oyo',
+          sexe: 'F',
+        },
+        niveauDemande: 'PREMIERE_ANNEE',
+        filiereSouhaitee: 'Informatique',
+      })
+      .expect(201);
+    await admin
+      .post('/paiements', {
+        demandeBourseId: demande.id,
+        montant: 700,
+        typePaiement: 'FRAIS_DEPOT',
+        modePaiement: 'MOBILE_MONEY',
+      })
+      .expect(201);
+    const personne = `/etudiants/${demande.personneId}`;
+    const { body: avant } = await admin.get(personne).expect(200);
+    // De l'argent reçu : son niveau ne change plus, la fenêtre le dit d'avance.
+    expect(avant.demandes[0].niveauFige).toBe(true);
+
+    const motif = { motif: 'Essai de suppression' };
+    await admin.delete(`/demandes-bourse/${demande.id}`, motif).expect(200);
+    await admin.delete(`/personnes/${demande.personneId}`, motif).expect(200);
+    await admin.get(personne).expect(404);
+    const { body: corbeille } = await admin.get('/corbeille').expect(200);
+    const element = (corbeille.data ?? corbeille).find(
+      (item: Body) =>
+        item.type === 'DEMANDE_BOURSE' && item.libelle.includes('Corbeille'),
+    );
+    // Sa fiche est aussi dans la corbeille : elle revient en même temps.
+    const { body: detail } = await admin
+      .get(`/corbeille/${element.id}`)
+      .expect(200);
+    expect(detail.impossible).toBeNull();
+    expect(detail.avec).toHaveLength(1);
+    await admin.post(`/corbeille/${element.id}/restaurer`).expect(201);
+    const { body: apres } = await admin.get(personne).expect(200);
+    expect(apres.personne).toMatchObject({ ville: 'Oyo', sexe: 'F' });
+    expect(apres.demandes).toHaveLength(1);
+    const { body: paiements } = await admin
+      .get(`/demandes-bourse/${demande.id}/paiements`)
+      .expect(200);
+    expect(paiements).toHaveLength(1);
+    expect(paiements[0]).toMatchObject({
+      montant: '700',
+      modePaiement: 'MOBILE_MONEY',
+    });
+  });
+
+  it('donne un code d’accès sans remplacer celui déjà remis', async () => {
+    const { body: etudiants } = await api('admin')
+      .get(`/etudiants?annee=${libelleAnnee}`)
+      .expect(200);
+    const personneIds = (etudiants.etudiants as Body[])
+      .filter((item) => item.matricule && item.acces !== 'ACTIF')
+      .slice(0, 12)
+      .map((item) => item.personneId as string);
+    expect(personneIds.length).toBeGreaterThan(0);
+    const donner = async (extra: Body = {}) =>
+      (
+        await api('admin')
+          .post('/comptes-etudiants/codes', { personneIds, ...extra })
+          .expect(200)
+      ).body;
+    await donner({ remplacerCodesEnCours: true });
+    const encore = await donner();
+    expect(encore.fiches).toEqual([]);
+    expect(encore.codesConserves).toHaveLength(personneIds.length);
+    const nouveaux = await donner({ remplacerCodesEnCours: true });
+    expect(nouveaux.fiches).toHaveLength(personneIds.length);
+    expect(
+      new Set(nouveaux.fiches.map((item: Body) => item.codeActivation)).size,
+    ).toBe(personneIds.length);
+  });
+
+  it('répond aux questions posées avec les mots de tous les jours', async () => {
+    const demander = async (question: string, user = 'admin') =>
+      (
+        await api(user)
+          .get(`/assistant/demander?texte=${encodeURIComponent(question)}`)
+          .expect(200)
+      ).body as Body;
+    for (const question of [
+      'combien novembre nous a fait encaisser',
+      "qui n'a pas payé novembre en L1",
+      'combien on a payé de salaires en novembre',
+      'comment ajouter un étudiant',
+    ])
+      expect([question, (await demander(question)).trouve]).toEqual([
+        question,
+        true,
+      ]);
+    // Sans le droit de voir l'argent, l'assistant n'en dit rien.
+    expect(
+      JSON.stringify(await demander("combien d'argent encaissé", 'accueil')),
+    ).not.toMatch(/\d F/);
+  });
+
+  it('annonce combien de personnes attendent la note de leur responsable', async () => {
+    const base = '/evaluations-personnel';
+    const { body: liste } = await api('admin').get(base).expect(200);
+    // De quoi choisir ses questions, et se reconnaître dans la liste.
+    expect(liste.modeles.length).toBeGreaterThan(5);
+    const evalue = liste.personnel.find(
+      (item: Body) => item.titulaire === 'Test Evalue',
+    );
+    expect(evalue).toMatchObject({ nomListe: 'Evalue Test', moi: false });
+    const { body: compteur } = await api('admin')
+      .get(`${base}/compteur`)
+      .expect(200);
+    expect(compteur.aNoter).toBeGreaterThanOrEqual(0);
+    await api('accueil').get(`${base}/compteur`).expect(403);
+    const { body: mienne } = await api('accueil')
+      .get('/mon-evaluation')
+      .expect(200);
+    expect(mienne.relie).toBe(true);
+    const { body: etranger } = await api('comptable')
+      .get('/mon-evaluation')
+      .expect(200);
+    expect(etranger).toMatchObject({ relie: false, evaluations: [] });
   });
 });

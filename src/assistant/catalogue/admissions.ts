@@ -1,3 +1,9 @@
+import { anneeDesEtudiants } from '../../common/annee-etudiants';
+import {
+  DEMANDE_INCOMPLETE,
+  inscriptionIncomplete,
+  PIECE_MANQUANTE,
+} from '../../common/pieces';
 import {
   aucunResultat,
   anneeScolaireCourante,
@@ -30,16 +36,15 @@ const EN_COURS = [
   'ENTRETIEN_PROGRAMME',
   'EN_DELIBERATION',
 ] as const;
-const MANQUANT = { statut: { in: ['ATTENDU' as const, 'MANQUANT' as const] } };
 
 const prospects: Question[] = [
   {
     id: 'prospects-actifs',
-    domaine: 'Admissions',
-    question: 'Combien de prospects sont encore à suivre ?',
-    motsCles: ['prospect', 'suivre', 'actifs', 'relance'],
+    domaine: 'Candidats',
+    question: 'Combien de personnes intéressées faut-il encore rappeler ?',
+    motsCles: ['prospect', 'suivre', 'actifs', 'relance', 'prospects'],
     droits: ['view:prospects', 'view:dashboard-prospects'],
-    ecran: { libelle: 'Prospects', chemin: '/prospects' },
+    ecran: '/prospects',
     async repondre({ prisma }) {
       const [aRelancer, relances, total] = await Promise.all([
         prisma.prospect.count({ where: { statutRelance: 'A_RELANCER' } }),
@@ -47,46 +52,57 @@ const prospects: Question[] = [
         prisma.prospect.count(),
       ]);
       return {
-        texte: `${pluriel(aRelancer + relances, 'prospect est', 'prospects sont')} encore à suivre, sur ${nb(total)} enregistrés.`,
+        texte: `${pluriel(aRelancer + relances, 'personne intéressée est', 'personnes intéressées sont')} encore à suivre, sur ${nb(total)}.`,
         chiffres: [
-          { libelle: 'À relancer', valeur: nb(aRelancer) },
-          { libelle: 'Déjà relancés', valeur: nb(relances) },
-          { libelle: 'Total des prospects', valeur: nb(total) },
+          { libelle: 'À rappeler', valeur: nb(aRelancer) },
+          { libelle: 'On attend leur réponse', valeur: nb(relances) },
+          { libelle: 'En tout', valeur: nb(total) },
         ],
       };
     },
   },
   {
     id: 'prospects-par-statut',
-    domaine: 'Admissions',
-    question: 'Comment se répartissent les prospects par statut de relance ?',
-    motsCles: ['prospect', 'statut', 'répartition', 'converti', 'abandonné'],
+    domaine: 'Candidats',
+    question:
+      'Où en sont les personnes intéressées : à rappeler, en attente, inscrites ?',
+    motsCles: [
+      'prospect',
+      'statut',
+      'répartition',
+      'converti',
+      'abandonné',
+      'répartissent',
+      'prospects',
+      'relance',
+    ],
     droits: ['view:prospects'],
-    ecran: { libelle: 'Prospects', chemin: '/prospects' },
+    ecran: '/prospects',
     async repondre({ prisma }) {
       const tous = await prisma.prospect.findMany({
         select: { statutRelance: true },
       });
       return reponseRepartition(
-        `${pluriel(tous.length, 'prospect enregistré', 'prospects enregistrés')}, par statut de relance.`,
-        'Statut',
+        `Où en ${tous.length > 1 ? 'sont' : 'est'} ${pluriel(tous.length, 'personne intéressée')}.`,
+        'Où on en est',
         tous.map((item) => libelle(item.statutRelance)),
       );
     },
   },
   {
     id: 'prospects-relances-dues',
-    domaine: 'Admissions',
-    question: "Quels prospects faut-il relancer d'ici aujourd'hui ?",
+    domaine: 'Candidats',
+    question: "Qui faut-il rappeler aujourd'hui ?",
     motsCles: [
       'prospect',
       'relancer',
       'aujourd',
       'rappeler',
       'prochaine relance',
+      'prospects',
     ],
     droits: ['view:prospects', 'view:dashboard-followups'],
-    ecran: { libelle: 'Prospects', chemin: '/prospects' },
+    ecran: '/prospects',
     async repondre({ prisma, maintenant }) {
       const { lt } = aujourdhui(maintenant);
       const actifs = await prisma.prospect.findMany({
@@ -110,16 +126,16 @@ const prospects: Question[] = [
         (item) => !item.relances[0]?.dateProchaineRelance,
       ).length;
       return {
-        texte: `${pluriel(dus.length, 'prospect a', 'prospects ont')} une relance prévue au plus tard aujourd'hui.`,
+        texte: `${pluriel(dus.length, 'personne est', 'personnes sont')} à rappeler aujourd'hui.`,
         chiffres: [
-          { libelle: 'Relances dues', valeur: nb(dus.length) },
+          { libelle: 'À rappeler aujourd’hui', valeur: nb(dus.length) },
           {
-            libelle: 'Prospects actifs sans date de relance',
+            libelle: 'À suivre, sans date de rappel',
             valeur: nb(sansDate),
           },
         ],
         liste: liste(
-          ['Prospect', 'Téléphone', 'Relance prévue le', 'Filière souhaitée'],
+          ['Nom', 'Téléphone', 'À rappeler le', 'Filière souhaitée'],
           dus.map((item) => [
             nom(item.personne),
             item.personne.telephone ?? '—',
@@ -132,47 +148,58 @@ const prospects: Question[] = [
   },
   {
     id: 'prospects-convertis',
-    domaine: 'Admissions',
-    question: 'Combien de prospects ont été convertis ?',
-    motsCles: ['prospect', 'converti', 'conversion', 'taux'],
+    domaine: 'Candidats',
+    question: 'Combien de personnes intéressées se sont inscrites ?',
+    motsCles: [
+      'prospect',
+      'converti',
+      'conversion',
+      'taux',
+      'prospects',
+      'convertis',
+    ],
     droits: ['view:prospects'],
-    ecran: { libelle: 'Prospects', chemin: '/prospects' },
+    ecran: '/prospects',
     async repondre({ prisma }) {
       const [convertis, total] = await Promise.all([
         prisma.prospect.count({ where: { statutRelance: 'CONVERTI' } }),
         prisma.prospect.count(),
       ]);
       return {
-        texte: `${pluriel(convertis, 'prospect a', 'prospects ont')} été converti${convertis > 1 ? 's' : ''}, soit ${pourcent(convertis, total)} des ${nb(total)} prospects.`,
+        texte: convertis
+          ? `Sur ${pluriel(total, 'personne intéressée')}, ${nb(convertis)} ${convertis > 1 ? "s'inscrivent" : "s'inscrit"} (${pourcent(convertis, total)}).`
+          : "Aucune personne intéressée ne s'est encore inscrite.",
         chiffres: [
-          { libelle: 'Convertis', valeur: nb(convertis) },
-          { libelle: 'Taux de conversion', valeur: pourcent(convertis, total) },
+          { libelle: 'S’inscrivent', valeur: nb(convertis) },
+          { libelle: 'Part', valeur: pourcent(convertis, total) },
         ],
       };
     },
   },
   {
     id: 'prospects-abandonnes',
-    domaine: 'Admissions',
-    question: 'Combien de prospects ont abandonné ?',
-    motsCles: ['prospect', 'abandon', 'abandonné', 'perdu'],
+    domaine: 'Candidats',
+    question: 'Combien de personnes intéressées ne veulent plus venir ?',
+    motsCles: ['prospect', 'abandon', 'abandonné', 'perdu', 'prospects'],
     droits: ['view:prospects'],
-    ecran: { libelle: 'Prospects', chemin: '/prospects' },
+    ecran: '/prospects',
     async repondre({ prisma }) {
       const [abandons, total] = await Promise.all([
         prisma.prospect.count({ where: { statutRelance: 'ABANDONNE' } }),
         prisma.prospect.count(),
       ]);
       return {
-        texte: `${pluriel(abandons, 'prospect a', 'prospects ont')} abandonné, soit ${pourcent(abandons, total)} des prospects.`,
-        chiffres: [{ libelle: 'Abandons', valeur: nb(abandons) }],
+        texte: abandons
+          ? `Sur ${pluriel(total, 'personne intéressée')}, ${nb(abandons)} ne ${abandons > 1 ? 'veulent' : 'veut'} plus venir (${pourcent(abandons, total)}).`
+          : "Aucune personne intéressée n'a dit qu'elle ne viendra pas.",
+        chiffres: [{ libelle: 'Ne veulent plus venir', valeur: nb(abandons) }],
       };
     },
   },
   {
     id: 'prospects-sources',
-    domaine: 'Admissions',
-    question: "Comment les prospects ont-ils connu l'IPAIM ?",
+    domaine: 'Candidats',
+    question: "Comment les personnes intéressées ont-elles connu l'IPAIM ?",
     motsCles: [
       'prospect',
       'source',
@@ -180,33 +207,34 @@ const prospects: Question[] = [
       'canal',
       'publicité',
       'communication',
+      'prospects',
     ],
     droits: ['view:prospects'],
-    ecran: { libelle: 'Prospects', chemin: '/prospects' },
+    ecran: '/prospects',
     async repondre({ prisma }) {
       const tous = await prisma.prospect.findMany({
         select: { sourceConnaissance: true },
       });
       return reponseRepartition(
-        `Origine déclarée de ${pluriel(tous.length, 'prospect')}.`,
-        'Source',
+        `Comment ${pluriel(tous.length, 'personne intéressée a', 'personnes intéressées ont')} connu l'école.`,
+        'Par',
         tous.map((item) => item.sourceConnaissance),
       );
     },
   },
   {
     id: 'prospects-filieres',
-    domaine: 'Admissions',
-    question: 'Quelles filières intéressent le plus les prospects ?',
-    motsCles: ['prospect', 'filière', 'souhaitée', 'intérêt'],
+    domaine: 'Candidats',
+    question: 'Quelles filières intéressent le plus les gens ?',
+    motsCles: ['prospect', 'filière', 'souhaitée', 'intérêt', 'prospects'],
     droits: ['view:prospects'],
-    ecran: { libelle: 'Prospects', chemin: '/prospects' },
+    ecran: '/prospects',
     async repondre({ prisma }) {
       const tous = await prisma.prospect.findMany({
         select: { filiereSouhaitee: true },
       });
       return reponseRepartition(
-        `Filière souhaitée par ${pluriel(tous.length, 'prospect')}.`,
+        `Filière souhaitée par ${pluriel(tous.length, 'personne intéressée')}.`,
         'Filière',
         tous.map((item) => item.filiereSouhaitee),
       );
@@ -214,11 +242,18 @@ const prospects: Question[] = [
   },
   {
     id: 'prospects-nouveaux-mois',
-    domaine: 'Admissions',
-    question: 'Combien de nouveaux prospects ce mois-ci ?',
-    motsCles: ['prospect', 'nouveau', 'mois', 'enregistré'],
+    domaine: 'Candidats',
+    question: 'Combien de nouvelles personnes intéressées ce mois-ci ?',
+    motsCles: [
+      'prospect',
+      'nouveau',
+      'mois',
+      'enregistré',
+      'nouveaux',
+      'prospects',
+    ],
     droits: ['view:prospects'],
-    ecran: { libelle: 'Prospects', chemin: '/prospects' },
+    ecran: '/prospects',
     async repondre({ prisma, maintenant }) {
       const periode = moisEnCours(maintenant);
       const nouveaux = await prisma.prospect.findMany({
@@ -231,9 +266,9 @@ const prospects: Question[] = [
         orderBy: { personne: { dateEnregistrement: 'desc' } },
       });
       return {
-        texte: `${pluriel(nouveaux.length, 'nouveau prospect', 'nouveaux prospects')} depuis le début du mois.`,
+        texte: `${pluriel(nouveaux.length, 'nouvelle personne intéressée', 'nouvelles personnes intéressées')} depuis le début du mois.`,
         liste: liste(
-          ['Prospect', 'Enregistré le', 'Filière souhaitée', 'Statut'],
+          ['Nom', 'Notée le', 'Filière souhaitée', 'Où on en est'],
           nouveaux.map((item) => [
             nom(item.personne),
             date(item.personne.dateEnregistrement),
@@ -246,19 +281,27 @@ const prospects: Question[] = [
   },
   {
     id: 'relances-semaine',
-    domaine: 'Admissions',
+    domaine: 'Candidats',
     question:
-      'Combien de relances de prospects ont été faites ces 7 derniers jours ?',
-    motsCles: ['relance', 'prospect', 'semaine', 'appels', 'suivi'],
+      "Combien d'appels aux personnes intéressées ces 7 derniers jours ?",
+    motsCles: [
+      'relance',
+      'prospect',
+      'semaine',
+      'appels',
+      'suivi',
+      'relances',
+      'prospects',
+    ],
     droits: ['view:prospects'],
-    ecran: { libelle: 'Prospects', chemin: '/prospects' },
+    ecran: '/prospects',
     async repondre({ prisma, maintenant }) {
       const relances = await prisma.prospectRelance.findMany({
         where: { date: septDerniersJours(maintenant) },
         select: { utilisateurNom: true },
       });
       return reponseRepartition(
-        `${pluriel(relances.length, 'relance enregistrée', 'relances enregistrées')} ces 7 derniers jours, par personne.`,
+        `${pluriel(relances.length, 'appel noté', 'appels notés')} ces 7 derniers jours.`,
         'Fait par',
         relances.map((item) => item.utilisateurNom),
       );
@@ -269,47 +312,62 @@ const prospects: Question[] = [
 const futurs: Question[] = [
   {
     id: 'futurs-total',
-    domaine: 'Admissions',
-    question: 'Combien de lycéens se sont signalés par le formulaire public ?',
-    motsCles: ['futur', 'lycéen', 'formulaire', 'enregistrement', 'public'],
+    domaine: 'Candidats',
+    question: 'Combien de lycéens ont laissé leur nom sur le site ?',
+    motsCles: [
+      'futur',
+      'lycéen',
+      'formulaire',
+      'enregistrement',
+      'public',
+      'signalés',
+    ],
     droits: ['view:prospects'],
-    ecran: { libelle: 'Futurs étudiants', chemin: '/futurs-etudiants' },
+    ecran: '/futurs-etudiants',
     async repondre({ prisma }) {
       const [total, contactes] = await Promise.all([
         prisma.futurEtudiant.count(),
         prisma.futurEtudiant.count({ where: { contacte: true } }),
       ]);
       return {
-        texte: `${pluriel(total, 'lycéen s’est signalé', 'lycéens se sont signalés')} ; ${nb(contactes)} ont déjà été contactés.`,
+        texte: `${pluriel(total, 'lycéen a laissé son nom', 'lycéens ont laissé leur nom')} sur le site ; ${nb(contactes)} déjà appelé${contactes > 1 ? 's' : ''}.`,
         chiffres: [
-          { libelle: 'Signalés', valeur: nb(total) },
-          { libelle: 'Contactés', valeur: nb(contactes) },
-          { libelle: 'À contacter', valeur: nb(total - contactes) },
+          { libelle: 'Ont laissé leur nom', valeur: nb(total) },
+          { libelle: 'Déjà appelés', valeur: nb(contactes) },
+          { libelle: 'À appeler', valeur: nb(total - contactes) },
         ],
       };
     },
   },
   {
     id: 'futurs-a-contacter',
-    domaine: 'Admissions',
-    question: 'Quels futurs étudiants restent à contacter ?',
-    motsCles: ['futur', 'lycéen', 'contacter', 'appeler'],
+    domaine: 'Candidats',
+    question: 'Quels lycéens du site reste-t-il à appeler ?',
+    motsCles: [
+      'futur',
+      'lycéen',
+      'contacter',
+      'appeler',
+      'futurs',
+      'étudiants',
+      'restent',
+    ],
     droits: ['view:prospects'],
-    ecran: { libelle: 'Futurs étudiants', chemin: '/futurs-etudiants' },
+    ecran: '/futurs-etudiants',
     async repondre({ prisma }) {
       const restants = await prisma.futurEtudiant.findMany({
         where: { contacte: false },
         orderBy: { dateEnregistrement: 'asc' },
       });
       return {
-        texte: `${pluriel(restants.length, 'futur étudiant reste', 'futurs étudiants restent')} à contacter, du plus ancien au plus récent.`,
+        texte: `${pluriel(restants.length, 'lycéen reste', 'lycéens restent')} à appeler, du plus ancien au plus récent.`,
         liste: liste(
           [
-            'Lycéen',
-            'École',
+            'Nom',
+            'Lycée',
             'Filière souhaitée',
-            'Téléphone du tuteur',
-            'Signalé le',
+            'Téléphone du parent',
+            'Noté le',
           ],
           restants.map((item) => [
             nom(item),
@@ -324,11 +382,19 @@ const futurs: Question[] = [
   },
   {
     id: 'futurs-filieres',
-    domaine: 'Admissions',
-    question: 'Quelles filières les futurs étudiants souhaitent-ils ?',
-    motsCles: ['futur', 'lycéen', 'filière', 'souhaitée'],
+    domaine: 'Candidats',
+    question: 'Quelles filières les lycéens du site veulent-ils ?',
+    motsCles: [
+      'futur',
+      'lycéen',
+      'filière',
+      'souhaitée',
+      'futurs',
+      'étudiants',
+      'souhaitent',
+    ],
     droits: ['view:prospects'],
-    ecran: { libelle: 'Futurs étudiants', chemin: '/futurs-etudiants' },
+    ecran: '/futurs-etudiants',
     async repondre({ prisma }) {
       const tous = await prisma.futurEtudiant.findMany({
         select: { filiereSouhaitee: true },
@@ -342,17 +408,25 @@ const futurs: Question[] = [
   },
   {
     id: 'futurs-ecoles',
-    domaine: 'Admissions',
-    question: 'De quels lycées viennent les futurs étudiants ?',
-    motsCles: ['futur', 'lycée', 'école', 'établissement', 'origine'],
+    domaine: 'Candidats',
+    question: 'De quels lycées viennent les lycéens du site ?',
+    motsCles: [
+      'futur',
+      'lycée',
+      'école',
+      'établissement',
+      'origine',
+      'futurs',
+      'étudiants',
+    ],
     droits: ['view:prospects'],
-    ecran: { libelle: 'Futurs étudiants', chemin: '/futurs-etudiants' },
+    ecran: '/futurs-etudiants',
     async repondre({ prisma }) {
       const tous = await prisma.futurEtudiant.findMany({
         select: { ecole: true },
       });
       return reponseRepartition(
-        `Lycée d'origine de ${pluriel(tous.length, 'futur étudiant', 'futurs étudiants')}.`,
+        `Lycée de ${pluriel(tous.length, 'lycéen')} du site.`,
         'Lycée',
         tous.map((item) => item.ecole),
       );
@@ -360,17 +434,25 @@ const futurs: Question[] = [
   },
   {
     id: 'futurs-series',
-    domaine: 'Admissions',
-    question: 'Dans quelles séries sont les futurs étudiants ?',
-    motsCles: ['futur', 'série', 'bac', 'classe', 'terminale'],
+    domaine: 'Candidats',
+    question: 'Dans quelles séries sont les lycéens du site ?',
+    motsCles: [
+      'futur',
+      'série',
+      'bac',
+      'classe',
+      'terminale',
+      'futurs',
+      'étudiants',
+    ],
     droits: ['view:prospects'],
-    ecran: { libelle: 'Futurs étudiants', chemin: '/futurs-etudiants' },
+    ecran: '/futurs-etudiants',
     async repondre({ prisma }) {
       const tous = await prisma.futurEtudiant.findMany({
         select: { serie: true },
       });
       return reponseRepartition(
-        `Série de ${pluriel(tous.length, 'futur étudiant', 'futurs étudiants')}.`,
+        `Série de ${pluriel(tous.length, 'lycéen')} du site.`,
         'Série',
         tous.map((item) => item.serie),
       );
@@ -385,14 +467,14 @@ const bourses: Question[] = [
     question: 'Combien de demandes de bourse ont été déposées ?',
     motsCles: ['demande', 'bourse', 'déposée', 'total', 'candidature'],
     droits: ['view:scholarships', 'view:dashboard-applications'],
-    ecran: { libelle: 'Demandes de bourse', chemin: '/demandes' },
+    ecran: '/demandes',
     async repondre({ prisma }) {
       const tous = await prisma.demandeBourse.findMany({
         select: { statut: true },
       });
       return reponseRepartition(
         `${pluriel(tous.length, 'demande de bourse a', 'demandes de bourse ont')} été déposée${tous.length > 1 ? 's' : ''}.`,
-        'Statut',
+        'Où on en est',
         tous.map((item) => libelle(item.statut)),
       );
     },
@@ -400,7 +482,7 @@ const bourses: Question[] = [
   {
     id: 'demandes-en-cours',
     domaine: 'Bourses',
-    question: "Combien de demandes de bourse sont en cours d'examen ?",
+    question: 'Combien de demandes de bourse attendent une décision ?',
     motsCles: [
       'demande',
       'bourse',
@@ -410,7 +492,7 @@ const bourses: Question[] = [
       'examen',
     ],
     droits: ['view:scholarships', 'view:dashboard-applications-open'],
-    ecran: { libelle: 'Demandes de bourse', chemin: '/demandes' },
+    ecran: '/demandes',
     async repondre({ prisma }) {
       const comptes = await Promise.all(
         EN_COURS.map((statut) =>
@@ -419,7 +501,7 @@ const bourses: Question[] = [
       );
       const total = comptes.reduce((somme, n) => somme + n, 0);
       return {
-        texte: `${pluriel(total, 'demande est', 'demandes sont')} en cours d'examen.`,
+        texte: `${pluriel(total, 'demande attend', 'demandes attendent')} une décision.`,
         chiffres: EN_COURS.map((statut, index) => ({
           libelle: libelle(statut),
           valeur: nb(comptes[index]),
@@ -434,7 +516,7 @@ const bourses: Question[] = [
       'Quels entretiens de bourse sont prévus dans les 7 prochains jours ?',
     motsCles: ['entretien', 'bourse', 'prévu', 'semaine', 'programmé'],
     droits: ['view:scholarships', 'view:dashboard-interviews'],
-    ecran: { libelle: 'Demandes de bourse', chemin: '/demandes' },
+    ecran: '/demandes',
     async repondre({ prisma, maintenant }) {
       const demandes = await prisma.demandeBourse.findMany({
         where: {
@@ -467,7 +549,7 @@ const bourses: Question[] = [
     question: 'Combien de bourses ont été accordées, par type de bourse ?',
     motsCles: ['bourse', 'acceptée', 'accordée', 'type', 'boursier'],
     droits: ['view:scholarships', 'view:dashboard-scholarship-types'],
-    ecran: { libelle: 'Demandes de bourse', chemin: '/demandes' },
+    ecran: '/demandes',
     async repondre({ prisma }) {
       const acceptees = await prisma.demandeBourse.findMany({
         where: { statut: 'ACCEPTEE' },
@@ -494,7 +576,7 @@ const bourses: Question[] = [
       'attente',
     ],
     droits: ['view:scholarships'],
-    ecran: { libelle: 'Demandes de bourse', chemin: '/demandes' },
+    ecran: '/demandes',
     async repondre({ prisma }) {
       const demandes = await prisma.demandeBourse.findMany({
         where: { statut: 'ACCEPTEE', inscriptions: { none: {} } },
@@ -534,7 +616,7 @@ const bourses: Question[] = [
       'Combien de demandes de bourse en première et en deuxième année ?',
     motsCles: ['demande', 'bourse', 'niveau', 'première', 'deuxième', 'année'],
     droits: ['view:scholarships'],
-    ecran: { libelle: 'Demandes de bourse', chemin: '/demandes' },
+    ecran: '/demandes',
     async repondre({ prisma }) {
       const tous = await prisma.demandeBourse.findMany({
         select: { niveauDemande: true },
@@ -550,10 +632,17 @@ const bourses: Question[] = [
     id: 'demandes-par-filiere',
     domaine: 'Bourses',
     question:
-      'Quelles filières sont les plus demandées par les candidats boursiers ?',
-    motsCles: ['demande', 'bourse', 'filière', 'souhaitée', 'demandée'],
+      'Quelles filières sont les plus demandées par les candidats à la bourse ?',
+    motsCles: [
+      'demande',
+      'bourse',
+      'filière',
+      'souhaitée',
+      'demandée',
+      'boursiers',
+    ],
     droits: ['view:scholarships'],
-    ecran: { libelle: 'Demandes de bourse', chemin: '/demandes' },
+    ecran: '/demandes',
     async repondre({ prisma }) {
       const tous = await prisma.demandeBourse.findMany({
         select: { filiereSouhaitee: true },
@@ -568,10 +657,10 @@ const bourses: Question[] = [
   {
     id: 'demandes-par-ecole',
     domaine: 'Bourses',
-    question: "De quelles écoles d'origine viennent les candidats boursiers ?",
-    motsCles: ['demande', 'bourse', 'école', 'origine', 'lycée'],
+    question: 'De quelles écoles viennent les candidats à la bourse ?',
+    motsCles: ['demande', 'bourse', 'école', 'origine', 'lycée', 'boursiers'],
     droits: ['view:scholarships'],
-    ecran: { libelle: 'Demandes de bourse', chemin: '/demandes' },
+    ecran: '/demandes',
     async repondre({ prisma }) {
       const tous = await prisma.demandeBourse.findMany({
         select: { ecoleOrigine: true },
@@ -586,10 +675,10 @@ const bourses: Question[] = [
   {
     id: 'taux-acceptation-bourses',
     domaine: 'Bourses',
-    question: "Quel est le taux d'acceptation des demandes de bourse ?",
+    question: 'Quelle part des demandes de bourse est acceptée ?',
     motsCles: ['taux', 'acceptation', 'bourse', 'refus', 'décision'],
     droits: ['view:scholarships'],
-    ecran: { libelle: 'Demandes de bourse', chemin: '/demandes' },
+    ecran: '/demandes',
     async repondre({ prisma }) {
       const [acceptees, refusees] = await Promise.all([
         prisma.demandeBourse.count({ where: { statut: 'ACCEPTEE' } }),
@@ -597,12 +686,12 @@ const bourses: Question[] = [
       ]);
       const decidees = acceptees + refusees;
       return {
-        texte: `Sur ${pluriel(decidees, 'demande tranchée', 'demandes tranchées')}, ${pourcent(acceptees, decidees)} ont été acceptées.`,
+        texte: `Sur ${pluriel(decidees, 'demande qui a eu sa réponse', 'demandes qui ont eu leur réponse')}, ${pourcent(acceptees, decidees)} ont été acceptées.`,
         chiffres: [
           { libelle: 'Acceptées', valeur: nb(acceptees) },
           { libelle: 'Refusées', valeur: nb(refusees) },
           {
-            libelle: "Taux d'acceptation",
+            libelle: 'Part acceptée',
             valeur: pourcent(acceptees, decidees),
           },
         ],
@@ -612,7 +701,7 @@ const bourses: Question[] = [
   {
     id: 'demandes-incompletes',
     domaine: 'Bourses',
-    question: 'Quelles demandes de bourse ont un dossier incomplet ?',
+    question: 'À quelles demandes de bourse manque-t-il une pièce ?',
     motsCles: [
       'demande',
       'bourse',
@@ -622,23 +711,23 @@ const bourses: Question[] = [
       'dossier',
     ],
     droits: ['view:scholarships'],
-    ecran: { libelle: 'Demandes de bourse', chemin: '/demandes' },
+    ecran: '/demandes',
     async repondre({ prisma }) {
       const demandes = await prisma.demandeBourse.findMany({
-        where: { elementsDossier: { some: MANQUANT } },
+        where: { elementsDossier: { some: PIECE_MANQUANTE } },
         include: {
           personne: { select: { nom: true, prenom: true } },
           elementsDossier: {
-            where: MANQUANT,
+            where: PIECE_MANQUANTE,
             include: { elementRequis: { select: { nom: true } } },
           },
         },
         orderBy: { dateDepot: 'asc' },
       });
       return {
-        texte: `${pluriel(demandes.length, 'demande de bourse a', 'demandes de bourse ont')} encore des pièces attendues ou manquantes.`,
+        texte: `${pluriel(demandes.length, 'demande de bourse n’a', 'demandes de bourse n’ont')} pas encore toutes leurs pièces.`,
         liste: liste(
-          ['Candidat', 'Statut', 'Pièces à fournir'],
+          ['Candidat', 'Où on en est', 'Pièces à apporter'],
           demandes.map((item) => [
             nom(item.personne),
             libelle(item.statut),
@@ -653,29 +742,37 @@ const bourses: Question[] = [
   {
     id: 'types-bourse',
     domaine: 'Bourses',
-    question: 'Quels types de bourse existent et à quelles conditions ?',
-    motsCles: ['type', 'bourse', 'condition', 'réduction', 'moyenne', 'frais'],
+    question: 'Quelles bourses existent, et à quelles conditions ?',
+    motsCles: [
+      'type',
+      'bourse',
+      'condition',
+      'réduction',
+      'moyenne',
+      'frais',
+      'types',
+    ],
     droits: ['view:references', 'view:scholarships', 'view:tuition-settings'],
-    ecran: { libelle: 'Frais de scolarité', chemin: '/finances/scolarite' },
+    ecran: '/finances/scolarite?vue=bourses',
     async repondre({ prisma }) {
       const types = await prisma.typeBourse.findMany({
         orderBy: { nom: 'asc' },
       });
       return {
-        texte: `${pluriel(types.length, 'type de bourse est défini', 'types de bourse sont définis')}.`,
+        texte: `${pluriel(types.length, 'bourse existe', 'bourses existent')}.`,
         liste: liste(
           [
             'Type',
             "Frais d'inscription",
             'Scolarité',
             'Réduction',
-            'Moyenne à conserver',
+            'Moyenne à garder',
           ],
           types.map((item) => [
             item.nom,
             `${nb(Number(item.fraisInscription))} F`,
             item.modeScolarite === 'MOIS_FIXES'
-              ? 'Échéances fixes'
+              ? 'Paiements à dates fixes'
               : 'Mois réduits',
             item.tauxReduction === null
               ? '—'
@@ -691,8 +788,7 @@ const bourses: Question[] = [
   {
     id: 'bourses-retirees',
     domaine: 'Bourses',
-    question:
-      'Quelles bourses ont été retirées ou maintenues après une moyenne insuffisante ?',
+    question: 'Qui a gardé ou perdu sa bourse à cause de sa moyenne ?',
     motsCles: [
       'bourse',
       'retirée',
@@ -700,13 +796,17 @@ const bourses: Question[] = [
       'moyenne',
       'insuffisante',
       'décision',
+      'bourses',
+      'retirées',
+      'maintenues',
+      'après',
     ],
     droits: [
       'view:scholarships',
       'view:deliberations',
       'view:tuition-adjustments',
     ],
-    ecran: { libelle: 'Frais de scolarité', chemin: '/finances/scolarite' },
+    ecran: '/finances/scolarite?vue=confirmer',
     async repondre({ prisma }) {
       const decisions = await prisma.decisionBourse.findMany({
         include: {
@@ -723,9 +823,9 @@ const bourses: Question[] = [
         (item) => item.decision === 'RETIREE',
       ).length;
       return {
-        texte: `${pluriel(decisions.length, 'décision a', 'décisions ont')} été prise${decisions.length > 1 ? 's' : ''} : ${nb(retirees)} retrait${retirees > 1 ? 's' : ''}, ${nb(decisions.length - retirees)} maintien${decisions.length - retirees > 1 ? 's' : ''}.`,
+        texte: `${pluriel(decisions.length, 'décision')} : ${pluriel(decisions.length - retirees, 'bourse gardée')}, ${pluriel(retirees, 'bourse perdue')}.`,
         liste: liste(
-          ['Étudiant', 'Filière', 'Décision', 'Motif', 'Le', 'Par'],
+          ['Étudiant', 'Filière', 'Décision', 'Raison', 'Le', 'Par'],
           decisions.map((item) => [
             nom(item.inscription.personne),
             item.inscription.filiere,
@@ -744,37 +844,47 @@ const bourses: Question[] = [
 const inscriptions: Question[] = [
   {
     id: 'inscrits-annee',
-    domaine: 'Inscriptions',
+    domaine: 'Étudiants',
     question: 'Combien d’étudiants sont inscrits cette année ?',
-    motsCles: ['inscrit', 'étudiant', 'effectif', 'année', 'combien'],
+    motsCles: [
+      'inscrit',
+      'étudiant',
+      'effectif',
+      'année',
+      'combien',
+      "combien d'étudiants",
+      "nombre d'étudiants",
+      "combien d'inscrits",
+      "nombre d'inscrits",
+    ],
     droits: ['view:enrollments', 'view:dashboard-enrollments'],
-    ecran: { libelle: 'Inscriptions', chemin: '/inscriptions' },
+    ecran: '/academique/etudiants',
     async repondre(contexte) {
       const annee = await anneeScolaireCourante(contexte);
-      if (!annee) return { texte: 'Aucune inscription n’est enregistrée.' };
+      if (!annee) return { texte: 'Personne n’est encore inscrit.' };
       const tous = await contexte.prisma.inscription.findMany({
         where: { anneeScolaire: annee },
         select: { statut: true, viaBourse: true },
       });
       const actifs = tous.filter((item) => item.statut !== 'ABANDONNEE');
       return {
-        texte: `${pluriel(actifs.length, 'étudiant est inscrit', 'étudiants sont inscrits')} en ${annee} (abandons exclus).`,
+        texte: `${pluriel(actifs.length, 'étudiant est inscrit', 'étudiants sont inscrits')} en ${annee}, sans ceux qui sont partis.`,
         chiffres: [
           {
-            libelle: 'En cours',
+            libelle: 'Inscription en cours',
             valeur: nb(
               tous.filter((item) => item.statut === 'EN_COURS').length,
             ),
           },
           {
-            libelle: 'Complètes',
+            libelle: 'Inscription terminée',
             valeur: nb(
               tous.filter((item) => item.statut === 'COMPLETE').length,
             ),
           },
-          { libelle: 'Abandons', valeur: nb(tous.length - actifs.length) },
+          { libelle: 'Partis', valeur: nb(tous.length - actifs.length) },
           {
-            libelle: 'Via une bourse',
+            libelle: 'Avec une bourse',
             valeur: nb(actifs.filter((item) => item.viaBourse).length),
           },
         ],
@@ -785,28 +895,28 @@ const inscriptions: Question[] = [
     [
       [
         'inscrits-par-filiere',
-        'Combien d’inscrits par filière cette année ?',
+        "Combien d'étudiants par filière cette année ?",
         ['filière', 'inscrit', 'effectif'],
         'Filière',
         (item: Ligne) => item.filiereRef?.nom ?? item.filiere,
       ],
       [
         'inscrits-par-niveau',
-        'Combien d’inscrits par niveau cette année ?',
+        "Combien d'étudiants par niveau cette année ?",
         ['niveau', 'inscrit', 'L1', 'L2', 'L3'],
         'Niveau',
         (item: Ligne) => item.niveau,
       ],
       [
         'inscrits-par-pole',
-        'Combien d’inscrits par pôle cette année ?',
+        "Combien d'étudiants par pôle cette année ?",
         ['pôle', 'domaine', 'inscrit'],
         'Pôle',
         (item: Ligne) => item.filiereRef?.pole?.nom,
       ],
       [
         'inscrits-par-sexe',
-        'Quelle est la répartition des inscrits entre filles et garçons ?',
+        'Combien de filles et de garçons cette année ?',
         ['sexe', 'filles', 'garçons', 'femmes', 'hommes', 'genre'],
         'Sexe',
         (item: Ligne) =>
@@ -818,33 +928,32 @@ const inscriptions: Question[] = [
       ],
       [
         'inscrits-par-ville',
-        'Dans quelles villes habitent les inscrits ?',
+        'Dans quelles villes habitent les étudiants ?',
         ['ville', 'résidence', 'habitent', 'brazzaville', 'pointe-noire'],
         'Ville',
         (item: Ligne) => item.personne.ville,
       ],
       [
         'inscrits-bourse-ou-directe',
-        'Combien d’inscrits sont venus par une bourse et combien en inscription directe ?',
+        "Combien d'étudiants ont une bourse, et combien n'en ont pas ?",
         ['bourse', 'directe', 'inscription', 'mode'],
-        "Mode d'entrée",
-        (item: Ligne) =>
-          item.viaBourse ? 'Via une bourse' : 'Inscription directe',
+        'Bourse',
+        (item: Ligne) => (item.viaBourse ? 'Avec une bourse' : 'Sans bourse'),
       ],
     ] as const
   ).map(([id, question, motsCles, colonne, cle]): Question => ({
     id,
-    domaine: 'Inscriptions',
+    domaine: 'Étudiants',
     question,
     motsCles: [...motsCles],
     droits: ['view:enrollments'],
-    ecran: { libelle: 'Inscriptions', chemin: '/inscriptions' },
+    ecran: '/academique/etudiants',
     async repondre(contexte) {
       const annee = await anneeScolaireCourante(contexte);
-      if (!annee) return { texte: 'Aucune inscription n’est enregistrée.' };
+      if (!annee) return { texte: 'Personne n’est encore inscrit.' };
       const lignes = await inscritsDeLAnnee(contexte.prisma, annee);
       return reponseRepartition(
-        `${pluriel(lignes.length, 'inscrit')} en ${annee}, par ${colonne.toLowerCase()}.`,
+        `${pluriel(lignes.length, 'étudiant')} en ${annee}.`,
         colonne,
         lignes.map(cle),
       );
@@ -852,11 +961,17 @@ const inscriptions: Question[] = [
   })),
   {
     id: 'inscriptions-du-mois',
-    domaine: 'Inscriptions',
-    question: 'Combien d’inscriptions ont été enregistrées ce mois-ci ?',
-    motsCles: ['inscription', 'mois', 'nouvelle', 'enregistrée'],
+    domaine: 'Étudiants',
+    question: "Combien d'inscriptions ce mois-ci ?",
+    motsCles: [
+      'inscription',
+      'mois',
+      'nouvelle',
+      'enregistrée',
+      'enregistrées',
+    ],
     droits: ['view:enrollments'],
-    ecran: { libelle: 'Inscriptions', chemin: '/inscriptions' },
+    ecran: '/academique/etudiants',
     async repondre({ prisma, maintenant }) {
       const nouvelles = await prisma.inscription.findMany({
         where: { dateInscription: moisEnCours(maintenant) },
@@ -864,7 +979,7 @@ const inscriptions: Question[] = [
         orderBy: { dateInscription: 'desc' },
       });
       return {
-        texte: `${pluriel(nouvelles.length, 'inscription enregistrée', 'inscriptions enregistrées')} depuis le début du mois.`,
+        texte: `${pluriel(nouvelles.length, 'inscription', 'inscriptions')} depuis le début du mois.`,
         liste: liste(
           ['Étudiant', 'Filière', 'Niveau', 'Le'],
           nouvelles.map((item) => [
@@ -879,11 +994,11 @@ const inscriptions: Question[] = [
   },
   {
     id: 'inscriptions-abandonnees',
-    domaine: 'Inscriptions',
-    question: 'Quels étudiants ont abandonné cette année ?',
+    domaine: 'Étudiants',
+    question: "Quels étudiants ont quitté l'école cette année ?",
     motsCles: ['abandon', 'abandonné', 'inscription', 'départ'],
     droits: ['view:enrollments'],
-    ecran: { libelle: 'Inscriptions', chemin: '/inscriptions' },
+    ecran: '/academique/etudiants?manque=partis',
     async repondre(contexte) {
       const annee = await anneeScolaireCourante(contexte);
       const abandons = await contexte.prisma.inscription.findMany({
@@ -895,7 +1010,7 @@ const inscriptions: Question[] = [
         orderBy: { modifieLe: 'desc' },
       });
       return {
-        texte: `${pluriel(abandons.length, 'inscription abandonnée', 'inscriptions abandonnées')}${annee ? ` en ${annee}` : ''}.`,
+        texte: `${pluriel(abandons.length, 'étudiant a quitté l’école', 'étudiants ont quitté l’école')}${annee ? ` en ${annee}` : ''}.`,
         liste: liste(
           ['Étudiant', 'Filière', 'Niveau'],
           abandons.map((item) => [
@@ -909,14 +1024,14 @@ const inscriptions: Question[] = [
   },
   {
     id: 'inscrits-sans-matricule',
-    domaine: 'Inscriptions',
-    question: 'Quels inscrits n’ont pas encore de matricule ?',
-    motsCles: ['matricule', 'numéro', 'étudiant', 'sans'],
+    domaine: 'Étudiants',
+    question: "Quels étudiants n'ont pas encore de matricule ?",
+    motsCles: ['matricule', 'numéro', 'étudiant', 'sans', 'inscrits'],
     droits: ['view:enrollments'],
-    ecran: { libelle: 'Inscriptions', chemin: '/inscriptions' },
+    ecran: '/academique/etudiants',
     async repondre(contexte) {
       const annee = await anneeScolaireCourante(contexte);
-      if (!annee) return { texte: 'Aucune inscription n’est enregistrée.' };
+      if (!annee) return { texte: 'Personne n’est encore inscrit.' };
       const sans = await contexte.prisma.inscription.findMany({
         where: {
           anneeScolaire: annee,
@@ -924,10 +1039,13 @@ const inscriptions: Question[] = [
           personne: { matricule: null },
         },
         include: { personne: { select: { nom: true, prenom: true } } },
-        orderBy: { personne: { nom: 'asc' } },
+        orderBy: [
+          { personne: { nom: 'asc' } },
+          { personne: { prenom: 'asc' } },
+        ],
       });
       return {
-        texte: `${pluriel(sans.length, 'inscrit n’a', 'inscrits n’ont')} pas encore de matricule en ${annee}. Le matricule est attribué dès que les frais d'inscription sont payés.`,
+        texte: `${pluriel(sans.length, 'étudiant n’a', 'étudiants n’ont')} pas encore de matricule. Il est donné tout seul dès que l'inscription est payée.`,
         liste: liste(
           ['Étudiant', 'Filière', 'Niveau', 'Inscrit le'],
           sans.map((item) => [
@@ -942,14 +1060,22 @@ const inscriptions: Question[] = [
   },
   {
     id: 'inscrits-sans-classe',
-    domaine: 'Inscriptions',
-    question: 'Quels inscrits ne sont encore affectés à aucune classe ?',
-    motsCles: ['classe', 'affectation', 'sans classe', 'affecter'],
+    domaine: 'Étudiants',
+    question: "Quels étudiants n'ont pas encore de classe ?",
+    motsCles: [
+      'classe',
+      'affectation',
+      'sans classe',
+      'affecter',
+      'inscrits',
+      'affectés',
+      'aucune',
+    ],
     droits: ['view:enrollments', 'view:academics'],
-    ecran: { libelle: 'Classes et étudiants', chemin: '/academique/classes' },
+    ecran: '/academique/etudiants?classe=aucune',
     async repondre(contexte) {
       const annee = await anneeScolaireCourante(contexte);
-      if (!annee) return { texte: 'Aucune inscription n’est enregistrée.' };
+      if (!annee) return { texte: 'Personne n’est encore inscrit.' };
       const sans = await contexte.prisma.inscription.findMany({
         where: {
           anneeScolaire: annee,
@@ -960,7 +1086,7 @@ const inscriptions: Question[] = [
         orderBy: [{ filiere: 'asc' }, { personne: { nom: 'asc' } }],
       });
       return {
-        texte: `${pluriel(sans.length, 'inscrit n’est', 'inscrits ne sont')} affecté${sans.length > 1 ? 's' : ''} à aucune classe en ${annee}.`,
+        texte: `${pluriel(sans.length, 'étudiant n’a', 'étudiants n’ont')} pas encore de classe.`,
         liste: liste(
           ['Étudiant', 'Filière', 'Niveau'],
           sans.map((item) => [nom(item.personne), item.filiere, item.niveau]),
@@ -970,26 +1096,32 @@ const inscriptions: Question[] = [
   },
   {
     id: 'dossiers-incomplets',
-    domaine: 'Inscriptions',
-    question: 'Combien de dossiers sont incomplets ?',
-    motsCles: ['dossier', 'incomplet', 'pièce', 'manquante', 'document'],
+    domaine: 'Étudiants',
+    question: "À combien d'étudiants manque-t-il une pièce ?",
+    motsCles: [
+      'dossier',
+      'incomplet',
+      'pièce',
+      'manquante',
+      'document',
+      'dossiers',
+      'incomplets',
+    ],
     droits: [
       'view:enrollments',
       'view:scholarships',
       'view:dashboard-incomplete',
     ],
-    ecran: { libelle: 'Rapports', chemin: '/rapports' },
+    ecran: '/academique/etudiants?manque=pieces',
     async repondre({ prisma }) {
       const [demandes, inscriptionsIncompletes] = await Promise.all([
-        prisma.demandeBourse.count({
-          where: { elementsDossier: { some: MANQUANT } },
-        }),
+        prisma.demandeBourse.count({ where: DEMANDE_INCOMPLETE }),
         prisma.inscription.count({
-          where: { elementsDossier: { some: MANQUANT } },
+          where: inscriptionIncomplete(await anneeDesEtudiants(prisma)),
         }),
       ]);
       return {
-        texte: `${pluriel(demandes + inscriptionsIncompletes, 'dossier attend', 'dossiers attendent')} encore des pièces.`,
+        texte: `${pluriel(demandes + inscriptionsIncompletes, 'dossier attend', 'dossiers attendent')} encore une pièce ou plus.`,
         chiffres: [
           { libelle: 'Demandes de bourse', valeur: nb(demandes) },
           { libelle: 'Inscriptions', valeur: nb(inscriptionsIncompletes) },
@@ -999,18 +1131,25 @@ const inscriptions: Question[] = [
   },
   {
     id: 'pieces-manquantes',
-    domaine: 'Inscriptions',
-    question: 'Quelles pièces manquent le plus souvent dans les dossiers ?',
-    motsCles: ['pièce', 'manquante', 'document', 'élément', 'dossier'],
+    domaine: 'Étudiants',
+    question: 'Quelles pièces manquent le plus souvent ?',
+    motsCles: [
+      'pièce',
+      'manquante',
+      'document',
+      'élément',
+      'dossier',
+      'dossiers',
+    ],
     droits: ['view:enrollments', 'view:scholarships'],
-    ecran: { libelle: 'Rapports', chemin: '/rapports' },
+    ecran: '/academique/etudiants?manque=pieces',
     async repondre({ prisma }) {
       const elements = await prisma.elementDossier.findMany({
-        where: MANQUANT,
+        where: PIECE_MANQUANTE,
         select: { elementRequis: { select: { nom: true } } },
       });
       return reponseRepartition(
-        `${pluriel(elements.length, 'pièce attendue ou manquante', 'pièces attendues ou manquantes')}, tous dossiers confondus.`,
+        `${pluriel(elements.length, 'pièce reste', 'pièces restent')} à apporter en tout.`,
         'Pièce',
         elements.map((item) => item.elementRequis.nom),
       );
@@ -1018,7 +1157,7 @@ const inscriptions: Question[] = [
   },
   {
     id: 'dossier-etudiant',
-    domaine: 'Inscriptions',
+    domaine: 'Étudiants',
     question: "Où en est le dossier d'un étudiant ?",
     motsCles: [
       'dossier',
@@ -1030,7 +1169,7 @@ const inscriptions: Question[] = [
     ],
     droits: ['view:enrollments', 'view:people'],
     parametre: { type: 'nom', libelle: 'Nom ou matricule de l’étudiant' },
-    ecran: { libelle: 'Personnes', chemin: '/personnes' },
+    ecran: '/academique/etudiants',
     async repondre(contexte) {
       const trouvees = await personnesTrouvees(contexte);
       if (!trouvees) return reponseSansNom;
@@ -1043,7 +1182,7 @@ const inscriptions: Question[] = [
           include: {
             classe: { include: { filiere: { select: { code: true } } } },
             elementsDossier: {
-              where: MANQUANT,
+              where: PIECE_MANQUANTE,
               include: { elementRequis: { select: { nom: true } } },
             },
           },
@@ -1060,11 +1199,11 @@ const inscriptions: Question[] = [
         liste: liste(
           [
             'Dossier',
-            'Année / dépôt',
+            'Année ou date',
             'Filière et niveau',
-            'Statut',
+            'Où on en est',
             'Classe',
-            'Pièces à fournir',
+            'Pièces à apporter',
           ],
           [
             ...dossiers.map((item) => [
@@ -1092,8 +1231,8 @@ const inscriptions: Question[] = [
   },
   {
     id: 'espaces-etudiants',
-    domaine: 'Inscriptions',
-    question: 'Combien d’étudiants ont activé leur espace étudiant ?',
+    domaine: 'Étudiants',
+    question: "Combien d'étudiants ont ouvert leur application ?",
     motsCles: [
       'espace',
       'étudiant',
@@ -1103,7 +1242,7 @@ const inscriptions: Question[] = [
       'mobile',
     ],
     droits: ['view:people', 'view:enrollments'],
-    ecran: { libelle: "Fiches d'accès", chemin: '/acces-etudiants' },
+    ecran: '/acces-etudiants?vue=codes',
     details: ['acces-non-actives', 'inscrits-sans-acces'],
     async repondre({ prisma }) {
       const [comptes, actives, desactives] = await Promise.all([
@@ -1114,28 +1253,28 @@ const inscriptions: Question[] = [
         prisma.compteEtudiant.count({ where: { desactiveLe: { not: null } } }),
       ]);
       return {
-        texte: `${pluriel(actives, 'étudiant a', 'étudiants ont')} activé leur espace, sur ${pluriel(comptes, 'accès créé', 'accès créés')}.`,
+        texte: `${pluriel(actives, 'étudiant a', 'étudiants ont')} ouvert l'application, sur ${pluriel(comptes, 'code remis', 'codes remis')}.`,
         chiffres: [
-          { libelle: 'Espaces activés', valeur: nb(actives) },
+          { libelle: 'Ont ouvert l’application', valeur: nb(actives) },
           {
-            libelle: 'Codes remis, pas encore activés',
+            libelle: 'Ont leur code, pas encore ouvert',
             valeur: nb(comptes - actives - desactives),
           },
-          { libelle: 'Accès désactivés', valeur: nb(desactives) },
+          { libelle: 'Accès bloqués', valeur: nb(desactives) },
         ],
       };
     },
   },
   {
     id: 'cartes-etudiant',
-    domaine: 'Inscriptions',
-    question: "Combien d'inscrits ont une carte d'étudiant valide ?",
-    motsCles: ['carte', 'étudiant', 'badge', 'qr', 'valide'],
+    domaine: 'Étudiants',
+    question: "Combien d'étudiants ont leur carte ?",
+    motsCles: ['carte', 'étudiant', 'badge', 'qr', 'valide', 'inscrits'],
     droits: ['view:enrollments', 'view:academics'],
-    ecran: { libelle: 'Contrôle des cartes', chemin: '/cartes/controle' },
+    ecran: '/acces-etudiants',
     async repondre(contexte) {
       const annee = await anneeScolaireCourante(contexte);
-      if (!annee) return { texte: 'Aucune inscription n’est enregistrée.' };
+      if (!annee) return { texte: 'Personne n’est encore inscrit.' };
       const valide = {
         active: true,
         valableJusquau: { gte: contexte.maintenant },
@@ -1153,10 +1292,10 @@ const inscriptions: Question[] = [
         }),
       ]);
       return {
-        texte: `${nb(avecCarte)} des ${pluriel(inscrits, 'inscrit')} de ${annee} ont une carte active et encore valable.`,
+        texte: `${nb(avecCarte)} étudiants sur ${nb(inscrits)} ont leur carte.`,
         chiffres: [
-          { libelle: 'Avec carte valide', valeur: nb(avecCarte) },
-          { libelle: 'Sans carte valide', valeur: nb(inscrits - avecCarte) },
+          { libelle: 'Ont leur carte', valeur: nb(avecCarte) },
+          { libelle: 'N’ont pas de carte', valeur: nb(inscrits - avecCarte) },
         ],
       };
     },

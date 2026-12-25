@@ -38,63 +38,100 @@ export class UtilisateursService {
     const role = createDto.role?.trim().toLowerCase() || 'employe';
     if (!ROLES.includes(role as (typeof ROLES)[number])) {
       throw new BadRequestException(
-        `role doit etre parmi: ${ROLES.join(', ')}`,
+        'Choisissez entre employé et administrateur',
       );
     }
 
     if (!nom || !email || !motDePasse) {
       throw new BadRequestException(
-        'nom, email et motDePasse sont obligatoires',
+        "Écrivez le nom, l'adresse email et le mot de passe",
       );
     }
-
-    if (motDePasse.length < 8) {
-      throw new BadRequestException(
-        'Le mot de passe doit contenir au moins 8 caracteres',
-      );
-    }
+    this.verifierMotDePasse(motDePasse);
 
     const poste = createDto.posteId
       ? await this.prisma.poste.findUnique({ where: { id: createDto.posteId } })
       : null;
     if (createDto.posteId && !poste)
-      throw new BadRequestException('Poste introuvable');
+      throw new BadRequestException("Ce poste n'existe plus");
     const permissions = this.validPermissions(
       createDto.permissions ?? poste?.permissions ?? [],
     );
+    const empreinte = await bcrypt.hash(motDePasse, 12);
 
     try {
-      const utilisateur = await this.prisma.utilisateur.create({
-        data: {
-          nom,
-          prenom,
-          email,
-          motDePasse: await bcrypt.hash(motDePasse, 12),
-          role,
-          posteId: poste?.id,
-          permissions,
-        },
-        select: {
-          id: true,
-          nom: true,
-          prenom: true,
-          email: true,
-          role: true,
-          posteId: true,
-          permissions: true,
-          photoUrl: true,
-          poste: { select: { id: true, nom: true } },
-        },
+      return await this.prisma.$transaction(async (transaction) => {
+        const utilisateur = await transaction.utilisateur.create({
+          data: {
+            nom,
+            prenom,
+            email,
+            motDePasse: empreinte,
+            role,
+            posteId: poste?.id,
+            permissions,
+          },
+          select: {
+            id: true,
+            nom: true,
+            prenom: true,
+            email: true,
+            role: true,
+            posteId: true,
+            permissions: true,
+            photoUrl: true,
+            poste: { select: { id: true, nom: true } },
+          },
+        });
+        // Le compte d'un employé se relie tout de suite à sa fiche.
+        if (createDto.employeId) {
+          const { count } = await transaction.employe.updateMany({
+            where: { id: createDto.employeId, utilisateurId: null },
+            data: { utilisateurId: utilisateur.id },
+          });
+          if (!count)
+            throw new ConflictException('Cette personne a déjà un compte');
+        }
+        return utilisateur;
       });
-
-      return utilisateur;
     } catch (error) {
       if (isUniqueConstraintViolation(error)) {
-        throw new ConflictException('Cette adresse email existe deja');
+        throw new ConflictException(
+          'Cette adresse email sert déjà à un autre compte',
+        );
       }
 
       throw error;
     }
+  }
+
+  private verifierMotDePasse(motDePasse: string) {
+    if (motDePasse.length < 8)
+      throw new BadRequestException(
+        'Le mot de passe doit avoir au moins 8 caractères',
+      );
+  }
+
+  // Un collègue a oublié son mot de passe : l'administrateur lui en donne un
+  // nouveau. Un administrateur, lui, ne change que le sien, dans « Mon compte ».
+  async changerMotDePasse(id: string, motDePasse: unknown) {
+    if (typeof motDePasse !== 'string' || !motDePasse)
+      throw new BadRequestException('Écrivez le nouveau mot de passe');
+    this.verifierMotDePasse(motDePasse);
+    const utilisateur = await this.prisma.utilisateur.findUnique({
+      where: { id },
+      select: { role: true },
+    });
+    if (!utilisateur) throw new NotFoundException("Ce compte n'existe plus");
+    if (utilisateur.role === 'admin')
+      throw new ForbiddenException(
+        'Un administrateur change lui-même son mot de passe, dans « Mon compte »',
+      );
+    return this.prisma.utilisateur.update({
+      where: { id },
+      data: { motDePasse: await bcrypt.hash(motDePasse, 12) },
+      select: { id: true, nom: true, prenom: true, email: true },
+    });
   }
 
   findAll() {
@@ -124,7 +161,7 @@ export class UtilisateursService {
   async createPoste(nom: string, rawPermissions: string[]) {
     const normalizedNom = nom?.trim();
     if (!normalizedNom)
-      throw new BadRequestException('Le nom du poste est obligatoire');
+      throw new BadRequestException('Écrivez le nom du poste');
     try {
       return await this.prisma.poste.create({
         data: {
@@ -134,15 +171,30 @@ export class UtilisateursService {
       });
     } catch (error) {
       if (isUniqueConstraintViolation(error))
-        throw new ConflictException('Ce poste existe deja');
+        throw new ConflictException('Un poste porte déjà ce nom');
       throw error;
     }
+  }
+
+  /** Un poste que personne n'occupe peut disparaître ; il ne porte rien d'autre. */
+  async supprimerPoste(id: string) {
+    const poste = await this.prisma.poste.findUnique({
+      where: { id },
+      include: { _count: { select: { utilisateurs: true } } },
+    });
+    if (!poste) throw new NotFoundException("Ce poste n'existe plus");
+    if (poste._count.utilisateurs)
+      throw new ConflictException(
+        "Des personnes ont encore ce poste. Donnez-leur d'abord un autre poste.",
+      );
+    await this.prisma.poste.delete({ where: { id } });
+    return { id, nom: poste.nom };
   }
 
   async updatePoste(id: string, nom: string, rawPermissions: string[]) {
     const normalizedNom = nom?.trim();
     if (!normalizedNom)
-      throw new BadRequestException('Le nom du poste est obligatoire');
+      throw new BadRequestException('Écrivez le nom du poste');
     const permissions = this.validPermissions(rawPermissions);
     try {
       return await this.prisma.$transaction(async (transaction) => {
@@ -150,7 +202,7 @@ export class UtilisateursService {
           where: { id },
           select: { permissions: true },
         });
-        if (!avant) throw new NotFoundException('Poste introuvable');
+        if (!avant) throw new NotFoundException("Ce poste n'existe plus");
         const poste = await transaction.poste.update({
           where: { id },
           data: { nom: normalizedNom, permissions },
@@ -182,9 +234,9 @@ export class UtilisateursService {
       });
     } catch (error) {
       if (isUniqueConstraintViolation(error))
-        throw new ConflictException('Ce poste existe deja');
+        throw new ConflictException('Un poste porte déjà ce nom');
       if (isRecordNotFound(error))
-        throw new NotFoundException('Poste introuvable');
+        throw new NotFoundException("Ce poste n'existe plus");
       throw error;
     }
   }
@@ -197,11 +249,12 @@ export class UtilisateursService {
     const utilisateur = await this.prisma.utilisateur.findUnique({
       where: { id },
     });
-    if (!utilisateur) throw new NotFoundException('Utilisateur introuvable');
+    if (!utilisateur) throw new NotFoundException("Ce compte n'existe plus");
     const poste = posteId
       ? await this.prisma.poste.findUnique({ where: { id: posteId } })
       : null;
-    if (posteId && !poste) throw new BadRequestException('Poste introuvable');
+    if (posteId && !poste)
+      throw new BadRequestException("Ce poste n'existe plus");
     return this.prisma.utilisateur.update({
       where: { id },
       data: {
@@ -228,7 +281,7 @@ export class UtilisateursService {
       permissions.some((permission) => !isAccessPermission(permission))
     )
       throw new BadRequestException(
-        'La liste des fonctionnalités contient une valeur invalide',
+        "Un des droits choisis n'existe plus : actualisez la page",
       );
     const normalized = new Set(permissions);
     for (const permission of normalized) {
@@ -266,12 +319,10 @@ export class UtilisateursService {
       where: { id },
       select: { photoPublicId: true },
     });
-    if (!utilisateur) throw new NotFoundException('Utilisateur introuvable');
+    if (!utilisateur) throw new NotFoundException("Ce compte n'existe plus");
     const recu = this.cloudinary.verifier(fichier, 'Photo');
     if (!recu.mimetype.startsWith('image/'))
-      throw new BadRequestException(
-        'Photo : seules les images JPG, PNG ou WEBP sont acceptées',
-      );
+      throw new BadRequestException('Choisissez une photo (JPG, PNG ou WEBP)');
     const heberge = await this.cloudinary.envoyer(
       recu,
       `ipaim/utilisateurs/${id}`,
@@ -305,7 +356,7 @@ export class UtilisateursService {
       where: { id },
       select: { photoPublicId: true },
     });
-    if (!utilisateur) throw new NotFoundException('Utilisateur introuvable');
+    if (!utilisateur) throw new NotFoundException("Ce compte n'existe plus");
     const resultat = await this.profil(id, {
       photoUrl: null,
       photoPublicId: null,
@@ -317,21 +368,23 @@ export class UtilisateursService {
 
   async updateProfile(id: string, dto: UpdateProfilDto) {
     const current = await this.prisma.utilisateur.findUnique({ where: { id } });
-    if (!current) throw new NotFoundException('Utilisateur introuvable');
+    if (!current) throw new NotFoundException("Ce compte n'existe plus");
     const nom = dto.nom?.trim();
     const prenom = dto.prenom?.trim() || null;
     const email = dto.email?.trim().toLowerCase();
     if (!nom || !email)
-      throw new BadRequestException('Le nom et l email sont obligatoires');
+      throw new BadRequestException('Écrivez votre nom et votre adresse email');
     if (dto.nouveauMotDePasse !== undefined) {
       if (
         !dto.ancienMotDePasse ||
         !(await bcrypt.compare(dto.ancienMotDePasse, current.motDePasse))
       )
-        throw new BadRequestException('L ancien mot de passe est incorrect');
+        throw new BadRequestException(
+          "Le mot de passe actuel n'est pas le bon : réessayez",
+        );
       if (dto.nouveauMotDePasse.length < 8)
         throw new BadRequestException(
-          'Le nouveau mot de passe doit contenir au moins 8 caracteres',
+          'Le nouveau mot de passe doit avoir au moins 8 caractères',
         );
     }
     try {
@@ -359,7 +412,9 @@ export class UtilisateursService {
       });
     } catch (error) {
       if (isUniqueConstraintViolation(error))
-        throw new ConflictException('Cette adresse email existe deja');
+        throw new ConflictException(
+          'Cette adresse email sert déjà à un autre compte',
+        );
       throw error;
     }
   }
@@ -383,14 +438,20 @@ export class UtilisateursService {
           motDePasse: true,
           posteId: true,
           permissions: true,
+          photoUrl: true,
+          photoPublicId: true,
         },
       });
-      if (!utilisateur) throw new NotFoundException('Utilisateur introuvable');
+      if (!utilisateur) throw new NotFoundException("Ce compte n'existe plus");
       if (utilisateur.role === 'admin') {
         throw new ForbiddenException(
-          'Un administrateur ne peut pas etre supprime',
+          'Le compte d’un administrateur ne se supprime pas',
         );
       }
+      const employe = await transaction.employe.findUnique({
+        where: { utilisateurId: id },
+        select: { id: true },
+      });
       const author = await transaction.utilisateur.findUnique({
         where: { id: deletedById },
         select: { id: true, nom: true, prenom: true },
@@ -405,7 +466,10 @@ export class UtilisateursService {
           supprimeParNom:
             [author?.prenom, author?.nom].filter(Boolean).join(' ') ||
             'Utilisateur inconnu',
-          donnees: toTrashSnapshot(utilisateur),
+          donnees: toTrashSnapshot({
+            ...utilisateur,
+            employeId: employe?.id ?? null,
+          }),
         },
       });
       await transaction.personne.updateMany({

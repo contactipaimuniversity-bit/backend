@@ -34,23 +34,23 @@ export class VitrineService {
   ): string | null {
     const texte = typeof valeur === 'string' ? valeur.trim() : '';
     if (!texte) {
-      if (requis) throw new BadRequestException(`${libelle} est obligatoire`);
+      if (requis) throw new BadRequestException(`À remplir : ${libelle}.`);
       return null;
     }
     if (texte.length > max)
       throw new BadRequestException(
-        `${libelle} ne doit pas dépasser ${max} caractères`,
+        `Trop long : ${libelle} (${max} lettres au plus).`,
       );
     return texte;
   }
 
   // Un lien de bouton : une page du site (/...), une ancre (#...) ou une adresse web.
   private lien(valeur: unknown): string | null {
-    const lien = this.texte(valeur, 'Le lien du bouton', 300);
+    const lien = this.texte(valeur, "l'adresse du bouton", 300);
     if (!lien) return null;
     if (!/^(\/(?!\/)|#|https?:\/\/)/i.test(lien))
       throw new BadRequestException(
-        'Le lien du bouton doit commencer par /, # ou https://',
+        "L'adresse du bouton doit commencer par https:// (ou par / pour une page du site).",
       );
     return lien;
   }
@@ -59,31 +59,29 @@ export class VitrineService {
     if (!fichier) return undefined;
     const verifie = this.cloudinary.verifier(fichier, "L'image");
     if (!TYPES_IMAGE.includes(verifie.mimetype))
-      throw new BadRequestException(
-        "L'image doit être au format JPG, PNG ou WEBP",
-      );
+      throw new BadRequestException('Choisissez une photo (JPG, PNG ou WEBP).');
     return verifie;
   }
 
   private champs(body: Corps, creation: boolean) {
     const data: Record<string, unknown> = {};
     if (creation || body.titre !== undefined)
-      data.titre = this.texte(body.titre, 'Le titre', 120, true);
+      data.titre = this.texte(body.titre, 'le titre', 120, true);
     if (creation || body.surtitre !== undefined)
-      data.surtitre = this.texte(body.surtitre, 'Le surtitre', 80);
+      data.surtitre = this.texte(body.surtitre, 'le petit titre', 80);
     if (creation || body.texte !== undefined)
-      data.texte = this.texte(body.texte, 'Le texte', 400);
+      data.texte = this.texte(body.texte, 'le texte', 400);
     if (creation || body.boutonLibelle !== undefined)
       data.boutonLibelle = this.texte(
         body.boutonLibelle,
-        'Le libellé du bouton',
+        'le mot écrit sur le bouton',
         40,
       );
     if (creation || body.boutonLien !== undefined)
       data.boutonLien = this.lien(body.boutonLien);
     if (body.actif !== undefined) data.actif = vrai(body.actif);
     if (data.boutonLibelle && data.boutonLien === null)
-      throw new BadRequestException('Indiquez le lien du bouton');
+      throw new BadRequestException('Dites où mène le bouton.');
     return data;
   }
 
@@ -133,8 +131,7 @@ export class VitrineService {
   async creer(body: Corps, fichier: FichierRecu | undefined, acteur: Acteur) {
     const data = this.champs(body, true);
     const image = this.verifierImage(fichier);
-    if (!image)
-      throw new BadRequestException("Choisissez l'image de la diapositive");
+    if (!image) throw new BadRequestException('Choisissez une photo.');
     const heberge = await this.cloudinary.envoyer(image, DOSSIER_IMAGES);
     const dernier = await this.prisma.diapositiveVitrine.aggregate({
       _max: { ordre: true },
@@ -155,7 +152,7 @@ export class VitrineService {
     const diapositive = await this.prisma.diapositiveVitrine.findUnique({
       where: { id },
     });
-    if (!diapositive) throw new NotFoundException('Diapositive introuvable');
+    if (!diapositive) throw new NotFoundException("Cette image n'existe plus.");
     return diapositive;
   }
 
@@ -195,7 +192,7 @@ export class VitrineService {
       !existantes.every((item) => ids.includes(item.id))
     )
       throw new BadRequestException(
-        "L'ordre doit reprendre toutes les diapositives",
+        'La liste a changé entre-temps. Rechargez la page.',
       );
     await this.prisma.$transaction(
       ids.map((id, index) =>
@@ -214,7 +211,7 @@ export class VitrineService {
       select: { imagePublicId: true, imageUrl: true, actif: true },
     });
     if (!diapositive?.imagePublicId || !diapositive.imageUrl)
-      throw new NotFoundException('Image introuvable');
+      throw new NotFoundException("Cette image n'existe plus.");
     const format =
       /\.(jpe?g|png|webp)$/i.exec(diapositive.imageUrl)?.[1] ?? 'jpg';
     return this.cloudinary.telechargerImage(
@@ -227,34 +224,37 @@ export class VitrineService {
 
   private jour(valeur: unknown, requis: boolean): Date | undefined {
     if (valeur === undefined || valeur === null || valeur === '') {
-      if (requis)
-        throw new BadRequestException('La date de publication est obligatoire');
+      if (requis) throw new BadRequestException('Choisissez la date.');
       return undefined;
     }
     const texte = typeof valeur === 'string' ? valeur.slice(0, 10) : '';
     const date = new Date(`${texte}T00:00:00.000Z`);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(texte) || Number.isNaN(date.getTime()))
-      throw new BadRequestException('La date de publication est invalide');
+      throw new BadRequestException('Cette date est incorrecte.');
     return date;
   }
 
   private champsActualite(body: Corps, creation: boolean) {
     const data: Record<string, unknown> = {};
     if (creation || body.titre !== undefined)
-      data.titre = this.texte(body.titre, 'Le titre', 140, true);
+      data.titre = this.texte(body.titre, 'le titre', 140, true);
     if (creation || body.categorie !== undefined)
-      data.categorie = this.texte(body.categorie, 'La catégorie', 40, true);
+      data.categorie = this.texte(body.categorie, 'la catégorie', 40, true);
     if (creation || body.resume !== undefined)
-      data.resume = this.texte(body.resume, 'Le résumé', 320, true);
+      data.resume = this.texte(body.resume, 'le résumé', 320, true);
     if (creation || body.contenu !== undefined)
-      data.contenu = this.texte(body.contenu, 'Le texte complet', 6000);
+      data.contenu = this.texte(body.contenu, 'le texte complet', 6000);
     const date = this.jour(body.datePublication, creation);
     if (date) data.datePublication = date;
     if (creation || body.lienLibelle !== undefined)
-      data.lienLibelle = this.texte(body.lienLibelle, 'Le libellé du lien', 40);
+      data.lienLibelle = this.texte(
+        body.lienLibelle,
+        'le mot écrit sur le bouton',
+        40,
+      );
     if (creation || body.lien !== undefined) data.lien = this.lien(body.lien);
     if (data.lienLibelle && data.lien === null)
-      throw new BadRequestException('Indiquez le lien');
+      throw new BadRequestException('Dites où mène le bouton.');
     if (body.aLaUne !== undefined) data.aLaUne = vrai(body.aLaUne);
     if (body.actif !== undefined) data.actif = vrai(body.actif);
     return data;
@@ -316,7 +316,7 @@ export class VitrineService {
     const item = await this.prisma.actualiteVitrine.findUnique({
       where: { id },
     });
-    if (!item) throw new NotFoundException('Actualité introuvable');
+    if (!item) throw new NotFoundException("Cette actualité n'existe plus.");
     return item;
   }
 
@@ -396,7 +396,7 @@ export class VitrineService {
       select: { imagePublicId: true, imageUrl: true },
     });
     if (!item?.imagePublicId || !item.imageUrl)
-      throw new NotFoundException('Image introuvable');
+      throw new NotFoundException("Cette image n'existe plus.");
     const format = /\.(jpe?g|png|webp)$/i.exec(item.imageUrl)?.[1] ?? 'jpg';
     return this.cloudinary.telechargerImage(
       item.imagePublicId,
@@ -409,9 +409,9 @@ export class VitrineService {
   private champsQuestion(body: Corps, creation: boolean) {
     const data: Record<string, unknown> = {};
     if (creation || body.question !== undefined)
-      data.question = this.texte(body.question, 'La question', 200, true);
+      data.question = this.texte(body.question, 'la question', 200, true);
     if (creation || body.reponse !== undefined)
-      data.reponse = this.texte(body.reponse, 'La réponse', 1500, true);
+      data.reponse = this.texte(body.reponse, 'la réponse', 1500, true);
     if (body.actif !== undefined) data.actif = vrai(body.actif);
     return data;
   }
@@ -448,7 +448,7 @@ export class VitrineService {
     const existe = await this.prisma.questionVitrine.findUnique({
       where: { id },
     });
-    if (!existe) throw new NotFoundException('Question introuvable');
+    if (!existe) throw new NotFoundException("Cette question n'existe plus.");
     await this.prisma.questionVitrine.update({
       where: { id },
       data: this.champsQuestion(body, false),
@@ -460,7 +460,7 @@ export class VitrineService {
     const existe = await this.prisma.questionVitrine.findUnique({
       where: { id },
     });
-    if (!existe) throw new NotFoundException('Question introuvable');
+    if (!existe) throw new NotFoundException("Cette question n'existe plus.");
     await this.prisma.questionVitrine.delete({ where: { id } });
     return this.questions();
   }
@@ -477,7 +477,7 @@ export class VitrineService {
       !existantes.every((item) => ids.includes(item.id))
     )
       throw new BadRequestException(
-        "L'ordre doit reprendre toutes les questions",
+        'La liste a changé entre-temps. Rechargez la page.',
       );
     await this.prisma.$transaction(
       ids.map((id, index) =>

@@ -3,6 +3,7 @@ import {
   grilleDe,
   lireNotes,
   lireRubriques,
+  metierProche,
   moyenne,
   sansNote,
 } from './evaluations.rules';
@@ -54,6 +55,22 @@ describe('évaluation du personnel', () => {
       'POSTE',
       'COMPETENCES',
     ]);
+  });
+
+  it('propose le métier le plus proche de la fonction', () => {
+    const proche = (fonction: string, categorie = 'ADMINISTRATIF') =>
+      metierProche({ fonction, categorie });
+    expect(proche('Directeur général')).toBe('direction-generale');
+    expect(proche('Directrice des études')).toBe('responsable-academique');
+    expect(proche('Secrétaire')).toBe('secretaire-comptable');
+    expect(proche('Secrétaire générale')).toBe('responsable-administratif');
+    expect(proche('Secrétaire académique')).toBe('secretaire-comptable');
+    expect(proche('Caissière')).toBe('secretaire-comptable');
+    expect(proche('Informaticien')).toBe('responsable-informatique');
+    expect(proche('Gardien', 'TECHNIQUE')).toBe('autre-metier');
+    expect(proche('Enseignant · Comptabilité', 'ENSEIGNANT_PERMANENT')).toBe(
+      'autre-metier',
+    );
   });
 
   it('ouvre et ferme la campagne au jour de Brazzaville', () => {

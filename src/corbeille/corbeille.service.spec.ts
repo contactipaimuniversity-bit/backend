@@ -36,6 +36,7 @@ describe('CorbeilleService', () => {
     await expect(service.restore('trash-id')).resolves.toEqual({
       id: 'trash-id',
       restaure: true,
+      avec: [],
     });
     expect(transaction.utilisateur.create).toHaveBeenCalledTimes(1);
     const [[createCall]] = transaction.utilisateur.create.mock.calls as [

@@ -30,7 +30,9 @@ export class JwtAuthGuard implements CanActivate {
     const [scheme, token] = authorization?.split(' ') ?? [];
 
     if (scheme !== 'Bearer' || !token) {
-      throw new UnauthorizedException('Token Bearer requis');
+      throw new UnauthorizedException(
+        "Entrez d'abord votre adresse email et votre mot de passe",
+      );
     }
 
     try {
@@ -38,13 +40,13 @@ export class JwtAuthGuard implements CanActivate {
         await this.jwtService.verifyAsync<JwtAccessPayload>(token);
       // Un jeton d'étudiant n'ouvre jamais l'espace de gestion.
       if (payload.typ)
-        throw new UnauthorizedException('Utilisateur introuvable');
+        throw new UnauthorizedException("Ce compte n'existe plus");
       const utilisateur = await this.prisma.utilisateur.findUnique({
         where: { id: payload.sub },
         select: { role: true, permissions: true },
       });
       if (!utilisateur)
-        throw new UnauthorizedException('Utilisateur introuvable');
+        throw new UnauthorizedException("Ce compte n'existe plus");
       request.user = {
         ...payload,
         role: utilisateur.role,
@@ -65,10 +67,10 @@ export class JwtAuthGuard implements CanActivate {
             this.prisma,
             request,
             payload,
-            'Fonctionnalité non attribuée',
+            "Son poste n'a pas ce droit",
           );
           throw new ForbiddenException(
-            'Cette fonctionnalité ne vous est pas attribuée',
+            "Vous n'avez pas ce droit. Demandez-le à un administrateur.",
           );
         }
       }
@@ -79,7 +81,9 @@ export class JwtAuthGuard implements CanActivate {
         error instanceof UnauthorizedException
       )
         throw error;
-      throw new UnauthorizedException('Token invalide ou expire');
+      throw new UnauthorizedException(
+        'Votre connexion est terminée : entrez de nouveau votre mot de passe',
+      );
     }
   }
 }

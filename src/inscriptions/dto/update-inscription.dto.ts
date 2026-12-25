@@ -7,4 +7,6 @@ export class UpdateInscriptionDto {
   demandeBourseId?: string | null;
   statut?: string;
   confirmerDemandeEnCours?: boolean;
+  // Un étudiant déjà en classe rejoint celle qui convient à la correction.
+  reclasser?: boolean;
 }

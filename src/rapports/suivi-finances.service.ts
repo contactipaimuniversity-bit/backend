@@ -1,5 +1,7 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import type { Fiche } from '../audit/cibles';
 import type { Acteur } from '../common/acteur';
+import { duMois } from '../common/heure-locale';
 import { parseDate, parseNombre } from '../common/saisie';
 import { situationsScolarite } from '../frais-scolarite/frais-scolarite.situation';
 import { PrismaService } from '../prisma/prisma.service';
@@ -25,6 +27,8 @@ type Operation = {
   aConfirmer: boolean;
   // Argent que les finances déclarent ne pas avoir reçu de la caisse.
   nonRecu: boolean;
+  // Où voir le détail : l'étudiant, la dépense ou la paie.
+  fiche: Fiche | null;
 };
 
 const NATURES: Record<string, string> = {
@@ -32,9 +36,9 @@ const NATURES: Record<string, string> = {
   FRAIS_INSCRIPTION: 'Inscription',
   ECHEANCE_BOURSE: 'Scolarité',
   MENSUALITE: 'Scolarité',
-  FRAIS_ANNEXE: 'Frais annexe',
-  REMBOURSEMENT: 'Remboursement',
-  ANNULATION: "Annulation d'encaissement",
+  FRAIS_ANNEXE: 'Autre frais',
+  REMBOURSEMENT: 'Argent rendu',
+  ANNULATION: 'Paiement annulé',
 };
 
 const SOLDE_DEPART = 'unique';
@@ -55,14 +59,14 @@ export class SuiviFinancesService {
           demandeBourse: {
             select: {
               filiereSouhaitee: true,
-              personne: { select: { nom: true, prenom: true } },
+              personne: { select: { id: true, nom: true, prenom: true } },
             },
           },
           inscription: {
             select: {
               niveau: true,
               filiere: true,
-              personne: { select: { nom: true, prenom: true } },
+              personne: { select: { id: true, nom: true, prenom: true } },
             },
           },
           ligneScolarite: { select: { libelle: true } },
@@ -118,7 +122,7 @@ export class SuiviFinancesService {
           nature: NATURES[paiement.typePaiement] ?? paiement.typePaiement,
           libelle: personne
             ? `${personne.nom} ${personne.prenom}`
-            : 'Payeur inconnu',
+            : 'Personne non précisée',
           detail:
             [
               paiement.ligneScolarite?.libelle,
@@ -145,6 +149,7 @@ export class SuiviFinancesService {
             !paiement.annulation &&
             paiement.statutRemise === 'EN_ATTENTE',
           nonRecu: !paiement.annulation && paiement.statutRemise === 'NON_RECU',
+          fiche: personne ? { genre: 'personne', id: personne.id } : null,
         };
       }),
       ...decaissements.map((item): Operation => ({
@@ -163,14 +168,15 @@ export class SuiviFinancesService {
         montant: Number(item.montant),
         aConfirmer: false,
         nonRecu: false,
+        fiche: { genre: 'depense', id: item.depenseId },
       })),
       ...paies.map((paie): Operation => ({
         id: paie.id,
         date: paie.datePaiement ?? gte,
         sens: 'SORTIE',
         nature: 'Salaires',
-        libelle: `Salaires ${String(paie.mois).padStart(2, '0')}/${paie.annee}`,
-        detail: `${paie.bulletins.length} bulletin(s)`,
+        libelle: `Salaires ${duMois(paie.annee, paie.mois)}`,
+        detail: `${paie.bulletins.length} ${paie.bulletins.length > 1 ? 'employés' : 'employé'}`,
         mode: paie.modePaiement,
         reference: `PAIE-${paie.annee}-${String(paie.mois).padStart(2, '0')}`,
         parNom: paie.payeParNom,
@@ -180,6 +186,7 @@ export class SuiviFinancesService {
         ),
         aConfirmer: false,
         nonRecu: false,
+        fiche: { genre: 'paie', id: paie.id },
       })),
       ...manuelles.flatMap((ecriture): Operation[] => {
         // Un virement de la caisse vers la banque ne change pas le total.
@@ -199,7 +206,7 @@ export class SuiviFinancesService {
             id: ecriture.id,
             date: ecriture.date,
             sens: net > 0 ? 'ENTREE' : 'SORTIE',
-            nature: 'Opération comptable',
+            nature: 'Écriture de la comptabilité',
             libelle: ecriture.libelle,
             detail: ecriture.numero,
             mode: especes ? 'ESPECES' : null,
@@ -208,6 +215,7 @@ export class SuiviFinancesService {
             montant: Math.abs(net),
             aConfirmer: false,
             nonRecu: false,
+            fiche: null,
           },
         ];
       }),
@@ -389,7 +397,7 @@ export class SuiviFinancesService {
       ? calendrier.find((item) => item.id === query.mois)
       : moisASuivre(calendrier, maintenant);
     if (query.mois && !choisi)
-      throw new BadRequestException('Ce mois est absent du calendrier');
+      throw new BadRequestException("Ce mois n'est pas un mois à payer");
     if (!choisi)
       return {
         mois: null,

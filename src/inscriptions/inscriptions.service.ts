@@ -25,8 +25,14 @@ import {
   toTrashSnapshot,
 } from '../corbeille/corbeille.utils';
 import { parseDateOrder } from '../common/date-order';
-import { personnesCorrespondantes } from '../common/recherche';
+import {
+  parRessemblance,
+  PERSONNE_CHERCHEE,
+  rechercheSouple,
+  textesPersonne,
+} from '../common/recherche';
 import { refuserSuppressionScolarite } from '../common/scolarite-guard';
+import { aChoisir, aRemplir, dateFausse } from '../common/champs';
 
 const STATUTS_INSCRIPTION = ['EN_COURS', 'COMPLETE', 'ABANDONNEE'] as const;
 const STATUTS_ELEMENT = ['ATTENDU', 'FOURNI', 'MANQUANT', 'SUBSTITUE'] as const;
@@ -48,7 +54,7 @@ export class InscriptionsService {
     const viaBourse = createDto.viaBourse === true;
     if (nouvellePersonne && (createDto.personneId || viaBourse)) {
       throw new BadRequestException(
-        'Une inscription via bourse doit utiliser la personne de la demande liée',
+        "Cette demande de bourse est au nom d'une autre personne",
       );
     }
     const personneId = nouvellePersonne
@@ -73,9 +79,7 @@ export class InscriptionsService {
     const demandeBourseId = this.optionalString(createDto.demandeBourseId);
 
     if (!nouvellePersonne && !viaBourse && !personneId) {
-      throw new BadRequestException(
-        'personneId est obligatoire pour une inscription directe',
-      );
+      throw new BadRequestException('Choisissez la personne à inscrire');
     }
     if (personneId && !viaBourse) await this.ensurePersonne(personneId);
     const personneBourseId = await this.ensureBourseCoherence(
@@ -105,7 +109,7 @@ export class InscriptionsService {
           requestedStatus !== undefined &&
           typeof requestedStatus !== 'string'
         ) {
-          throw new BadRequestException('Le statut d une pièce est invalide');
+          throw new BadRequestException('Dites si la pièce est reçue ou non');
         }
         const statut =
           requestedStatus === undefined
@@ -113,7 +117,7 @@ export class InscriptionsService {
             : this.parseElementStatut(requestedStatus);
         if (statut === 'SUBSTITUE' && !element.elementSubstitutId) {
           throw new BadRequestException(
-            `Aucun substitut n'est configure pour ${element.nom}`,
+            `« ${element.nom} » ne peut pas être remplacé par une autre pièce`,
           );
         }
         return {
@@ -155,6 +159,9 @@ export class InscriptionsService {
                 tuteurTelephone: this.optionalString(
                   nouvellePersonne.tuteurTelephone,
                 ),
+                sexe: ['M', 'F'].includes(nouvellePersonne.sexe ?? '')
+                  ? nouvellePersonne.sexe
+                  : null,
                 creeParId,
                 ...(dateSaisie ? { dateEnregistrement: dateSaisie } : {}),
               },
@@ -186,7 +193,7 @@ export class InscriptionsService {
         );
         if (!element) {
           throw new BadRequestException(
-            'La pièce choisie ne fait pas partie du dossier',
+            "Cette pièce n'est pas demandée pour cette inscription",
           );
         }
         await transaction.paiement.create({
@@ -252,15 +259,17 @@ export class InscriptionsService {
     if (!value) return null;
     if (!/^\d+(\.\d{1,2})?$/.test(value)) {
       throw new BadRequestException(
-        'Le montant doit être un nombre positif avec au maximum deux décimales',
+        'Écrivez le montant en chiffres, par exemple 25000',
       );
     }
     const amount = Number(value);
     if (!Number.isFinite(amount) || amount <= 0) {
-      throw new BadRequestException('Le montant doit être strictement positif');
+      throw new BadRequestException('Le montant doit être plus grand que 0');
     }
     if (amount > 99_999_999.99) {
-      throw new BadRequestException('Le montant dépasse la limite autorisée');
+      throw new BadRequestException(
+        'Ce montant est trop grand : vérifiez les zéros',
+      );
     }
     const elementId = this.requiredString(preparation?.elementId, 'elementId');
     const element = catalogue.find((item) => item.id === elementId);
@@ -269,25 +278,21 @@ export class InscriptionsService {
       element.montantAttendu === null ||
       element.montantAttendu === undefined
     ) {
-      throw new BadRequestException(
-        'Choisissez une obligation financière valide pour ce paiement',
-      );
+      throw new BadRequestException('Choisissez le frais payé');
     }
     const expectedAmount = Number(element.montantAttendu);
     if (!Number.isFinite(expectedAmount) || expectedAmount <= 0) {
-      throw new BadRequestException(
-        'Cette obligation ne possède pas de montant attendu valide',
-      );
+      throw new BadRequestException("Ce frais n'a pas de prix");
     }
     if (amount > expectedAmount) {
       throw new BadRequestException(
-        'Le paiement dépasse le montant attendu de cette obligation',
+        "C'est trop : le paiement dépasse le prix de ce frais",
       );
     }
     const typePaiement = preparation?.typePaiement?.trim().toUpperCase();
     if (typePaiement !== 'FRAIS_INSCRIPTION') {
       throw new BadRequestException(
-        "Une inscription ne peut être réglée qu'en frais d'inscription",
+        "En inscrivant une personne, on encaisse seulement les frais d'inscription",
       );
     }
     return {
@@ -309,7 +314,7 @@ export class InscriptionsService {
       niveau?: { contains: string; mode: 'insensitive' };
       statut?: StatutInscriptionValue;
       demandeBourse?: { is: { typeBourseId: string } };
-      OR?: Array<Record<string, unknown>>;
+      id?: { in: string[] };
     } = {};
 
     const anneeScolaire = this.optionalString(search.anneeScolaire);
@@ -327,24 +332,41 @@ export class InscriptionsService {
       where.demandeBourse = { is: { typeBourseId: search.typeBourseId } };
     }
 
-    if (query) {
-      where.OR = [
-        { filiere: { contains: query, mode: 'insensitive' } },
-        { niveau: { contains: query, mode: 'insensitive' } },
-        { anneeScolaire: { contains: query, mode: 'insensitive' } },
-        // Nom, prénom, téléphone ou matricule, en recherche souple.
-        {
-          personneId: {
-            in: await personnesCorrespondantes(this.prisma, query),
-          },
-        },
-      ];
-    }
+    // La personne, la filière, le niveau ou l'année, même mal écrits.
+    const trouves = query
+      ? rechercheSouple(
+          (
+            await this.prisma.inscription.findMany({
+              where,
+              select: {
+                id: true,
+                filiere: true,
+                niveau: true,
+                anneeScolaire: true,
+                personne: { select: PERSONNE_CHERCHEE },
+              },
+              orderBy: { dateInscription: 'desc' },
+            })
+          ).map((inscription) => ({
+            id: inscription.id,
+            textes: [
+              ...textesPersonne(inscription.personne),
+              inscription.filiere,
+              inscription.niveau,
+              inscription.anneeScolaire,
+            ],
+          })),
+          query,
+          { voisins: true },
+        )
+      : null;
+    if (trouves) where.id = { in: trouves };
+    const choisies = trouves?.slice((page - 1) * limit, page * limit);
 
-    const [total, data] = await this.prisma.$transaction([
+    const [total, lignes] = await this.prisma.$transaction([
       this.prisma.inscription.count({ where }),
       this.prisma.inscription.findMany({
-        where,
+        where: choisies ? { id: { in: choisies } } : where,
         include: {
           personne: true,
           demandeBourse: true,
@@ -358,10 +380,12 @@ export class InscriptionsService {
           },
         },
         orderBy: [{ dateInscription: ordreDate }, { id: ordreDate }],
-        skip: (page - 1) * limit,
-        take: limit,
+        ...(choisies ? {} : { skip: (page - 1) * limit, take: limit }),
       }),
     ]);
+    const data = choisies
+      ? parRessemblance(lignes, choisies, ({ id }) => id)
+      : lignes;
 
     return {
       data: data.map((inscription) => ({
@@ -414,9 +438,7 @@ export class InscriptionsService {
   ): number {
     const parsed = Number(value ?? fallback);
     if (!Number.isInteger(parsed) || parsed < 1) {
-      throw new BadRequestException(
-        'Les paramètres de pagination sont invalides',
-      );
+      throw new BadRequestException("Cette page de la liste n'existe pas");
     }
     return Math.min(parsed, maximum);
   }
@@ -432,7 +454,7 @@ export class InscriptionsService {
       include: this.detailInclude(),
     });
     if (!inscription) {
-      throw new NotFoundException('Inscription introuvable');
+      throw new NotFoundException("Cette inscription n'existe plus");
     }
     return inscription;
   }
@@ -445,6 +467,9 @@ export class InscriptionsService {
         where: { id },
         include: {
           personne: true,
+          lignesScolarite: true,
+          exceptionsScolarite: true,
+          cartes: true,
           demandeBourse: {
             include: { typeBourse: { include: { echeances: true } } },
           },
@@ -464,7 +489,7 @@ export class InscriptionsService {
         },
       });
       if (!inscription) {
-        throw new NotFoundException('Inscription introuvable');
+        throw new NotFoundException("Cette inscription n'existe plus");
       }
 
       const elements = await transaction.elementDossier.findMany({
@@ -539,7 +564,7 @@ export class InscriptionsService {
           data.anneeScolaire !== current.classe.anneeAcademique.libelle))
     )
       throw new ConflictException(
-        "Cet étudiant est déjà affecté à une classe : retirez-le d'abord de la classe pour changer son niveau ou son année",
+        'Cet étudiant est déjà dans une classe : ouvrez sa fiche, puis « Changer de filière ou de niveau »',
       );
     if (updateDto.filiere !== undefined || updateDto.filiereId) {
       const lien = await this.resoudreFiliere(
@@ -549,7 +574,7 @@ export class InscriptionsService {
       // Un étudiant déjà en classe garde la filière de sa classe.
       if (current.classe && lien.filiereId !== current.classe.filiereId)
         throw new ConflictException(
-          "Cet étudiant est déjà affecté à une classe : retirez-le d'abord de la classe pour changer sa filière",
+          'Cet étudiant est déjà dans une classe : ouvrez sa fiche, puis « Changer de filière ou de niveau »',
         );
       data.filiere = lien.filiere;
       data.filiereId = lien.filiereId;
@@ -565,7 +590,7 @@ export class InscriptionsService {
     }
 
     if (Object.keys(data).length === 0) {
-      throw new BadRequestException('Aucune information a modifier');
+      throw new BadRequestException("Rien n'a changé");
     }
 
     // Le lien avec la bourse n'est revalidé que s'il change : une demande déjà
@@ -729,7 +754,8 @@ export class InscriptionsService {
         },
       },
     });
-    if (!inscription) throw new NotFoundException('Inscription introuvable');
+    if (!inscription)
+      throw new NotFoundException("Cette inscription n'existe plus");
     const obligations = inscription.elementsDossier.map((element) => {
       const montantAttendu = Number(element.montantAttendu ?? 0);
       const montantPaye = element.paiements.reduce(
@@ -840,7 +866,7 @@ export class InscriptionsService {
       include: { elementRequis: true },
     });
     if (!element) {
-      throw new NotFoundException('Element de dossier introuvable');
+      throw new NotFoundException("Cette pièce n'existe plus");
     }
 
     let elementSubstitutUtiliseId: string | null = null;
@@ -851,7 +877,7 @@ export class InscriptionsService {
       );
       if (element.elementRequis.elementSubstitutId !== substituteId) {
         throw new BadRequestException(
-          'Le substitut fourni ne correspond pas au catalogue',
+          'Cette pièce ne peut pas être remplacée par celle-là',
         );
       }
       elementSubstitutUtiliseId = substituteId;
@@ -919,7 +945,7 @@ export class InscriptionsService {
     const niveau = niveaux.find((item) => item.code.toUpperCase() === code);
     if (!niveau)
       throw new BadRequestException(
-        `niveau doit etre parmi : ${niveaux.map((item) => item.code).join(', ')}`,
+        `Choisissez un de ces niveaux : ${niveaux.map((item) => item.code).join(', ')}`,
       );
     return niveau.code;
   }
@@ -935,7 +961,10 @@ export class InscriptionsService {
       const filiere = await this.prisma.filiere.findUnique({
         where: { id: filiereId },
       });
-      if (!filiere) throw new NotFoundException('Filière introuvable');
+      if (!filiere)
+        throw new NotFoundException(
+          "Cette filière n'existe pas : choisissez-la dans la liste",
+        );
       return { filiere: filiere.nom, filiereId: filiere.id };
     }
     const saisie = this.requiredString(texte, 'filiere').replace(/\s+/g, ' ');
@@ -957,13 +986,11 @@ export class InscriptionsService {
     confirmerDemandeEnCours = false,
   ): Promise<string | null> {
     if (viaBourse && !demandeBourseId) {
-      throw new BadRequestException(
-        'demandeBourseId est obligatoire si viaBourse vaut true',
-      );
+      throw new BadRequestException('Choisissez la demande de bourse');
     }
     if (!viaBourse && demandeBourseId) {
       throw new BadRequestException(
-        'demandeBourseId doit etre absent si viaBourse vaut false',
+        'Cette inscription est sans bourse : ne choisissez pas de demande de bourse',
       );
     }
     if (!demandeBourseId) return null;
@@ -973,16 +1000,16 @@ export class InscriptionsService {
         select: { personneId: true, statut: true },
       });
       if (!demande) {
-        throw new NotFoundException('Demande de bourse introuvable');
+        throw new NotFoundException("Cette demande de bourse n'existe plus");
       }
       if (personneId && demande.personneId !== personneId) {
         throw new BadRequestException(
-          'La demande de bourse ne concerne pas cette personne',
+          "Cette demande de bourse est au nom d'une autre personne",
         );
       }
       if (demande.statut !== 'ACCEPTEE' && !confirmerDemandeEnCours) {
         throw new ConflictException(
-          'La demande de bourse est encore en attente de décision. Confirmation requise.',
+          "La réponse à sa demande de bourse n'est pas encore donnée",
         );
       }
       return demande.personneId;
@@ -996,7 +1023,7 @@ export class InscriptionsService {
       select: { id: true },
     });
     if (!personne) {
-      throw new NotFoundException('Personne introuvable');
+      throw new NotFoundException("Cette personne n'existe plus");
     }
   }
 
@@ -1019,7 +1046,7 @@ export class InscriptionsService {
       },
     });
     if (!inscription) {
-      throw new NotFoundException('Inscription introuvable');
+      throw new NotFoundException("Cette inscription n'existe plus");
     }
     return inscription;
   }
@@ -1031,9 +1058,7 @@ export class InscriptionsService {
   private parseStatut(value: string): StatutInscriptionValue {
     const normalized = value.trim().toUpperCase();
     if (!STATUTS_INSCRIPTION.includes(normalized as StatutInscriptionValue)) {
-      throw new BadRequestException(
-        `statut doit etre parmi: ${STATUTS_INSCRIPTION.join(', ')}`,
-      );
+      throw aChoisir('statut');
     }
     return normalized as StatutInscriptionValue;
   }
@@ -1041,9 +1066,7 @@ export class InscriptionsService {
   private parseElementStatut(value: string | undefined): StatutElementValue {
     const normalized = value?.trim().toUpperCase();
     if (!STATUTS_ELEMENT.includes(normalized as StatutElementValue)) {
-      throw new BadRequestException(
-        `statut doit etre parmi: ${STATUTS_ELEMENT.join(', ')}`,
-      );
+      throw aChoisir('statutPiece');
     }
     return normalized as StatutElementValue;
   }
@@ -1051,7 +1074,7 @@ export class InscriptionsService {
   private requiredString(value: string | undefined, field: string): string {
     const normalized = value?.trim();
     if (!normalized) {
-      throw new BadRequestException(`${field} est obligatoire`);
+      throw aRemplir(field);
     }
     return normalized;
   }
@@ -1072,7 +1095,7 @@ export class InscriptionsService {
       return null;
     const date = new Date(value);
     if (Number.isNaN(date.getTime())) {
-      throw new BadRequestException(`${field} doit etre une date valide`);
+      throw dateFausse(field);
     }
     return date;
   }

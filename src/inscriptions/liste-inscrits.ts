@@ -34,7 +34,9 @@ export async function listeInscrits(prisma: PrismaService, filtres: Filtres) {
   const statut = valeur(filtres, 'statut');
   if (statut) {
     if (!STATUTS.includes(statut))
-      throw new BadRequestException('Statut inconnu');
+      throw new BadRequestException(
+        'Ce choix est inconnu : actualisez la page',
+      );
     and.push({ statut: statut as 'EN_COURS' | 'COMPLETE' | 'ABANDONNEE' });
   } else and.push({ statut: { not: 'ABANDONNEE' } });
   const bourse = valeur(filtres, 'bourse');

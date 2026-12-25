@@ -29,7 +29,7 @@ const depenseSteps: Array<[string, string]> = [
   ['/soumettre', 'Soumission'],
   ['/valider', 'Validation'],
   ['/rejeter', 'Rejet'],
-  ['/reprendre', 'Reprise pour correction'],
+  ['/reprendre', 'Reprise pour être corrigée'],
   ['/annuler', 'Annulation'],
   ['/reception', 'Réception de livraison'],
   ['/facture', 'Enregistrement de facture'],

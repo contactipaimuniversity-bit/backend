@@ -43,7 +43,7 @@ suite('Cartes, pointage par scan et appel des enseignants (e2e)', () => {
     const { JwtService } = require('@nestjs/jwt');
     const { AppModule } = require('../src/app.module');
     const { PrismaService } = require('../src/prisma/prisma.service');
-    const { maintenantLocal } = require('../src/rh/cartes-personnel.service');
+    const { maintenantLocal } = require('../src/common/heure-locale');
     /* eslint-enable @typescript-eslint/no-require-imports */
     const moduleRef = await Test.createTestingModule({
       imports: [AppModule],
@@ -404,5 +404,44 @@ suite('Cartes, pointage par scan et appel des enseignants (e2e)', () => {
     ).toBe(true);
     // Un second envoi ne remplace pas le premier.
     await appel({ contenu: 'Autre chose', presents: [] }).expect(409);
+    // Le professeur corrige le sien : l'excuse déjà notée reste à l'étudiant.
+    await prisma.absenceEtudiant.updateMany({
+      where: { seanceId: seances[0].id, inscriptionId: ids.c },
+      data: { justifiee: true, motif: 'Malade' },
+    });
+    const correction = await appel({
+      contenu: 'Chapitre 1 : ensembles, exercices 1 à 4',
+      presents: [ids.b],
+      correction: true,
+    }).expect(201);
+    expect(correction.body).toEqual({ envoye: true, absents: 2, retards: 0 });
+    const corrigee = await prisma.seanceCours.findUnique({
+      where: { id: seances[0].id },
+      include: { absences: true, retards: true },
+    });
+    expect(corrigee.contenu).toBe('Chapitre 1 : ensembles, exercices 1 à 4');
+    expect(corrigee.retards).toHaveLength(0);
+    expect(
+      corrigee.absences.find((item: Body) => item.inscriptionId === ids.c),
+    ).toMatchObject({ justifiee: true, motif: 'Malade' });
+    expect(
+      (await api('prof').get('/enseignant/cours-du-jour')).body.cours[0],
+    ).toMatchObject({ creneaux: [ids.creneau], absents: 2, retards: 0 });
+
+    // Un appel resté sur le téléphone part encore les jours suivants, mais pas
+    // pour un jour à venir ni pour un jour où le cours n'a pas lieu.
+    const jourDe = (decalage: number) =>
+      new Date(Date.parse(jour.date) + decalage * 24 * 60 * 60 * 1000)
+        .toISOString()
+        .slice(0, 10);
+    const listeDu = (decalage: number) =>
+      api('prof').get(
+        `/enseignant/cours/${ids.creneau}/liste?date=${jourDe(decalage)}`,
+      );
+    await listeDu(7).expect(400);
+    await listeDu(-1).expect(400);
+    await listeDu(-21).expect(400);
+    expect((await listeDu(-7).expect(200)).body.envoye).toBeNull();
+    expect((await listeDu(0).expect(200)).body.precedent).toBeNull();
   });
 });

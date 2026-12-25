@@ -5,8 +5,10 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { isDeepStrictEqual } from 'node:util';
 import type { Prisma } from '../../generated/prisma/client';
-import { Acteur } from '../common/acteur';
+import { Acteur, peut } from '../common/acteur';
+import { nomsDeCeuxQui } from '../common/comptes';
 import { isUniqueConstraintViolation } from '../common/prisma-errors';
 import {
   choix,
@@ -209,7 +211,7 @@ export class PaieService {
   private rubriqueData(body: Body, creation: boolean) {
     const data: Record<string, unknown> = {};
     if (creation || body.libelle !== undefined)
-      data.libelle = texteRequis(body.libelle, 'Le libellé', 2, 120);
+      data.libelle = texteRequis(body.libelle, 'Le nom', 2, 120);
     if (creation || body.type !== undefined)
       data.type = choix(body.type, TYPES_RUBRIQUE, 'Le type');
     if (creation || body.mode !== undefined)
@@ -220,7 +222,7 @@ export class PaieService {
       data.plafond =
         body.plafond === null || body.plafond === ''
           ? null
-          : parseNombre(body.plafond, 'Le plafond', 1);
+          : parseNombre(body.plafond, 'Le maximum', 1);
     if (body.categories !== undefined) {
       if (!Array.isArray(body.categories))
         throw new BadRequestException(
@@ -248,7 +250,7 @@ export class PaieService {
       .replace(/[^A-Z0-9_]/g, '_');
     if (['BASE', 'VACATION', 'ABSENCE'].includes(code))
       throw new BadRequestException(
-        'Ce code est réservé au calcul automatique',
+        'Ce nom sert déjà au calcul automatique : choisissez-en un autre',
       );
     try {
       return await this.prisma.rubriquePaie.create({
@@ -263,7 +265,9 @@ export class PaieService {
       });
     } catch (error) {
       if (isUniqueConstraintViolation(error))
-        throw new ConflictException('Une rubrique porte déjà ce code');
+        throw new ConflictException(
+          'Une prime ou une retenue porte déjà ce nom',
+        );
       throw error;
     }
   }
@@ -272,7 +276,8 @@ export class PaieService {
     const rubrique = await this.prisma.rubriquePaie.findUnique({
       where: { id },
     });
-    if (!rubrique) throw new NotFoundException('Rubrique introuvable');
+    if (!rubrique)
+      throw new NotFoundException("Cette prime ou cette retenue n'existe plus");
     return this.prisma.rubriquePaie.update({
       where: { id },
       data: this.rubriqueData(body, false),
@@ -281,13 +286,17 @@ export class PaieService {
 
   // Valeur propre à un employé pour une rubrique ; vide pour la retirer.
   async definirRubriqueEmploye(employeId: string, body: Body) {
-    const rubriqueId = texteRequis(body.rubriqueId, 'La rubrique');
+    const rubriqueId = texteRequis(body.rubriqueId, 'La prime ou la retenue');
     const [employe, rubrique] = await Promise.all([
       this.prisma.employe.findUnique({ where: { id: employeId } }),
       this.prisma.rubriquePaie.findUnique({ where: { id: rubriqueId } }),
     ]);
-    if (!employe) throw new NotFoundException('Employé introuvable');
-    if (!rubrique) throw new NotFoundException('Rubrique introuvable');
+    if (!employe)
+      throw new NotFoundException(
+        "Cette personne n'est plus dans la liste du personnel",
+      );
+    if (!rubrique)
+      throw new NotFoundException("Cette prime ou cette retenue n'existe plus");
     const cle = { employeId_rubriqueId: { employeId, rubriqueId } };
     if (
       body.valeur === null ||
@@ -316,12 +325,9 @@ export class PaieService {
       include: { bulletins: true },
     });
     const mois = bornesDuMois(periode.annee, periode.mois);
-    // Les heures retenues par un calcul précédent de cette paie redeviennent à payer.
-    await this.prisma.seanceCours.updateMany({
-      where: { periodePaieId: periodeId },
-      data: { periodePaieId: null },
-    });
     const avancees = periode.echeancesAvancees as string[];
+    // Les heures de cours que cette paie verse.
+    const versees: string[] = [];
     const [parametres, rubriques, employes] = await Promise.all([
       this.rh.parametres(),
       this.rubriques(),
@@ -350,9 +356,14 @@ export class PaieService {
               dateFin: { gte: mois.debut },
             },
           },
-          // Toutes les heures tenues et pas encore réglées, mois antérieurs compris.
+          // Toutes les heures tenues et pas encore réglées, mois antérieurs
+          // compris ; celles qu'un calcul précédent de cette paie a déjà prises
+          // se recomptent.
           seances: {
-            where: { date: { lte: mois.fin }, periodePaieId: null },
+            where: {
+              date: { lte: mois.fin },
+              OR: [{ periodePaieId: null }, { periodePaieId: periodeId }],
+            },
             select: {
               id: true,
               date: true,
@@ -399,11 +410,7 @@ export class PaieService {
         heuresVacation > 0
           ? Math.round((heures.montant / heuresVacation) * 100) / 100
           : Number(contrat.tauxHoraire);
-      if (heures.ids.length)
-        await this.prisma.seanceCours.updateMany({
-          where: { id: { in: heures.ids } },
-          data: { periodePaieId: periodeId },
-        });
+      versees.push(...heures.ids);
       const joursAbsence =
         employe.absences.reduce(
           (total, absence) => total + Number(absence.jours),
@@ -480,6 +487,17 @@ export class PaieService {
         chargesPatronales: calcul.chargesPatronales,
         lignes: calcul.lignes as unknown as Prisma.InputJsonArray,
       };
+      // Rien n'a changé depuis la dernière fois : le bulletin reste tel quel.
+      if (
+        existant &&
+        Object.entries(data).every(([cle, valeur]) => {
+          const avant = existant[cle as keyof typeof existant];
+          return typeof valeur === 'number'
+            ? Number(avant) === valeur
+            : isDeepStrictEqual(avant, valeur);
+        })
+      )
+        continue;
       await this.prisma.bulletinPaie.upsert({
         where: {
           periodeId_employeId: { periodeId, employeId: employe.id },
@@ -497,6 +515,17 @@ export class PaieService {
     await this.prisma.bulletinPaie.deleteMany({
       where: { periodeId, employeId: { notIn: [...conserves] } },
     });
+    // Les heures versées ici ne le seront pas une deuxième fois ; celles que ce
+    // calcul ne retient plus redeviennent à payer.
+    await this.prisma.seanceCours.updateMany({
+      where: { periodePaieId: periodeId, id: { notIn: versees } },
+      data: { periodePaieId: null },
+    });
+    if (versees.length)
+      await this.prisma.seanceCours.updateMany({
+        where: { id: { in: versees }, periodePaieId: null },
+        data: { periodePaieId: periodeId },
+      });
   }
 
   // ---------- Périodes ----------
@@ -511,6 +540,17 @@ export class PaieService {
         },
       },
     });
+  }
+
+  // Une paie en préparation suit les contrats, les heures et les absences : elle
+  // se remet à jour chaque fois qu'on l'ouvre, sans rien demander à personne.
+  async ouvrir(id: string) {
+    const periode = await this.prisma.periodePaie.findUnique({
+      where: { id },
+      select: { statut: true },
+    });
+    if (periode?.statut === 'OUVERTE') await this.calculer(id);
+    return this.periode(id);
   }
 
   async periode(id: string) {
@@ -539,7 +579,7 @@ export class PaieService {
         },
       },
     });
-    if (!periode) throw new NotFoundException('Période de paie introuvable');
+    if (!periode) throw new NotFoundException("Cette paie n'existe plus");
     const total = (
       cle: 'brut' | 'totalRetenues' | 'net' | 'chargesPatronales',
     ) =>
@@ -616,9 +656,20 @@ export class PaieService {
         },
       ];
     });
+    // Celui qui prépare ne valide pas : l'écran dit qui peut le faire.
+    const validateurs =
+      periode.statut === 'OUVERTE'
+        ? await nomsDeCeuxQui(
+            this.prisma,
+            (compte) =>
+              compte.id !== periode.prepareParId &&
+              peut(compte, 'edit:payroll-approval'),
+          )
+        : [];
     return {
       ...periode,
       echeances,
+      validateurs,
       totaux: {
         brut: total('brut'),
         retenues: total('totalRetenues'),
@@ -626,17 +677,24 @@ export class PaieService {
         chargesPatronales: total('chargesPatronales'),
         coutTotal: total('brut') + total('chargesPatronales'),
       },
-      anomalies: [
+      // Ce qui empêche quelqu'un d'être bien payé, avec de quoi le corriger.
+      aVerifier: [
         ...periode.bulletins
           .filter((bulletin) => Number(bulletin.net) < 0)
-          .map(
-            (bulletin) =>
-              `${bulletin.employe.prenom} ${bulletin.employe.nom} : net à payer négatif`,
-          ),
-        ...sansContrat.map(
-          (employe) =>
-            `${employe.prenom} ${employe.nom} (${employe.matricule}) : aucun contrat sur ce mois, non payé`,
-        ),
+          .map(({ id: bulletinId, employe }) => ({
+            type: 'NET_NEGATIF' as const,
+            bulletinId,
+            employe: {
+              id: employe.id,
+              nom: employe.nom,
+              prenom: employe.prenom,
+            },
+          })),
+        ...sansContrat.map(({ id: employeId, nom, prenom }) => ({
+          type: 'SANS_CONTRAT' as const,
+          bulletinId: null,
+          employe: { id: employeId, nom, prenom },
+        })),
       ],
     };
   }
@@ -647,7 +705,7 @@ export class PaieService {
     // On ne prépare pas la paie d'un mois qui n'a pas commencé.
     if (estDansLeFutur(bornesDuMois(annee, mois).debut))
       throw new BadRequestException(
-        "La paie d'un mois à venir ne peut pas encore être préparée",
+        "Ce mois n'a pas encore commencé : sa paie ne peut pas être préparée",
       );
     let periode: { id: string };
     try {
@@ -661,7 +719,7 @@ export class PaieService {
       });
     } catch (error) {
       if (isUniqueConstraintViolation(error))
-        throw new ConflictException('La paie de ce mois existe déjà');
+        throw new ConflictException('La paie de ce mois est déjà préparée');
       throw error;
     }
     await this.calculer(periode.id);
@@ -672,7 +730,7 @@ export class PaieService {
   // de semestre, départ, accord particulier), ou revenir sur ce choix.
   async avancerEcheance(id: string, body: Body) {
     const periode = await this.ouverte(id);
-    const employeId = texteRequis(body.employeId, "L'enseignant");
+    const employeId = texteRequis(body.employeId, 'Le professeur');
     const avancees = new Set(periode.echeancesAvancees as string[]);
     if (body.payer === false) avancees.delete(employeId);
     else avancees.add(employeId);
@@ -686,7 +744,7 @@ export class PaieService {
 
   private async ouverte(id: string) {
     const periode = await this.prisma.periodePaie.findUnique({ where: { id } });
-    if (!periode) throw new NotFoundException('Période de paie introuvable');
+    if (!periode) throw new NotFoundException("Cette paie n'existe plus");
     if (periode.statut !== 'OUVERTE')
       throw new ConflictException(
         'Cette paie est validée : elle ne se modifie plus',
@@ -704,7 +762,8 @@ export class PaieService {
     const bulletin = await this.prisma.bulletinPaie.findUnique({
       where: { id: bulletinId },
     });
-    if (!bulletin) throw new NotFoundException('Bulletin introuvable');
+    if (!bulletin)
+      throw new NotFoundException("Cette fiche de paie n'existe plus");
     await this.ouverte(bulletin.periodeId);
     const variables = new Set(
       (await this.rubriques())
@@ -716,7 +775,7 @@ export class PaieService {
     for (const [code, valeur] of Object.entries(saisis)) {
       if (!variables.has(code))
         throw new BadRequestException(
-          `« ${code} » n'est pas une rubrique à saisir chaque mois`,
+          `« ${code} » est compté tout seul : il ne s'écrit pas chaque mois`,
         );
       if (valeur === null || valeur === '' || valeur === undefined) continue;
       const montant = parseNombre(valeur, `Le montant de ${code}`);
@@ -735,18 +794,18 @@ export class PaieService {
     const periode = await this.ouverte(id);
     if (periode.prepareParId === acteur.id)
       throw new ForbiddenException(
-        'Vous avez préparé cette paie : sa validation revient à une autre personne',
+        "Vous avez préparé cette paie : c'est à une autre personne de la valider",
       );
     await this.calculer(id);
     const detail = await this.periode(id);
     if (!detail.bulletins.length)
-      throw new ConflictException('Aucun bulletin à valider pour ce mois');
-    const negatifs = detail.anomalies.filter((anomalie) =>
-      anomalie.includes('négatif'),
+      throw new ConflictException("Personne n'est à payer ce mois-ci");
+    const negatifs = detail.aVerifier.filter(
+      (point) => point.type === 'NET_NEGATIF',
     );
     if (negatifs.length)
       throw new ConflictException(
-        `Validation impossible : ${negatifs.join(' · ')}`,
+        `Les retenues dépassent le salaire de ${negatifs.map(({ employe }) => `${employe.prenom} ${employe.nom}`).join(', ')} : corrigez-les avant de valider`,
       );
     await this.prisma.periodePaie.update({
       where: { id },
@@ -762,15 +821,15 @@ export class PaieService {
 
   async rouvrir(id: string, body: Body) {
     const periode = await this.prisma.periodePaie.findUnique({ where: { id } });
-    if (!periode) throw new NotFoundException('Période de paie introuvable');
+    if (!periode) throw new NotFoundException("Cette paie n'existe plus");
     if (periode.statut !== 'VALIDEE')
       throw new ConflictException(
         periode.statut === 'PAYEE'
-          ? 'Une paie déjà versée ne se rouvre pas'
-          : "Cette paie n'est pas validée",
+          ? 'Cette paie est déjà versée : elle ne se corrige plus'
+          : "Cette paie n'est pas encore validée",
       );
-    // Le motif est conservé dans le journal d'audit.
-    texteRequis(body.motif, 'Le motif de la réouverture', 10, 500);
+    // La raison est conservée dans l'historique des actions.
+    texteRequis(body.motif, 'La raison de la correction', 10, 500);
     await this.prisma.periodePaie.update({
       where: { id },
       data: {
@@ -785,17 +844,17 @@ export class PaieService {
 
   async payer(id: string, body: Body, acteur: Acteur) {
     const periode = await this.prisma.periodePaie.findUnique({ where: { id } });
-    if (!periode) throw new NotFoundException('Période de paie introuvable');
+    if (!periode) throw new NotFoundException("Cette paie n'existe plus");
     if (periode.statut !== 'VALIDEE')
       throw new ConflictException(
         periode.statut === 'PAYEE'
           ? 'Cette paie est déjà versée'
-          : 'La paie doit être validée avant son versement',
+          : 'Cette paie doit être validée avant de verser les salaires',
       );
     const datePaiement = parseDate(body.datePaiement, 'La date du versement');
     if (estDansLeFutur(datePaiement))
       throw new BadRequestException(
-        'La date du versement ne peut pas être dans le futur',
+        'Notez le versement le jour où il est fait, pas avant',
       );
     await this.prisma.periodePaie.update({
       where: { id },
@@ -819,7 +878,8 @@ export class PaieService {
       where: { id },
       include: { employe: true, periode: true },
     });
-    if (!bulletin) throw new NotFoundException('Bulletin introuvable');
+    if (!bulletin)
+      throw new NotFoundException("Cette fiche de paie n'existe plus");
     return bulletin;
   }
 }

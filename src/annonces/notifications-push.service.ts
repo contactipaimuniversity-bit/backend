@@ -75,7 +75,9 @@ export class NotificationsPushService implements OnModuleInit, OnModuleDestroy {
     const p256dh = texte(keys.p256dh);
     const auth = texte(keys.auth);
     if (!/^https:\/\//.test(endpoint) || !p256dh || !auth)
-      throw new BadRequestException('Abonnement aux notifications invalide');
+      throw new BadRequestException(
+        "Les notifications n'ont pas pu être activées : réessayez",
+      );
     // Un même téléphone passé à un autre compte change de propriétaire.
     await this.prisma.abonnementPush.upsert({
       where: { endpoint },
@@ -138,7 +140,7 @@ export class NotificationsPushService implements OnModuleInit, OnModuleDestroy {
     });
     if (!abonnement)
       throw new BadRequestException(
-        "Ce téléphone n'est pas abonné aux notifications",
+        'Les notifications ne sont pas activées sur ce téléphone',
       );
     await this.envoyer([abonnement], {
       title: 'IPAIM Étudiant',

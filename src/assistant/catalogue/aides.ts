@@ -1,18 +1,23 @@
 import type { AccessPermission } from '../../auth/access-control';
+import type { Recette } from '../../common/recettes';
+import { peut } from '../../common/acteur';
 import { voitTout } from '../../depenses/depenses.rules';
 import { bornesLocales, jourLocal } from '../../rapports/suivi-finances.rules';
 import {
   anneeAcademiqueCourante,
   aujourdhui,
   liste,
+  MOIS,
   moisEnCours,
   nb,
   pourcent,
   repartition,
   septDerniersJours,
   somme,
+  montant,
+  pluriel,
 } from '../assistant.outils';
-import type { Contexte, Liste } from '../assistant.types';
+import type { Contexte, Liste, Reponse } from '../assistant.types';
 
 // Outils des questions ajoutées : périodes citées librement, droits, regroupements.
 
@@ -85,19 +90,40 @@ export const minutesDe = (heure: string | null | undefined) => {
   return lu ? Number(lu[1]) * 60 + Number(lu[2]) : null;
 };
 
+export const estPaiement = (ligne: { retrait: boolean }) => !ligne.retrait;
+
+/** Les paiements d'avant annulés pendant la période, dits à part : ils baissent le total. */
+export function phraseRetraits(lignes: Recette[]) {
+  const retraits = lignes.filter((ligne) => ligne.retrait);
+  if (!retraits.length) return '';
+  const qui =
+    retraits.length > 1
+      ? `${nb(retraits.length)} paiements d'avant ont été annulés`
+      : "Un paiement d'avant a été annulé";
+  return ` ${qui} : ${montant(Math.abs(somme(retraits.map((ligne) => ligne.montant))))} en moins.`;
+}
+
+/** « En novembre 2026, 1 490 000 F encaissés en 52 paiements. » */
+export function phraseEncaisse(quand: string, lignes: Recette[]) {
+  const nombre = lignes.filter(estPaiement).length;
+  const total = somme(lignes.map((ligne) => ligne.montant));
+  return `${quand}, ${nombre ? `${montant(total)} encaissés en ${pluriel(nombre, 'paiement')}` : "rien n'a été encaissé"}.${phraseRetraits(lignes)}`;
+}
+
 // Somme d'un montant par libellé, de la plus grande à la plus petite.
 export function totauxPar<T>(
   elements: T[],
-  cle: (element: T) => string | null | undefined,
-  valeur: (element: T) => unknown,
-  vide = 'Non renseigné',
+  cle: (element: NoInfer<T>) => string | null | undefined,
+  valeur: (element: NoInfer<T>) => unknown,
+  // Ce qui compte dans le nombre : tout, sauf les paiements d'avant annulés depuis.
+  compte: (element: NoInfer<T>) => boolean = () => true,
 ): Array<[string, number, number]> {
   const totaux = new Map<string, { total: number; nombre: number }>();
   for (const element of elements) {
-    const libelle = cle(element)?.trim() || vide;
+    const libelle = cle(element)?.trim() || 'Non renseigné';
     const actuel = totaux.get(libelle) ?? { total: 0, nombre: 0 };
     actuel.total = somme([actuel.total, valeur(element)]);
-    actuel.nombre += 1;
+    if (compte(element)) actuel.nombre += 1;
     totaux.set(libelle, actuel);
   }
   return [...totaux.entries()]
@@ -123,6 +149,90 @@ export function tableauRepartition(
       pourcent(n, valeurs.length),
     ]),
   );
+}
+
+// Ce que l'école a gagné et dépensé, d'après les écritures validées.
+export async function recettesEtDepenses(
+  contexte: Contexte,
+  defaut: PeriodeParDefaut,
+): Promise<Reponse> {
+  const { bornes, quand } = await periodeDe(contexte, defaut);
+  const lignes = await contexte.prisma.ligneEcriture.findMany({
+    where: {
+      ecriture: { statut: 'VALIDEE', ...(bornes ? { date: bornes } : {}) },
+      compte: { classe: { in: [6, 7] } },
+    },
+    select: {
+      debit: true,
+      credit: true,
+      compte: { select: { classe: true } },
+    },
+  });
+  const total = (classe: number) =>
+    somme(
+      lignes
+        .filter((ligne) => ligne.compte.classe === classe)
+        .map((ligne) =>
+          classe === 6
+            ? Number(ligne.debit) - Number(ligne.credit)
+            : Number(ligne.credit) - Number(ligne.debit),
+        ),
+    );
+  const depenses = total(6);
+  const recettes = total(7);
+  const verbe = recettes >= depenses ? 'gagné' : 'perdu';
+  const ecart = montant(Math.abs(recettes - depenses));
+  return {
+    texte: `${quand}, ${montant(recettes)} de recettes et ${montant(depenses)} de dépenses : l'école a ${verbe} ${ecart}.`,
+    chiffres: [
+      { libelle: 'Recettes', valeur: montant(recettes) },
+      { libelle: 'Dépenses', valeur: montant(depenses) },
+      { libelle: majuscule(verbe), valeur: ecart },
+    ],
+  };
+}
+
+// La dernière paie, ou celle du mois cité.
+export async function paieDuMois(contexte: Contexte) {
+  const local = contexte.periode
+    ? new Date(contexte.periode.gte.getTime() + 60 * 60 * 1000)
+    : null;
+  return contexte.prisma.periodePaie.findFirst({
+    where: local
+      ? { annee: local.getUTCFullYear(), mois: local.getUTCMonth() + 1 }
+      : {},
+    orderBy: [{ annee: 'desc' }, { mois: 'desc' }],
+    include: {
+      bulletins: {
+        include: {
+          employe: { select: { nom: true, prenom: true, modePaiement: true } },
+        },
+      },
+    },
+  });
+}
+export const libellePaie = (periode: { mois: number; annee: number }) =>
+  `${MOIS[periode.mois]} ${periode.annee}`;
+export const aucunePaie = ({ periode }: Contexte) =>
+  periode
+    ? `${majuscule(periode.libelle)}, aucune paie n'a été préparée.`
+    : "Aucune paie n'a encore été préparée.";
+
+// Les salaires ne passent pas par les demandes de dépense : ils se disent à part.
+export async function phraseSalaires(
+  contexte: Contexte,
+  bornes: Bornes | null,
+) {
+  if (!D.paie.some((droit) => peut(contexte.acteur, droit)))
+    return ' Les salaires ne sont pas comptés ici.';
+  const bulletins = await contexte.prisma.bulletinPaie.findMany({
+    where: {
+      periode: { statut: 'PAYEE', ...(bornes ? { datePaiement: bornes } : {}) },
+    },
+    select: { net: true },
+  });
+  const verses = somme(bulletins.map((bulletin) => bulletin.net));
+  return verses ? ` En plus, ${montant(verses)} de salaires versés.` : '';
 }
 
 // Droits des domaines, repris des écrans correspondants.

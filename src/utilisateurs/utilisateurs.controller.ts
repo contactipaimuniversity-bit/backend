@@ -88,6 +88,12 @@ export class UtilisateursController {
     return this.utilisateursService.updatePoste(id, body.nom, body.permissions);
   }
 
+  @Delete('postes/:id')
+  @UseGuards(AdminGuard)
+  supprimerPoste(@Param('id') id: string) {
+    return this.utilisateursService.supprimerPoste(id);
+  }
+
   @Get()
   @UseGuards(AdminGuard)
   findAll() {
@@ -105,6 +111,15 @@ export class UtilisateursController {
       body.posteId,
       body.permissions,
     );
+  }
+
+  @Patch(':id/mot-de-passe')
+  @UseGuards(AdminGuard)
+  changerMotDePasse(
+    @Param('id') id: string,
+    @Body() body: { motDePasse?: unknown },
+  ) {
+    return this.utilisateursService.changerMotDePasse(id, body.motDePasse);
   }
 
   @Delete(':id')

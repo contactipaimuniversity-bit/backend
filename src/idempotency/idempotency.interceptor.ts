@@ -34,7 +34,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
     if (request.method !== 'POST' || !key) return next.handle();
     if (!userId)
       throw new BadRequestException(
-        'Une session authentifiée est requise pour cette clé.',
+        "Entrez d'abord votre adresse email et votre mot de passe.",
       );
 
     const requestHash = createHash('sha256')
@@ -52,7 +52,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
         }
         if (!isNew)
           throw new ConflictException(
-            'La demande est déjà en cours. Réessayez dans un instant.',
+            "C'est déjà en cours. Attendez un instant, puis réessayez.",
           );
 
         return next.handle().pipe(
@@ -109,7 +109,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
     }
     if (!record)
       throw new ConflictException(
-        'La demande est déjà en cours. Réessayez dans un instant.',
+        "C'est déjà en cours. Attendez un instant, puis réessayez.",
       );
     // Une réservation jamais terminée (serveur interrompu en cours de
     // traitement) est reprise au lieu de bloquer la clé indéfiniment.
@@ -134,7 +134,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
     }
     if (record.requestHash !== requestHash)
       throw new ConflictException(
-        'Cette clé de synchronisation a déjà été utilisée pour une autre donnée.',
+        'Ceci a déjà été envoyé. Actualisez la page.',
       );
     return { record, isNew };
   }

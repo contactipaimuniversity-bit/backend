@@ -6,13 +6,23 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { createHash } from 'node:crypto';
-import { rechercheSouple } from '../common/recherche';
+import {
+  pageRangee,
+  parRessemblance,
+  rechercheSouple,
+} from '../common/recherche';
 import { meta, pagination } from '../common/saisie';
 import { PrismaService } from '../prisma/prisma.service';
 
 type Body = Record<string, unknown>;
 
-export const CLASSES_LYCEE = ['Terminale', 'Première', 'Seconde', 'Autre'];
+export const CLASSES_LYCEE = [
+  'Terminale',
+  'Première',
+  'Seconde',
+  'Bac obtenu',
+  'Autre',
+];
 
 // Freins aux envois en rafale : par adresse d'origine, puis pour tout le site.
 // Une classe entière sur le même Wi-Fi partage une seule adresse : la limite
@@ -55,11 +65,11 @@ export class FutursEtudiantsService {
       .trim();
     if (texte.length < min || texte.length > max)
       throw new BadRequestException(
-        `${libelle} doit compter entre ${min} et ${max} caractères`,
+        `${libelle} : entre ${min} et ${max} lettres`,
       );
     if (!motif.test(texte))
       throw new BadRequestException(
-        `${libelle} contient des caractères non autorisés`,
+        `${libelle} : un des signes n'est pas accepté`,
       );
     return texte;
   }
@@ -68,9 +78,7 @@ export class FutursEtudiantsService {
     const saisie = typeof value === 'string' ? value : '';
     const chiffres = saisie.replace(/[\s().-]/g, '');
     if (!/^\+?\d{8,15}$/.test(chiffres))
-      throw new BadRequestException(
-        `${libelle} doit compter entre 8 et 15 chiffres`,
-      );
+      throw new BadRequestException(`${libelle} : entre 8 et 15 chiffres`);
     return chiffres;
   }
 
@@ -81,11 +89,11 @@ export class FutursEtudiantsService {
       !/^\d{4}-\d{2}-\d{2}$/.test(value) ||
       Number.isNaN(date.getTime())
     )
-      throw new BadRequestException('La date de naissance est invalide');
+      throw new BadRequestException("La date de naissance n'est pas bonne");
     const age = (Date.now() - date.getTime()) / (365.25 * JOUR_MS);
     if (age < 12 || age > 45)
       throw new BadRequestException(
-        'La date de naissance ne correspond pas à un élève',
+        "La date de naissance n'est pas bonne : vérifie l'année",
       );
     return date;
   }
@@ -98,7 +106,7 @@ export class FutursEtudiantsService {
     );
     if (recents.length >= ENVOIS_PAR_ADRESSE)
       throw new HttpException(
-        'Trop d’envois depuis cet appareil : réessayez dans quelques minutes',
+        'Trop d’envois depuis cet appareil : réessaie dans quelques minutes',
         HttpStatus.TOO_MANY_REQUESTS,
       );
     recents.push(maintenant);
@@ -113,7 +121,7 @@ export class FutursEtudiantsService {
     });
     if (duJour >= ENVOIS_PAR_JOUR)
       throw new HttpException(
-        'Le formulaire est momentanément fermé : réessayez plus tard',
+        'Le formulaire est fermé pour le moment : réessaie plus tard',
         HttpStatus.TOO_MANY_REQUESTS,
       );
   }
@@ -141,7 +149,7 @@ export class FutursEtudiantsService {
     if (!CLASSES_LYCEE.includes(classe))
       throw new BadRequestException("La classe choisie n'existe pas");
     if (body.sexe !== 'M' && body.sexe !== 'F')
-      throw new BadRequestException('Le sexe est à préciser');
+      throw new BadRequestException('Choisis fille ou garçon');
     const donnees = {
       nom: this.texte(body.nom, 'Le nom', NOM, 2, 60).toUpperCase(),
       prenom: this.texte(body.prenom, 'Le prénom', NOM, 2, 60),
@@ -206,7 +214,7 @@ export class FutursEtudiantsService {
   }) {
     const { page, limit, skip } = pagination(query, 50);
     const texte = (query.q ?? '').trim();
-    // Recherche souple : ordre des mots, accents et fautes de frappe tolérés.
+    // Le lycéen, son école, son parent ou sa filière, même mal écrits.
     const trouves = texte
       ? rechercheSouple(
           (
@@ -219,10 +227,16 @@ export class FutursEtudiantsService {
                 tuteurNom: true,
                 tuteurTelephone: true,
                 telephone: true,
+                filiereSouhaitee: true,
               },
+              orderBy: { dateEnregistrement: 'desc' },
             })
-          ).map(({ id, ...champs }) => ({ id, textes: Object.values(champs) })),
+          ).map(({ id, nom, prenom, ...champs }) => ({
+            id,
+            textes: [`${prenom} ${nom}`, ...Object.values(champs)],
+          })),
           texte,
+          { voisins: true },
         )
       : null;
     const where = {
@@ -242,17 +256,30 @@ export class FutursEtudiantsService {
           : {}),
       ...(trouves ? { id: { in: trouves } } : {}),
     };
+    const choisies =
+      trouves &&
+      pageRangee(
+        await this.prisma.futurEtudiant.findMany({
+          where,
+          select: { id: true },
+        }),
+        trouves,
+        skip,
+        limit,
+      );
     const [total, data] = await Promise.all([
       this.prisma.futurEtudiant.count({ where }),
       this.prisma.futurEtudiant.findMany({
-        where,
+        where: choisies ? { id: { in: choisies } } : where,
         omit: { origine: true },
         orderBy: { dateEnregistrement: 'desc' },
-        skip,
-        take: limit,
+        ...(choisies ? {} : { skip, take: limit }),
       }),
     ]);
-    return { data, meta: meta(page, limit, total) };
+    return {
+      data: choisies ? parRessemblance(data, choisies, ({ id }) => id) : data,
+      meta: meta(page, limit, total),
+    };
   }
 
   async synthese() {
@@ -312,7 +339,7 @@ export class FutursEtudiantsService {
 
   private async exiger(id: string) {
     const fiche = await this.prisma.futurEtudiant.findUnique({ where: { id } });
-    if (!fiche) throw new NotFoundException('Fiche introuvable');
+    if (!fiche) throw new NotFoundException("Cette fiche n'existe plus");
     return fiche;
   }
 

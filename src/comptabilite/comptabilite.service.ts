@@ -5,8 +5,11 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import type { Fiche } from '../audit/cibles';
 import { Acteur } from '../common/acteur';
+import { duMois } from '../common/heure-locale';
 import { isUniqueConstraintViolation } from '../common/prisma-errors';
+import { rechercheSouple } from '../common/recherche';
 import {
   meta,
   pagination,
@@ -72,7 +75,7 @@ export class ComptabiliteService {
       return await this.prisma.compteComptable.create({
         data: {
           numero,
-          libelle: texteRequis(body.libelle, 'Le libellé du compte', 2, 160),
+          libelle: texteRequis(body.libelle, 'Le nom du compte', 2, 160),
           classe: Number(numero[0]),
         },
       });
@@ -87,18 +90,13 @@ export class ComptabiliteService {
     const compte = await this.prisma.compteComptable.findUnique({
       where: { id },
     });
-    if (!compte) throw new NotFoundException('Compte introuvable');
+    if (!compte) throw new NotFoundException("Ce compte n'existe plus");
     return this.prisma.compteComptable.update({
       where: { id },
       data: {
         ...(body.libelle !== undefined
           ? {
-              libelle: texteRequis(
-                body.libelle,
-                'Le libellé du compte',
-                2,
-                160,
-              ),
+              libelle: texteRequis(body.libelle, 'Le nom du compte', 2, 160),
             }
           : {}),
         ...(body.actif !== undefined ? { actif: body.actif === true } : {}),
@@ -139,7 +137,7 @@ export class ComptabiliteService {
     for (const ligne of lignes)
       if (!parNumero.has(ligne.compte))
         throw new BadRequestException(
-          `Le compte ${ligne.compte} n'existe pas dans le plan comptable`,
+          `Le compte ${ligne.compte} n'existe pas : choisissez-en un dans la liste, ou ajoutez-le`,
         );
     const exerciceDe = (jour: Date) =>
       transaction.exerciceBudgetaire.findFirst({
@@ -151,7 +149,7 @@ export class ComptabiliteService {
     // Un exercice clôturé ne reçoit plus rien : une opération automatique qui
     // y tombe s'inscrit au jour de sa prise en compte, avec sa date d'origine.
     if (exercice?.cloture && ecriture.sourceType !== 'MANUELLE') {
-      libelle = `${libelle} (opération du ${date.toLocaleDateString('fr-FR')}, exercice clôturé)`;
+      libelle = `${libelle} (du ${date.toLocaleDateString('fr-FR')}, année de budget terminée)`;
       date = new Date();
       exercice = await exerciceDe(date);
       // Clôturé avant son terme : l'écriture reste hors exercice.
@@ -201,9 +199,12 @@ export class ComptabiliteService {
     });
     const extourne = await this.enregistrer(transaction, {
       journal: origine.journal,
-      date: new Date(),
-      libelle: `Extourne ${origine.numero} · ${motif}`,
-      reference: origine.reference,
+      // Une paie rouverte sera validée de nouveau à la date de son mois : son
+      // annulation y revient aussi, sinon ce mois compterait deux fois les salaires.
+      date: origine.sourceType === 'PAIE' ? origine.date : new Date(),
+      // Ce qui est annulé se lit dans la phrase ; son numéro n'y dirait rien.
+      libelle: `Annulation : ${origine.libelle} (${motif})`,
+      reference: origine.reference ?? origine.numero,
       sourceType: 'EXTOURNE',
       sourceId: origine.id,
       creeParNom: auteur,
@@ -393,7 +394,7 @@ export class ComptabiliteService {
         });
         const periodesValidees = new Set(periodes.map((periode) => periode.id));
         for (const periode of periodes) {
-          const mois = `${String(periode.mois).padStart(2, '0')}/${periode.annee}`;
+          const mois = duMois(periode.annee, periode.mois);
           const net = periode.bulletins.reduce(
             (total, bulletin) => total + Number(bulletin.net),
             0,
@@ -435,7 +436,7 @@ export class ComptabiliteService {
             await this.enregistrer(transaction, {
               journal: 'PA',
               date: new Date(Date.UTC(periode.annee, periode.mois, 0, 12)),
-              libelle: `Paie du mois ${mois}`,
+              libelle: `Paie ${mois}`,
               reference: `PAIE-${periode.annee}-${String(periode.mois).padStart(2, '0')}`,
               sourceType: 'PAIE',
               sourceId: periode.id,
@@ -500,7 +501,7 @@ export class ComptabiliteService {
 
   private lignesSaisies(body: Body): LigneSaisie[] {
     if (!Array.isArray(body.lignes))
-      throw new BadRequestException('Aucune ligne transmise');
+      throw new BadRequestException('Écrivez au moins un montant');
     return (body.lignes as Body[]).map((ligne) => ({
       compte: texteRequis(ligne?.compte, 'Le compte', 2, 10),
       debit: ligne?.debit ? parseNombre(ligne.debit, 'Le débit') : 0,
@@ -515,14 +516,15 @@ export class ComptabiliteService {
     });
     if (exercice?.cloture)
       throw new ConflictException(
-        `L'exercice ${exercice.libelle} est clôturé : plus aucune écriture n'y est possible`,
+        `L'année de budget ${exercice.libelle} est terminée : on ne peut plus y ajouter d'écriture. Choisissez une autre date`,
       );
   }
 
   async createEcriture(body: Body, acteur: Acteur) {
     await this.comptes();
     const journal = texteRequis(body.journal, 'Le journal');
-    if (!JOURNAUX[journal]) throw new BadRequestException('Journal inconnu');
+    if (!JOURNAUX[journal])
+      throw new BadRequestException("Dites où l'argent a bougé");
     const date = parseDate(body.date, "La date de l'écriture");
     await this.refuserExerciceClos(date);
     const lignes = this.lignesSaisies(body);
@@ -550,7 +552,7 @@ export class ComptabiliteService {
         lignes: { include: { compte: true }, orderBy: { debit: 'desc' } },
       },
     });
-    if (!ecriture) throw new NotFoundException('Écriture introuvable');
+    if (!ecriture) throw new NotFoundException("Cette écriture n'existe plus");
     return ecriture;
   }
 
@@ -558,7 +560,7 @@ export class ComptabiliteService {
     const ecriture = await this.ecriture(id);
     if (ecriture.statut !== 'BROUILLON')
       throw new ConflictException(
-        'Une écriture validée est définitive : elle se corrige par une extourne',
+        "Cette écriture est validée : elle ne se supprime plus, mais on peut l'annuler",
       );
     return ecriture;
   }
@@ -581,17 +583,17 @@ export class ComptabiliteService {
 
   async extournerEcriture(id: string, body: Body, acteur: Acteur) {
     const ecriture = await this.ecriture(id);
-    const motif = texteRequis(body.motif, "Le motif de l'extourne", 5, 120);
+    const motif = texteRequis(body.motif, "La raison de l'annulation", 5, 120);
     if (ecriture.statut !== 'VALIDEE')
       throw new ConflictException(
-        'Un brouillon se supprime ; seule une écriture validée se contre-passe',
+        "Cette écriture n'est pas encore validée : supprimez-la simplement",
       );
     if (ecriture.extourneParId)
-      throw new ConflictException('Cette écriture est déjà contre-passée');
+      throw new ConflictException('Cette écriture est déjà annulée');
     // Une écriture automatique suit l'opération de gestion dont elle provient.
     if (ecriture.sourceType !== 'MANUELLE')
       throw new ForbiddenException(
-        "Cette écriture vient de la gestion : annulez l'opération d'origine, la comptabilité suivra",
+        "Cette écriture vient d'un paiement, d'une dépense ou d'une paie : annulez-le là où il a été fait, la comptabilité suivra",
       );
     await this.refuserExerciceClos(new Date());
     await this.prisma.$transaction((transaction) =>
@@ -631,20 +633,37 @@ export class ComptabiliteService {
     await this.synchroniser();
     const { page, limit, skip } = pagination(query, 30);
     const q = query.q?.trim();
-    const where = {
+    const periode = {
       ...this.periode(query),
       ...(query.journal ? { journal: query.journal } : {}),
       ...(query.statut ? { statut: query.statut } : {}),
-      ...(q
-        ? {
-            OR: [
-              { libelle: { contains: q, mode: 'insensitive' as const } },
-              { numero: { contains: q, mode: 'insensitive' as const } },
-              { reference: { contains: q, mode: 'insensitive' as const } },
-            ],
-          }
-        : {}),
     };
+    // Ce qui est écrit, le numéro ou la pièce, même mal écrits.
+    const where = q
+      ? {
+          ...periode,
+          id: {
+            in: rechercheSouple(
+              (
+                await this.prisma.ecritureComptable.findMany({
+                  where: periode,
+                  select: {
+                    id: true,
+                    libelle: true,
+                    numero: true,
+                    reference: true,
+                  },
+                })
+              ).map(({ id, ...champs }) => ({
+                id,
+                textes: Object.values(champs),
+              })),
+              q,
+              { max: 2000 },
+            ),
+          },
+        }
+      : periode;
     const [total, data] = await Promise.all([
       this.prisma.ecritureComptable.count({ where }),
       this.prisma.ecritureComptable.findMany({
@@ -657,7 +676,70 @@ export class ComptabiliteService {
         take: limit,
       }),
     ]);
-    return { data, meta: meta(page, limit, total), journaux: JOURNAUX };
+    const origines = await this.origines(data);
+    return {
+      data: data.map((ecriture) => ({
+        ...ecriture,
+        origine: origines.get(ecriture.id) ?? null,
+      })),
+      meta: meta(page, limit, total),
+      journaux: JOURNAUX,
+    };
+  }
+
+  // Une écriture automatique se corrige là où l'opération a été faite : chez
+  // l'étudiant, dans la dépense ou dans la paie.
+  private async origines(
+    ecritures: Array<{
+      id: string;
+      sourceType: string;
+      sourceId: string | null;
+    }>,
+  ) {
+    const sources = (...types: string[]) =>
+      ecritures.flatMap(({ sourceType, sourceId }) =>
+        sourceId && types.includes(sourceType) ? [sourceId] : [],
+      );
+    const personne = { select: { personneId: true } };
+    const [paiements, decaissements] = await Promise.all([
+      this.prisma.paiement.findMany({
+        where: { id: { in: sources('PAIEMENT') } },
+        select: { id: true, inscription: personne, demandeBourse: personne },
+      }),
+      this.prisma.decaissement.findMany({
+        where: { id: { in: sources('DECAISSEMENT') } },
+        select: { id: true, depenseId: true },
+      }),
+    ]);
+    const personnes = new Map(
+      paiements.map((item) => [
+        item.id,
+        item.inscription?.personneId ?? item.demandeBourse?.personneId,
+      ]),
+    );
+    const depenses = new Map(
+      decaissements.map((item) => [item.id, item.depenseId]),
+    );
+    const de = (sourceType: string, id: string | null): Fiche | null => {
+      if (!id) return null;
+      const vise =
+        sourceType === 'PAIEMENT'
+          ? ({ genre: 'personne', id: personnes.get(id) } as const)
+          : sourceType === 'DECAISSEMENT'
+            ? ({ genre: 'depense', id: depenses.get(id) } as const)
+            : sourceType === 'FACTURE_DEPENSE'
+              ? ({ genre: 'depense', id } as const)
+              : sourceType.startsWith('PAIE')
+                ? ({ genre: 'paie', id } as const)
+                : null;
+      return vise?.id ? { genre: vise.genre, id: vise.id } : null;
+    };
+    return new Map(
+      ecritures.map((ecriture) => [
+        ecriture.id,
+        de(ecriture.sourceType, ecriture.sourceId),
+      ]),
+    );
   }
 
   // Totaux par compte sur la période ; seules les écritures validées comptent.
@@ -746,7 +828,7 @@ export class ComptabiliteService {
     const compte = await this.prisma.compteComptable.findUnique({
       where: { numero: query.compte ?? '' },
     });
-    if (!compte) throw new NotFoundException('Compte introuvable');
+    if (!compte) throw new NotFoundException("Ce compte n'existe plus");
     const du = new Date(query.du ?? '');
     // Solde à l'ouverture de la période consultée.
     const report = Number.isNaN(du.getTime())

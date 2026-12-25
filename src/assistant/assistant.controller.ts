@@ -38,8 +38,12 @@ export class AssistantController {
   repondre(
     @Param('id') id: string,
     @Query('parametre') parametre: string | undefined,
+    @Query('demande') demande: string | undefined,
     @Req() request: AuthenticatedRequest,
   ) {
-    return this.assistant.repondre(acteurDe(request), id, parametre ?? null);
+    const acteur = acteurDe(request);
+    return demande
+      ? this.assistant.repondreDemande(acteur, id, demande)
+      : this.assistant.repondre(acteur, id, parametre ?? null);
   }
 }

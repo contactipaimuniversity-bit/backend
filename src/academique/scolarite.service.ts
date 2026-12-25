@@ -43,6 +43,7 @@ export class ScolariteService {
   ) {}
 
   // Les heures d'un mois dont la paie est validée sont figées : elles ont servi au calcul.
+  // L'appel et ce qui a été fait ne comptent pas dans la paie : ils se corrigent toujours.
   private async refuserSiPaieValidee(
     date: Date,
     enseignantId: string | null,
@@ -56,7 +57,7 @@ export class ScolariteService {
       });
       if (paie && paie.statut !== 'OUVERTE')
         throw new ConflictException(
-          'Cette séance a été payée à son enseignant : elle ne peut plus être modifiée ni supprimée',
+          'Ce cours a déjà été payé au professeur : il ne peut plus être changé ni effacé',
         );
     }
     const periode = await this.prisma.periodePaie.findUnique({
@@ -70,7 +71,7 @@ export class ScolariteService {
     });
     if (periode && periode.statut !== 'OUVERTE' && periode.bulletins.length)
       throw new ConflictException(
-        'La paie de ce mois est validée pour cet enseignant : ses séances ne peuvent plus être ajoutées, modifiées ni supprimées',
+        "La paie de ce mois est déjà validée pour ce professeur : ses heures ne changent plus. Pour ajouter un cours, l'administration note d'abord sa présence",
       );
   }
 
@@ -87,7 +88,7 @@ export class ScolariteService {
     });
     if (total !== ids.length)
       throw new BadRequestException(
-        "Un étudiant marqué absent n'appartient pas à cette classe",
+        "Un étudiant noté absent n'est plus dans cette classe : actualisez la page",
       );
     return ids.map(
       (id) => absents.find((item) => item.inscriptionId === id) as Absent,
@@ -115,7 +116,7 @@ export class ScolariteService {
     });
     if (total !== ids.length)
       throw new BadRequestException(
-        "Un étudiant marqué en retard n'appartient pas à cette classe",
+        "Un étudiant noté en retard n'est plus dans cette classe : actualisez la page",
       );
     return ids.map(
       (id) => retards.find((item) => item.inscriptionId === id) as Retard,
@@ -128,11 +129,9 @@ export class ScolariteService {
       acteur,
     );
     await this.structure.classeOuverte(cours.classeId);
-    const date = parseDate(body.date, 'La date de la séance');
+    const date = parseDate(body.date, 'La date du cours');
     if (estDansLeFutur(date))
-      throw new BadRequestException(
-        "Une séance ne se déclare qu'une fois tenue",
-      );
+      throw new BadRequestException("Ce cours n'a pas encore eu lieu");
     const annee = cours.classe.anneeAcademique;
     if (date < annee.dateDebut || date > annee.dateFin)
       throw new BadRequestException(
@@ -156,17 +155,17 @@ export class ScolariteService {
         )
       )
         throw new BadRequestException(
-          `Ce cours n'a pas de créneau le ${JOURS[jour]} à ${heureDebut} (${
+          `Ce cours n'est pas prévu le ${JOURS[jour]} à ${heureDebut} (${
             creneaux.length
-              ? `prévu : ${creneaux.map((creneau) => `${JOURS[creneau.jour]} ${creneau.heureDebut}`).join(', ')}`
-              : "aucun créneau dans l'emploi du temps"
-          }). Pour un rattrapage, déclarez une séance exceptionnelle.`,
+              ? `il est prévu ${creneaux.map((creneau) => `${JOURS[creneau.jour]} à ${creneau.heureDebut}`).join(', ')}`
+              : "il n'est pas dans l'emploi du temps"
+          }). Pour un rattrapage, notez-le comme un cours en dehors de l'emploi du temps.`,
         );
     }
     // Le cahier de textes est obligatoire : pas de séance sans contenu enseigné.
     const contenu = texteRequis(
       body.contenu,
-      'Le contenu de la séance (cahier de textes)',
+      'Ce qui a été fait pendant le cours',
       5,
       2000,
     );
@@ -176,12 +175,12 @@ export class ScolariteService {
         : cours.enseignantId;
     if (!enseignantId)
       throw new BadRequestException(
-        "Aucun enseignant n'est affecté à ce cours : affectez-en un avant de déclarer une séance",
+        "Cette matière n'a pas encore de professeur : choisissez-le, puis notez le cours",
       );
-    await this.refuserSiPaieValidee(date, enseignantId);
     const doublon = await this.prisma.seanceCours.findFirst({
       where: { coursId: cours.id, date, heureDebut },
     });
+    if (!doublon) await this.refuserSiPaieValidee(date, enseignantId);
     const absents = await this.absents(body, cours.classeId);
     const retards = await this.retards(body, cours.classeId, absents);
     // Séance déjà émargée par la scolarité : la déclaration vient remplir son
@@ -208,7 +207,7 @@ export class ScolariteService {
       });
     if (doublon)
       throw new ConflictException(
-        'Cette séance est déjà déclarée (même cours, même jour, même heure)',
+        'Ce cours est déjà noté : même jour, même heure',
       );
     // L'enseignant est venu : une absence notée sur ce créneau n'a plus lieu d'être.
     await this.prisma.absenceEnseignant.deleteMany({
@@ -232,31 +231,46 @@ export class ScolariteService {
     });
   }
 
-  private async seanceModifiable(id: string, acteur: Acteur) {
+  private async seanceOuverte(id: string, acteur: Acteur) {
     const seance = await this.prisma.seanceCours.findUnique({ where: { id } });
-    if (!seance) throw new NotFoundException('Séance introuvable');
+    if (!seance)
+      throw new NotFoundException(
+        "Ce cours n'est plus noté : actualisez la page",
+      );
     const cours = await this.structure.exigerCours(seance.coursId, acteur);
     await this.structure.classeOuverte(cours.classeId);
-    await this.refuserSiPaieValidee(
-      seance.date,
-      seance.enseignantId,
-      seance.periodePaieId,
-    );
-    return { seance, cours };
+    return {
+      cours,
+      dureeMinutes: seance.dureeMinutes,
+      refuserSiPayee: () =>
+        this.refuserSiPaieValidee(
+          seance.date,
+          seance.enseignantId,
+          seance.periodePaieId,
+        ),
+    };
   }
 
   async updateSeance(id: string, body: Body, acteur: Acteur) {
-    const { cours } = await this.seanceModifiable(id, acteur);
+    const { cours, dureeMinutes, refuserSiPayee } = await this.seanceOuverte(
+      id,
+      acteur,
+    );
     const data: Record<string, unknown> = {};
     if (body.contenu !== undefined)
       data.contenu = texteRequis(
         body.contenu,
-        'Le contenu de la séance (cahier de textes)',
+        'Ce qui a été fait pendant le cours',
         5,
         2000,
       );
-    if (body.dureeMinutes !== undefined)
-      data.dureeMinutes = parseEntier(body.dureeMinutes, 'La durée', 30, 480);
+    if (body.dureeMinutes !== undefined) {
+      const voulue = parseEntier(body.dureeMinutes, 'La durée', 30, 480);
+      if (voulue !== dureeMinutes) {
+        await refuserSiPayee();
+        data.dureeMinutes = voulue;
+      }
+    }
     const absents =
       body.absents !== undefined
         ? await this.absents(body, cours.classeId)
@@ -291,7 +305,8 @@ export class ScolariteService {
   }
 
   async removeSeance(id: string, acteur: Acteur) {
-    await this.seanceModifiable(id, acteur);
+    const { refuserSiPayee } = await this.seanceOuverte(id, acteur);
+    await refuserSiPayee();
     await this.prisma.seanceCours.delete({ where: { id } });
     return { supprime: true };
   }
@@ -341,7 +356,7 @@ export class ScolariteService {
       where: { id },
       include: { seance: true },
     });
-    if (!absence) throw new NotFoundException('Absence introuvable');
+    if (!absence) throw new NotFoundException("Cette absence n'existe plus");
     const cours = await this.structure.exigerCours(
       absence.seance.coursId,
       acteur,
@@ -353,7 +368,7 @@ export class ScolariteService {
       data: {
         justifiee,
         motif: justifiee
-          ? texteRequis(body.motif, 'Le motif de la justification', 3, 200)
+          ? texteRequis(body.motif, "La raison de l'absence", 3, 200)
           : null,
       },
     });

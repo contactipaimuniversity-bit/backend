@@ -1,4 +1,5 @@
 import type { Prisma } from '../../../generated/prisma/client';
+import { CHAMPS_RECETTE, recettes, recettesPar } from '../../common/recettes';
 import {
   ENCAISSEMENTS,
   JOURS,
@@ -26,32 +27,28 @@ import {
   moyenne,
   periodeDe,
   totauxPar,
+  estPaiement,
+  phraseEncaisse,
+  phraseRetraits,
 } from './aides';
 
 // Caisse : encaissements d'une période citée librement, découpés de toutes les
 // façons utiles (mode, type, caissier, filière, niveau, heure, jour…).
 
-const ECRAN = { libelle: 'Paiements', chemin: '/paiements' };
-const ECRAN_RAPPORTS = { libelle: 'Rapports', chemin: '/rapports' };
-
-// Les versements d'une période : seuls les encaissements font entrer de l'argent.
+// Ce que les étudiants ont payé sur une période, et ce qui y a été annulé.
 async function versements(contexte: Contexte, bornes: Bornes | null) {
   return contexte.prisma.paiement.findMany({
     where: {
-      typePaiement: { in: [...ENCAISSEMENTS] },
+      typePaiement: { in: [...ENCAISSEMENTS, 'ANNULATION'] },
       ...(bornes ? { datePaiement: bornes } : {}),
     },
     select: {
-      id: true,
-      montant: true,
-      typePaiement: true,
+      ...CHAMPS_RECETTE,
       modePaiement: true,
-      saisiParNom: true,
       datePaiement: true,
       enregistreLe: true,
       numeroRecu: true,
       statutRemise: true,
-      annulation: { select: { id: true } },
       inscription: {
         select: {
           niveau: true,
@@ -71,9 +68,8 @@ async function versements(contexte: Contexte, bornes: Bornes | null) {
 type Versement = Awaited<ReturnType<typeof versements>>[number];
 const payeur = (versement: Versement) =>
   nom(versement.inscription?.personne ?? versement.demandeBourse?.personne);
-// Un versement neutralisé par une annulation ne compte pas.
-const valides = (lignes: Versement[]) =>
-  lignes.filter((ligne) => !ligne.annulation);
+// Les paiements seuls : sans ceux annulés entre-temps, ni les annulations.
+const valides = (lignes: Versement[]) => recettes(lignes).filter(estPaiement);
 
 // Un encaissement découpé selon un critère, sur la période demandée.
 function parCritere(
@@ -83,29 +79,38 @@ function parCritere(
   colonne: string,
   cle: (versement: Versement) => string | null | undefined,
   defaut: 'jour' | 'semaine' | 'mois' | 'annee' = 'mois',
+  parDate = false,
 ): Question {
   return {
     id,
-    domaine: 'Caisse et paiements',
+    domaine: 'Paiements',
     question,
     motsCles,
     droits: D.paiements,
     periode: true,
-    ecran: ECRAN,
+    ecran: '/paiements?vue=journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, defaut);
-      const lignes = valides(await versements(contexte, bornes));
+      const tout = await versements(contexte, bornes);
+      const lignes = recettes(tout);
       const total = somme(lignes.map((ligne) => ligne.montant));
-      const groupes = totauxPar(lignes, cle, (ligne) => ligne.montant);
+      const groupes = totauxPar(
+        parDate ? recettesPar(tout, (ligne) => cle(ligne) ?? '') : lignes,
+        cle,
+        (ligne) => ligne.montant,
+        estPaiement,
+      );
+      // Un groupe où l'on a surtout annulé est sous zéro : les parts n'ont plus de sens.
+      const parts = groupes.every(([, montantGroupe]) => montantGroupe >= 0);
       return {
-        texte: `${quand}, ${montant(total)} encaissés en ${pluriel(lignes.length, 'versement')}${groupes.length ? `, répartis en ${pluriel(groupes.length, colonne.toLowerCase())}` : ''}.`,
+        texte: phraseEncaisse(quand, lignes),
         liste: liste(
-          [colonne, 'Montant', 'Versements', 'Part'],
+          [colonne, 'Montant', 'Paiements', ...(parts ? ['Part'] : [])],
           groupes.map(([libelleGroupe, montantGroupe, nombre]) => [
             libelleGroupe,
             montant(montantGroupe),
             nb(nombre),
-            pourcent(montantGroupe, total),
+            ...(parts ? [pourcent(montantGroupe, total)] : []),
           ]),
         ),
       };
@@ -122,23 +127,26 @@ function parType(
 ): Question {
   return {
     id,
-    domaine: 'Caisse et paiements',
+    domaine: 'Paiements',
     question,
     motsCles,
     droits: D.paiements,
     periode: true,
-    ecran: ECRAN,
+    ecran: '/paiements?vue=journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
-      const lignes = valides(await versements(contexte, bornes)).filter(
+      const tout = recettes(await versements(contexte, bornes)).filter(
         (ligne) => ligne.typePaiement === type,
       );
-      const total = somme(lignes.map((ligne) => ligne.montant));
+      const lignes = tout.filter(estPaiement);
+      const total = somme(tout.map((ligne) => ligne.montant));
+      if (!tout.length)
+        return { texte: `${quand}, rien n'a été encaissé pour cela.` };
       return {
-        texte: `${quand}, ${pluriel(lignes.length, 'versement')} de type « ${libelle(type)} » pour ${montant(total)}.`,
+        texte: `${quand}, ${pluriel(lignes.length, 'paiement')} pour ${montant(total)}.${phraseRetraits(tout)}`,
         chiffres: [
           { libelle: 'Total', valeur: montant(total) },
-          { libelle: 'Versements', valeur: nb(lignes.length) },
+          { libelle: 'Paiements', valeur: nb(lignes.length) },
           {
             libelle: 'Montant moyen',
             valeur: montant(
@@ -147,7 +155,7 @@ function parType(
           },
         ],
         liste: liste(
-          ['Date', 'Payé par', 'Montant', 'Mode', 'Reçu'],
+          ['Date', 'Payé par', 'Montant', 'Payé en', 'Reçu'],
           [...lignes]
             .reverse()
             .map((ligne) => [
@@ -172,12 +180,12 @@ function corrections(
 ): Question {
   return {
     id,
-    domaine: 'Caisse et paiements',
+    domaine: 'Paiements',
     question,
     motsCles,
     droits: D.paiements,
     periode: true,
-    ecran: ECRAN,
+    ecran: '/paiements?vue=journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
       const lignes = await contexte.prisma.paiement.findMany({
@@ -193,13 +201,13 @@ function corrections(
         orderBy: { datePaiement: 'desc' },
       });
       return {
-        texte: `${quand}, ${pluriel(lignes.length, `ligne « ${libelle(type).toLowerCase()} »`, `lignes « ${libelle(type).toLowerCase()} »`)}${type === 'REPORT' ? '' : `, pour ${montant(Math.abs(somme(lignes.map((ligne) => ligne.montant))))}`}.`,
+        texte: `${quand}, ${pluriel(lignes.length, CORRECTIONS[type])}${type === 'REPORT' ? '' : `, pour ${montant(Math.abs(somme(lignes.map((ligne) => ligne.montant))))}`}.`,
         liste: liste(
-          ['Date', 'Étudiant', 'Montant', 'Motif', 'Par'],
+          ['Date', 'Étudiant', 'Montant', 'Raison', 'Par'],
           lignes.map((ligne) => [
             date(ligne.datePaiement),
             nom(ligne.inscription?.personne),
-            montant(ligne.montant),
+            montant(Math.abs(Number(ligne.montant))),
             ligne.motif ?? '—',
             ligne.saisiParNom ?? '—',
           ]),
@@ -208,6 +216,12 @@ function corrections(
     },
   };
 }
+
+const CORRECTIONS = {
+  ANNULATION: 'paiement annulé',
+  REMBOURSEMENT: 'somme rendue',
+  REPORT: 'somme gardée pour un autre frais',
+} as const;
 
 const tranche = (heure: number) =>
   `${String(heure).padStart(2, '0')} h – ${String(heure + 1).padStart(2, '0')} h`;
@@ -221,7 +235,7 @@ const jourLocalSemaine = (instant: Date) => {
 export const QUESTIONS_PLUS_CAISSE: Question[] = [
   parCritere(
     'encaisse-par-mode-periode',
-    'Sur une période donnée, combien a-t-on encaissé par mode de paiement ?',
+    'Combien a-t-on encaissé sur une période en espèces, en mobile money… ?',
     [
       'mode',
       'espèces',
@@ -231,22 +245,41 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
       'virement',
       'chèque',
       'cash',
+      'encaissé en espèces',
+      'encaissé en mobile',
     ],
-    'Mode',
+    'Payé en',
     (ligne) => libelle(ligne.modePaiement),
   ),
   parCritere(
     'encaisse-par-type-periode',
-    'Combien a-t-on encaissé sur une période, par type de paiement ?',
-    ['type', 'encaissé', 'recette', 'entrées', 'période', 'semaine', 'mois'],
-    'Type',
+    'Combien a-t-on encaissé sur une période, et pour quoi ?',
+    [
+      'type',
+      'encaissé',
+      'recette',
+      'entrées',
+      'période',
+      'semaine',
+      'mois',
+      'encaissé en',
+      'encaissé au',
+      'encaissé le',
+      'encaissé la',
+      'encaissé du',
+      'encaissé hier',
+      'encaissé depuis',
+      'encaisser combien',
+      'argent reçu en',
+    ],
+    'Payé pour',
     (ligne) => libelle(ligne.typePaiement),
   ),
   parCritere(
     'encaisse-par-caissier-periode',
     'Combien chaque caissier a-t-il encaissé sur une période ?',
     ['caissier', 'caissière', 'agent', 'qui a encaissé', 'saisi par'],
-    'Caissier',
+    'Encaissé par',
     (ligne) => ligne.saisiParNom,
   ),
   parCritere(
@@ -257,26 +290,26 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
     (ligne) =>
       ligne.inscription
         ? (ligne.inscription.filiereRef?.nom ?? ligne.inscription.filiere)
-        : 'Candidats boursiers (avant inscription)',
+        : 'Candidats à la bourse',
   ),
   parCritere(
     'encaisse-par-niveau',
     'Combien a-t-on encaissé par niveau (L1, L2…) ?',
     ['niveau', 'L1', 'L2', 'L3', 'première année', 'recette'],
     'Niveau',
-    (ligne) => ligne.inscription?.niveau ?? 'Candidats boursiers',
+    (ligne) => ligne.inscription?.niveau ?? 'Candidats à la bourse',
   ),
   parCritere(
     'encaisse-bourse-directe',
-    'Combien ont payé les boursiers et les inscrits en direct ?',
+    'Combien ont payé les étudiants avec et sans bourse ?',
     ['boursiers', 'direct', 'directe', 'bourse', 'comparaison', 'recette'],
-    'Mode d’inscription',
+    'Bourse',
     (ligne) =>
       ligne.inscription
         ? ligne.inscription.viaBourse
-          ? 'Boursiers'
-          : 'Inscrits en direct'
-        : 'Candidats boursiers (frais de dépôt)',
+          ? 'Avec une bourse'
+          : 'Sans bourse'
+        : 'Candidats à la bourse',
   ),
   parCritere(
     'encaisse-par-jour-periode',
@@ -285,6 +318,7 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
     'Jour',
     (ligne) => date(ligne.datePaiement),
     'semaine',
+    true,
   ),
   parCritere(
     'encaisse-par-jour-semaine',
@@ -296,12 +330,12 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
   ),
   {
     id: 'heures-affluence-caisse',
-    domaine: 'Caisse et paiements',
+    domaine: 'Paiements',
     question: 'À quelles heures la caisse reçoit-elle le plus de monde ?',
     motsCles: ['heure', 'affluence', 'pointe', 'monde', 'file', 'rush'],
     droits: D.paiements,
     periode: true,
-    ecran: ECRAN,
+    ecran: '/paiements?vue=journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
       const lignes = valides(await versements(contexte, bornes));
@@ -313,10 +347,10 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
       const pointe = [...groupes].sort((a, b) => b[2] - a[2])[0];
       return {
         texte: pointe
-          ? `${quand}, l'heure la plus chargée est ${pointe[0]} (${pluriel(pointe[2], 'versement')} sur ${nb(lignes.length)}).`
-          : `${quand}, aucun versement.`,
+          ? `${quand}, l'heure la plus chargée est ${pointe[0]} (${pluriel(pointe[2], 'paiement')} sur ${nb(lignes.length)}).`
+          : `${quand}, aucun paiement.`,
         liste: liste(
-          ['Tranche horaire', 'Versements', 'Part'],
+          ['Heure', 'Paiements', 'Part'],
           groupes.map(([heure, , nombre]) => [
             heure,
             nb(nombre),
@@ -335,68 +369,69 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
   parType(
     'frais-depot-encaisses',
     'FRAIS_DEPOT',
-    'Combien de frais de dépôt de bourse a-t-on encaissés ?',
+    'Combien a-t-on encaissé pour les dossiers de bourse ?',
     ['frais de dépôt', 'dépôt', 'dossier de bourse', 'candidature'],
   ),
   parType(
     'mensualites-encaissees',
     'MENSUALITE',
-    'Combien de mensualités de scolarité a-t-on encaissées ?',
+    'Combien a-t-on encaissé pour les mois de scolarité ?',
     ['mensualité', 'scolarité', 'mois', 'frais de scolarité', 'pension'],
   ),
   parType(
     'echeances-bourse-encaissees',
     'ECHEANCE_BOURSE',
-    'Combien les boursiers ont-ils versé pour leurs échéances de bourse ?',
+    'Combien les boursiers ont-ils payé pour leur bourse ?',
     ['échéance', 'bourse', 'boursier', 'tranche'],
   ),
   parType(
     'frais-annexes-encaisses',
     'FRAIS_ANNEXE',
-    'Combien a-t-on encaissé pour les frais annexes (polo, badge…) ?',
+    'Combien a-t-on encaissé pour les autres frais (polo, badge…) ?',
     ['frais annexe', 'polo', 'badge', 'tenue', 'tee-shirt', 'sortie'],
   ),
   corrections(
     'annulations-periode',
     'ANNULATION',
-    'Quels encaissements ont été annulés sur une période, et pourquoi ?',
+    'Quels paiements ont été annulés sur une période, et pourquoi ?',
     ['annulation', 'annulé', 'erreur de saisie', 'corrigé'],
   ),
   corrections(
     'remboursements-periode',
     'REMBOURSEMENT',
-    'Quels remboursements a-t-on faits, et à qui ?',
+    "À qui a-t-on rendu de l'argent sur une période ?",
     ['remboursement', 'rembourser', 'trop-perçu', 'rendu'],
   ),
   corrections(
     'reports-periode',
     'REPORT',
-    'Quels trop-perçus ont été reportés sur une autre obligation ?',
+    'Quel argent payé en trop a servi à payer autre chose ?',
     ['report', 'reporté', 'trop-perçu', 'déplacé'],
   ),
   {
     id: 'plus-gros-versements',
-    domaine: 'Caisse et paiements',
-    question: 'Quels sont les plus gros versements reçus ?',
+    domaine: 'Paiements',
+    question: 'Quels sont les plus gros paiements reçus ?',
     motsCles: [
       'plus gros',
       'plus grand',
       'montant élevé',
       'gros paiement',
       'top',
+      'versements',
     ],
     droits: D.paiements,
     periode: true,
-    ecran: ECRAN,
+    ecran: '/paiements?vue=journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
       const lignes = valides(await versements(contexte, bornes)).sort(
         (a, b) => Number(b.montant) - Number(a.montant),
       );
       return {
-        texte: `${quand}, les ${nb(Math.min(15, lignes.length))} plus gros versements sur ${nb(lignes.length)}.`,
+        texte: `${quand}, les ${nb(Math.min(15, lignes.length))} plus gros paiements sur ${nb(lignes.length)}.`,
         liste: liste(
-          ['Montant', 'Payé par', 'Type', 'Date', 'Caissier'],
+          ['Montant', 'Payé par', 'Payé pour', 'Date', 'Encaissé par'],
           lignes
             .slice(0, 15)
             .map((ligne) => [
@@ -412,9 +447,9 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
   },
   {
     id: 'versements-periode',
-    domaine: 'Caisse et paiements',
+    domaine: 'Paiements',
     question:
-      'Qui a payé sur une période, et par quel mode (espèces, mobile money, chèque, virement) ?',
+      'Qui a payé sur une période, et comment (espèces, mobile money…) ?',
     motsCles: [
       'qui a payé',
       'liste des paiements',
@@ -425,23 +460,27 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
       'momo',
       'chèque',
       'virement',
+      'mode',
     ],
     droits: D.paiements,
     periode: true,
-    ecran: ECRAN,
+    ecran: '/paiements?vue=journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'jour');
       // Rangés par mode, puis par date : « par mobile money » se lit d'un bloc.
-      const lignes = valides(await versements(contexte, bornes)).sort(
-        (a, b) =>
-          libelle(a.modePaiement).localeCompare(libelle(b.modePaiement)) ||
-          a.datePaiement.getTime() - b.datePaiement.getTime(),
-      );
-      const total = somme(lignes.map((ligne) => ligne.montant));
+      const tout = recettes(await versements(contexte, bornes));
+      const lignes = tout
+        .filter(estPaiement)
+        .sort(
+          (a, b) =>
+            libelle(a.modePaiement).localeCompare(libelle(b.modePaiement)) ||
+            a.datePaiement.getTime() - b.datePaiement.getTime(),
+        );
+      const total = somme(tout.map((ligne) => ligne.montant));
       return {
-        texte: `${quand}, ${pluriel(lignes.length, 'versement')} pour ${montant(total)}.`,
+        texte: `${quand}, ${pluriel(lignes.length, 'paiement')} pour ${montant(total)}.${phraseRetraits(tout)}`,
         liste: liste(
-          ['Mode', 'Payé par', 'Montant', 'Type', 'Date', 'Reçu'],
+          ['Payé en', 'Payé par', 'Montant', 'Payé pour', 'Date', 'Reçu'],
           lignes.map((ligne) => [
             libelle(ligne.modePaiement),
             payeur(ligne),
@@ -456,12 +495,20 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
   },
   {
     id: 'versement-moyen',
-    domaine: 'Caisse et paiements',
-    question: 'Quel est le montant moyen d’un versement, par type ?',
-    motsCles: ['moyen', 'moyenne', 'panier', 'montant moyen', 'typique'],
+    domaine: 'Paiements',
+    question: 'Combien paie-t-on en moyenne à chaque fois ?',
+    motsCles: [
+      'moyen',
+      'moyenne',
+      'panier',
+      'montant moyen',
+      'typique',
+      'versement',
+      'type',
+    ],
     droits: D.paiements,
     periode: true,
-    ecran: ECRAN,
+    ecran: '/paiements?vue=journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'annee');
       const lignes = valides(await versements(contexte, bornes));
@@ -472,9 +519,9 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
       );
       const total = somme(lignes.map((ligne) => ligne.montant));
       return {
-        texte: `${quand}, un versement vaut en moyenne ${montant(lignes.length ? total / lignes.length : 0)} (${pluriel(lignes.length, 'versement')}).`,
+        texte: `${quand}, un paiement est en moyenne de ${montant(lignes.length ? total / lignes.length : 0)} (${pluriel(lignes.length, 'paiement')}).`,
         liste: liste(
-          ['Type', 'Montant moyen', 'Versements'],
+          ['Payé pour', 'Montant moyen', 'Paiements'],
           groupes.map(([type, montantType, nombre]) => [
             type,
             montant(montantType / nombre),
@@ -486,7 +533,7 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
   },
   {
     id: 'comparaison-mois-precedent',
-    domaine: 'Caisse et paiements',
+    domaine: 'Paiements',
     question:
       'Encaisse-t-on plus ou moins que le mois dernier à la même date ?',
     motsCles: [
@@ -498,7 +545,7 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
       'progression',
     ],
     droits: D.paiements,
-    ecran: ECRAN_RAPPORTS,
+    ecran: '/rapports?vue=activite',
     async repondre(contexte) {
       const jour = new Date(contexte.maintenant.getTime() + 60 * 60 * 1000);
       const annee = jour.getUTCFullYear();
@@ -517,8 +564,8 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
         versements(contexte, { gte: debutCourant, lt: contexte.maintenant }),
         versements(contexte, { gte: debutPrecedent, lt: memeJourPrecedent }),
       ]);
-      const a = somme(valides(courant).map((ligne) => ligne.montant));
-      const b = somme(valides(precedent).map((ligne) => ligne.montant));
+      const a = somme(courant.map((ligne) => ligne.montant));
+      const b = somme(precedent.map((ligne) => ligne.montant));
       const ecart = a - b;
       return {
         texte: `Depuis le début du mois : ${montant(a)}, contre ${montant(b)} à la même date le mois dernier, soit ${ecart >= 0 ? 'une hausse' : 'une baisse'} de ${montant(Math.abs(ecart))}${b > 0 ? ` (${pourcent(Math.abs(ecart), b)})` : ''}.`,
@@ -532,7 +579,7 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
   },
   {
     id: 'payeurs-distincts',
-    domaine: 'Caisse et paiements',
+    domaine: 'Paiements',
     question: 'Combien d’étudiants différents ont payé quelque chose ?',
     motsCles: [
       'étudiants différents',
@@ -542,19 +589,19 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
     ],
     droits: D.paiements,
     periode: true,
-    ecran: ECRAN,
+    ecran: '/paiements?vue=journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
       const lignes = valides(await versements(contexte, bornes));
       const payeurs = new Set(lignes.map(payeur));
       return {
-        texte: `${quand}, ${pluriel(payeurs.size, 'personne différente a', 'personnes différentes ont')} payé, en ${pluriel(lignes.length, 'versement')}.`,
+        texte: `${quand}, ${pluriel(payeurs.size, 'personne différente a', 'personnes différentes ont')} payé, en ${pluriel(lignes.length, 'paiement')}.`,
       };
     },
   },
   {
     id: 'versements-repetes',
-    domaine: 'Caisse et paiements',
+    domaine: 'Paiements',
     question: 'Quels étudiants ont payé plusieurs fois sur la période ?',
     motsCles: [
       'plusieurs fois',
@@ -565,7 +612,7 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
     ],
     droits: D.paiements,
     periode: true,
-    ecran: ECRAN,
+    ecran: '/paiements?vue=journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
       const groupes = totauxPar(
@@ -576,7 +623,7 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
       return {
         texte: `${quand}, ${pluriel(groupes.length, 'personne a', 'personnes ont')} payé plusieurs fois.`,
         liste: liste(
-          ['Payé par', 'Versements', 'Total'],
+          ['Payé par', 'Paiements', 'Total'],
           groupes
             .sort((a, b) => b[2] - a[2])
             .map(([qui, total, nombre]) => [qui, nb(nombre), montant(total)]),
@@ -586,36 +633,32 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
   },
   {
     id: 'saisies-hors-ligne',
-    domaine: 'Caisse et paiements',
-    question:
-      'Quels paiements ont été saisis hors connexion puis envoyés plus tard ?',
+    domaine: 'Paiements',
+    question: 'Quels paiements ont été notés sans internet, puis envoyés ?',
     motsCles: [
       'hors ligne',
       'hors connexion',
       'sans internet',
       'synchronisé',
       'en retard',
+      'saisis',
+      'tard',
     ],
     droits: D.paiements,
     periode: true,
-    ecran: ECRAN,
+    ecran: '/paiements?vue=journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
       const lignes = (await versements(contexte, bornes)).filter(
         (ligne) =>
+          ligne.typePaiement !== 'ANNULATION' &&
           ligne.enregistreLe.getTime() - ligne.datePaiement.getTime() >
-          60 * 60 * 1000,
+            60 * 60 * 1000,
       );
       return {
-        texte: `${quand}, ${pluriel(lignes.length, 'versement est arrivé', 'versements sont arrivés')} au serveur plus d'une heure après leur saisie.`,
+        texte: `${quand}, ${pluriel(lignes.length, 'paiement noté sans internet a été envoyé', 'paiements notés sans internet ont été envoyés')} plus d'une heure après.`,
         liste: liste(
-          [
-            'Saisi le',
-            'Reçu par le serveur',
-            'Payé par',
-            'Montant',
-            'Caissier',
-          ],
+          ['Noté le', 'Envoyé le', 'Payé par', 'Montant', 'Encaissé par'],
           lignes.map((ligne) => [
             dateHeure(ligne.datePaiement),
             dateHeure(ligne.enregistreLe),
@@ -629,7 +672,7 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
   },
   {
     id: 'remises-par-caissier',
-    domaine: 'Caisse et paiements',
+    domaine: 'Paiements',
     question: 'Combien chaque caissier doit-il encore remettre ?',
     motsCles: [
       'remettre',
@@ -640,10 +683,7 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
       'à verser',
     ],
     droits: D.remises,
-    ecran: {
-      libelle: 'Validation des remises',
-      chemin: '/paiements/validation',
-    },
+    ecran: '/paiements?vue=caisse',
     async repondre({ prisma }) {
       const lignes = await prisma.paiement.findMany({
         where: {
@@ -659,9 +699,9 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
         (ligne) => ligne.montant,
       );
       return {
-        texte: `${montant(somme(lignes.map((ligne) => ligne.montant)))} attendent d'être remis, chez ${pluriel(groupes.length, 'caissier')}.`,
+        texte: `${montant(somme(lignes.map((ligne) => ligne.montant)))} restent à remettre aux finances, par ${pluriel(groupes.length, 'personne')}.`,
         liste: liste(
-          ['Caissier', 'À remettre', 'Versements', 'Plus ancien'],
+          ['Encaissé par', 'À remettre', 'Paiements', 'Depuis le'],
           groupes.map(([caissier, total, nombre]) => [
             caissier,
             montant(total),
@@ -687,20 +727,19 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
   },
   {
     id: 'remises-validees-periode',
-    domaine: 'Caisse et paiements',
-    question: 'Combien de remises d’argent ont été validées, et par qui ?',
+    domaine: 'Paiements',
+    question: "Qui a confirmé l'argent remis par la caisse ?",
     motsCles: [
       'remise validée',
       'validation',
       'chargée des finances',
       'reçu l’argent',
+      'remises',
+      'validées',
     ],
     droits: D.remises,
     periode: true,
-    ecran: {
-      libelle: 'Validation des remises',
-      chemin: '/paiements/validation',
-    },
+    ecran: '/paiements/validation',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
       const lignes = await contexte.prisma.paiement.findMany({
@@ -716,9 +755,9 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
         (ligne) => ligne.montant,
       );
       return {
-        texte: `${quand}, ${pluriel(lignes.length, 'encaissement validé', 'encaissements validés')} à la remise, pour ${montant(somme(lignes.map((ligne) => ligne.montant)))}.`,
+        texte: `${quand}, ${pluriel(lignes.length, 'paiement confirmé', 'paiements confirmés')} par les finances, pour ${montant(somme(lignes.map((ligne) => ligne.montant)))}.`,
         liste: liste(
-          ['Validé par', 'Montant', 'Encaissements'],
+          ['Confirmé par', 'Montant', 'Paiements'],
           groupes.map(([qui, total, nombre]) => [
             qui,
             montant(total),
@@ -730,13 +769,13 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
   },
   {
     id: 'recus-emis',
-    domaine: 'Caisse et paiements',
+    domaine: 'Paiements',
     question:
-      'Combien de reçus ont été émis, et quels sont les derniers numéros ?',
-    motsCles: ['reçu', 'reçus', 'numéro de reçu', 'quittance', 'RC'],
+      'Combien de reçus a-t-on faits, et quels sont les derniers numéros ?',
+    motsCles: ['reçu', 'reçus', 'numéro de reçu', 'quittance', 'RC', 'émis'],
     droits: D.paiements,
     periode: true,
-    ecran: ECRAN,
+    ecran: '/paiements?vue=journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
       const lignes = await contexte.prisma.paiement.findMany({
@@ -753,9 +792,9 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
         orderBy: { numeroRecu: 'desc' },
       });
       return {
-        texte: `${quand}, ${pluriel(lignes.length, 'reçu émis', 'reçus émis')}.`,
+        texte: `${quand}, ${pluriel(lignes.length, 'reçu fait', 'reçus faits')}.`,
         liste: liste(
-          ['Reçu', 'Date', 'Montant', 'Caissier'],
+          ['Reçu', 'Date', 'Montant', 'Encaissé par'],
           lignes
             .slice(0, 15)
             .map((ligne) => [
@@ -770,7 +809,7 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
   },
   {
     id: 'recu-retrouver',
-    domaine: 'Caisse et paiements',
+    domaine: 'Paiements',
     question: 'À quoi correspond un numéro de reçu ?',
     motsCles: [
       'numéro de reçu',
@@ -781,7 +820,7 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
     ],
     droits: D.paiements,
     parametre: { type: 'nom', libelle: 'Numéro du reçu' },
-    ecran: ECRAN,
+    ecran: '/paiements?vue=journal',
     async repondre({ prisma, parametre }): Promise<Reponse> {
       const cherche = parametre?.trim() ?? '';
       if (cherche.length < 3)
@@ -805,10 +844,10 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
       return {
         texte:
           lignes.length === 1
-            ? `Le reçu ${lignes[0].numeroRecu} : ${montant(lignes[0].montant)}, ${libelle(lignes[0].typePaiement).toLowerCase()}, le ${date(lignes[0].datePaiement)}${lignes[0].annulation ? ' — ce versement a été annulé' : ''}.`
+            ? `Le reçu ${lignes[0].numeroRecu} : ${montant(lignes[0].montant)}, ${libelle(lignes[0].typePaiement).toLowerCase()}, le ${date(lignes[0].datePaiement)}${lignes[0].annulation ? ' , paiement annulé ensuite' : ''}.`
             : `${pluriel(lignes.length, 'reçu correspond', 'reçus correspondent')}.`,
         liste: liste(
-          ['Reçu', 'Payé par', 'Montant', 'Type', 'Date', 'Caissier'],
+          ['Reçu', 'Payé par', 'Montant', 'Payé pour', 'Date', 'Encaissé par'],
           lignes.map((ligne) => [
             ligne.numeroRecu ?? '—',
             nom(ligne.inscription?.personne ?? ligne.demandeBourse?.personne),
@@ -823,7 +862,7 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
   },
   {
     id: 'paiements-etudiant-periode',
-    domaine: 'Caisse et paiements',
+    domaine: 'Paiements',
     question: 'Quand un étudiant a-t-il fait son dernier paiement ?',
     motsCles: [
       'dernier paiement',
@@ -833,7 +872,7 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
     ],
     droits: D.paiements,
     parametre: { type: 'nom', libelle: "Nom ou matricule de l'étudiant" },
-    ecran: ECRAN,
+    ecran: '/paiements?vue=journal',
     async repondre(contexte) {
       if (!contexte.parametre) return reponseSansNom;
       const personnes = await personnesTrouvees(contexte);
@@ -855,22 +894,23 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
         ? {
             texte: `${nom(personnes[0])} a payé pour la dernière fois le ${date(dernier.datePaiement)} : ${montant(dernier.montant)} (${libelle(dernier.typePaiement).toLowerCase()}).`,
           }
-        : { texte: `${nom(personnes[0])} n'a encore fait aucun versement.` };
+        : { texte: `${nom(personnes[0])} n'a encore fait aucun paiement.` };
     },
   },
   {
     id: 'inscrits-sans-aucun-paiement',
-    domaine: 'Caisse et paiements',
-    question: 'Quels inscrits de cette année n’ont encore rien payé du tout ?',
+    domaine: 'Paiements',
+    question: "Quels étudiants n'ont encore rien payé cette année ?",
     motsCles: [
       'rien payé',
       'aucun paiement',
       'jamais payé',
       'zéro',
       'pas un franc',
+      'inscrits',
     ],
     droits: D.paiements,
-    ecran: { libelle: 'Inscriptions', chemin: '/inscriptions' },
+    ecran: '/academique/etudiants',
     async repondre(contexte) {
       const annee = await anneeScolaireCourante(contexte);
       if (!annee) return { texte: 'Aucune année scolaire en cours.' };
@@ -888,10 +928,13 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
         include: {
           personne: { select: { nom: true, prenom: true, telephone: true } },
         },
-        orderBy: { personne: { nom: 'asc' } },
+        orderBy: [
+          { personne: { nom: 'asc' } },
+          { personne: { prenom: 'asc' } },
+        ],
       });
       return {
-        texte: `${pluriel(lignes.length, 'inscrit n’a', 'inscrits n’ont')} encore rien payé en ${annee}.`,
+        texte: `${pluriel(lignes.length, 'étudiant n’a', 'étudiants n’ont')} encore rien payé en ${annee}.`,
         liste: liste(
           ['Étudiant', 'Niveau', 'Filière', 'Téléphone', 'Inscrit le'],
           lignes.map((ligne) => [
@@ -907,8 +950,8 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
   },
   {
     id: 'versements-avant-ouverture',
-    domaine: 'Caisse et paiements',
-    question: 'Y a-t-il des paiements saisis en dehors des heures de travail ?',
+    domaine: 'Paiements',
+    question: 'Y a-t-il des paiements notés en dehors des heures de travail ?',
     motsCles: [
       'nuit',
       'week-end',
@@ -916,10 +959,11 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
       'heures de travail',
       'anormal',
       'contrôle',
+      'saisis',
     ],
     droits: D.remises,
     periode: true,
-    ecran: ECRAN,
+    ecran: '/paiements?vue=journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
       const { heureArrivee, heureDepart } =
@@ -930,14 +974,15 @@ export const QUESTIONS_PLUS_CAISSE: Question[] = [
       const debut = minutesDe(heureArrivee) ?? 8 * 60;
       const fin = (minutesDe(heureDepart) ?? 16 * 60) + 120;
       const lignes = (await versements(contexte, bornes)).filter((ligne) => {
+        if (ligne.typePaiement === 'ANNULATION') return false;
         const local = new Date(ligne.enregistreLe.getTime() + 60 * 60 * 1000);
         const minutes = local.getUTCHours() * 60 + local.getUTCMinutes();
         return local.getUTCDay() === 0 || minutes < debut - 60 || minutes > fin;
       });
       return {
-        texte: `${quand}, ${pluriel(lignes.length, 'versement saisi', 'versements saisis')} le dimanche ou en dehors des heures de travail (avec une marge).`,
+        texte: `${quand}, ${pluriel(lignes.length, 'paiement noté', 'paiements notés')} le dimanche ou en dehors des heures de travail.`,
         liste: liste(
-          ['Saisi le', 'Payé par', 'Montant', 'Caissier'],
+          ['Noté le', 'Payé par', 'Montant', 'Encaissé par'],
           lignes.map((ligne) => [
             dateHeure(ligne.enregistreLe),
             payeur(ligne),

@@ -2,6 +2,10 @@ export class SearchAuditDto {
   q?: string;
   utilisateurId?: string;
   ressource?: string;
+  // Un sujet du menu : « Paiements », « Cours et notes »…
+  rubrique?: string;
+  // Laisse de côté les simples connexions.
+  sansConnexions?: string;
   methode?: string;
   entiteId?: string;
   resultat?: string;

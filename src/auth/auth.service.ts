@@ -16,7 +16,9 @@ export class AuthService {
     const motDePasse = loginDto.motDePasse;
 
     if (!email || !motDePasse) {
-      throw new UnauthorizedException('Identifiants invalides');
+      throw new UnauthorizedException(
+        "L'adresse email ou le mot de passe n'est pas bon",
+      );
     }
 
     const utilisateur = await this.prisma.utilisateur.findUnique({
@@ -28,7 +30,9 @@ export class AuthService {
       !utilisateur ||
       !(await bcrypt.compare(motDePasse, utilisateur.motDePasse))
     ) {
-      throw new UnauthorizedException('Identifiants invalides');
+      throw new UnauthorizedException(
+        "L'adresse email ou le mot de passe n'est pas bon",
+      );
     }
 
     const payload = {
@@ -76,7 +80,7 @@ export class AuthService {
       },
     });
     if (!utilisateur)
-      throw new UnauthorizedException('Utilisateur introuvable');
+      throw new UnauthorizedException("Ce compte n'existe plus");
     return utilisateur;
   }
 }

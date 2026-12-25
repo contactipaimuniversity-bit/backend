@@ -4,6 +4,8 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { Acteur, peut } from '../common/acteur';
+import { nomsDeCeuxQui } from '../common/comptes';
 import { isUniqueConstraintViolation } from '../common/prisma-errors';
 import { PrismaService } from '../prisma/prisma.service';
 import { ComptabiliteService } from '../comptabilite/comptabilite.service';
@@ -14,6 +16,7 @@ import {
   ReglesFinance,
   roundMoney,
   saisie,
+  STATUTS_A_EXECUTER,
   STATUTS_ENGAGES,
   STATUTS_RESERVES,
   texteOptionnel,
@@ -21,6 +24,10 @@ import {
 } from './depenses.rules';
 
 const PARAMETRES_ID = 'finance';
+/** Les dépenses qui attendent encore un accord ou un paiement. */
+const PAS_FINIES = {
+  statut: { in: [...STATUTS_RESERVES, ...STATUTS_A_EXECUTER] },
+};
 
 // Catégories proposées à la première utilisation ; l'établissement les adapte.
 const CATEGORIES_INITIALES: Array<[string, boolean]> = [
@@ -51,6 +58,11 @@ export class FinancesService {
     return roundMoney(value).toFixed(2);
   }
 
+  // À qui s'adresser : les noms des comptes qui ont un droit.
+  nomsDeCeuxQui(garder: (compte: Acteur) => boolean): Promise<string[]> {
+    return nomsDeCeuxQui(this.prisma, garder);
+  }
+
   // ---------- Règles ----------
 
   async parametres() {
@@ -79,6 +91,20 @@ export class FinancesService {
         where: { id: PARAMETRES_ID },
       });
     }
+  }
+
+  // Les règles, avec les personnes qu'elles concernent : qui donne son accord,
+  // qui paie.
+  async parametresEtPersonnes() {
+    const [parametres, accord, deuxiemeAccord, paiement] = await Promise.all([
+      this.parametres(),
+      this.nomsDeCeuxQui((compte) => peut(compte, 'edit:expense-approval')),
+      this.nomsDeCeuxQui((compte) =>
+        peut(compte, 'edit:expense-final-approval'),
+      ),
+      this.nomsDeCeuxQui((compte) => peut(compte, 'edit:expense-payment')),
+    ]);
+    return { ...parametres, qui: { accord, deuxiemeAccord, paiement } };
   }
 
   async regles(): Promise<ReglesFinance> {
@@ -112,7 +138,7 @@ export class FinancesService {
         seuil > 9_999_999_999
       )
         throw new BadRequestException(
-          'Le seuil de double validation doit être un montant positif ou nul',
+          'Mettez un montant, 0 ou plus, à partir duquel il faut deux accords',
         );
       data.seuilDoubleValidation = this.money(seuil);
     }
@@ -160,11 +186,11 @@ export class FinancesService {
     );
     if (!compte || !compte.actif)
       throw new BadRequestException(
-        `Le compte ${numero} n'existe pas au plan comptable : ajoutez-le d'abord dans Comptabilité › Plan comptable`,
+        `Le compte ${numero} n'est pas dans la liste des comptes de l'école`,
       );
     if (compte.classe !== 6 && compte.classe !== 2)
       throw new BadRequestException(
-        `Le compte ${numero} n'est pas un compte de charge (classe 6) ni d'immobilisation (classe 2)`,
+        `Le compte ${numero} n'est pas un compte de dépense : il doit commencer par 6 ou par 2`,
       );
     return numero;
   }
@@ -196,7 +222,8 @@ export class FinancesService {
     const categorie = await this.prisma.categorieDepense.findUnique({
       where: { id },
     });
-    if (!categorie) throw new NotFoundException('Catégorie introuvable');
+    if (!categorie)
+      throw new NotFoundException("Cette catégorie n'existe plus");
     try {
       return await this.prisma.categorieDepense.update({
         where: { id },
@@ -256,7 +283,8 @@ export class FinancesService {
     const fournisseur = await this.prisma.fournisseur.findUnique({
       where: { id },
     });
-    if (!fournisseur) throw new NotFoundException('Fournisseur introuvable');
+    if (!fournisseur)
+      throw new NotFoundException("Ce fournisseur n'existe plus");
     try {
       return await this.prisma.fournisseur.update({
         where: { id },
@@ -274,10 +302,18 @@ export class FinancesService {
 
   // ---------- Exercices ----------
 
-  exercices() {
-    return this.prisma.exerciceBudgetaire.findMany({
+  async exercices() {
+    const exercices = await this.prisma.exerciceBudgetaire.findMany({
       orderBy: { dateDebut: 'desc' },
+      include: {
+        _count: { select: { depenses: { where: PAS_FINIES } } },
+      },
     });
+    // Ce qu'il reste à payer ou à annuler avant de pouvoir terminer l'année.
+    return exercices.map(({ _count, ...exercice }) => ({
+      ...exercice,
+      depensesEnCours: _count.depenses,
+    }));
   }
 
   // Exercice ouvert qui couvre la date : c'est lui qui porte la dépense.
@@ -291,17 +327,14 @@ export class FinancesService {
     });
   }
 
+  // « reprendre » : l'année s'ouvre avec les montants prévus l'année d'avant.
   async createExercice(body: {
     libelle?: unknown;
     dateDebut?: unknown;
     dateFin?: unknown;
+    reprendre?: unknown;
   }) {
-    const libelle = texteRequis(
-      body.libelle,
-      "Le libellé de l'exercice",
-      2,
-      60,
-    );
+    const libelle = texteRequis(body.libelle, "Le nom de l'année", 2, 60);
     const dateDebut = parseDate(body.dateDebut, 'La date de début');
     const dateFin = parseDate(body.dateFin, 'La date de fin');
     // L'écran envoie les bornes du jour à l'heure locale de l'établissement ;
@@ -310,22 +343,42 @@ export class FinancesService {
       dateFin.setUTCHours(23, 59, 59, 999);
     if (dateFin <= dateDebut)
       throw new BadRequestException(
-        'La date de fin doit suivre la date de début',
+        "La fin de l'année doit venir après son début",
       );
     const chevauchement = await this.prisma.exerciceBudgetaire.findFirst({
       where: { dateDebut: { lte: dateFin }, dateFin: { gte: dateDebut } },
     });
     if (chevauchement)
       throw new ConflictException(
-        `Cette période chevauche l'exercice « ${chevauchement.libelle} »`,
+        `Ces dates sont déjà prises par l'année « ${chevauchement.libelle} »`,
       );
+    const precedent =
+      body.reprendre === true
+        ? await this.prisma.exerciceBudgetaire.findFirst({
+            where: { dateFin: { lt: dateDebut } },
+            orderBy: { dateFin: 'desc' },
+            include: {
+              budgets: {
+                where: { categorie: { actif: true } },
+                select: { categorieId: true, montant: true },
+              },
+            },
+          })
+        : null;
     try {
       return await this.prisma.exerciceBudgetaire.create({
-        data: { libelle, dateDebut, dateFin },
+        data: {
+          libelle,
+          dateDebut,
+          dateFin,
+          ...(precedent?.budgets.length
+            ? { budgets: { create: precedent.budgets } }
+            : {}),
+        },
       });
     } catch (error) {
       if (isUniqueConstraintViolation(error))
-        throw new ConflictException('Un exercice porte déjà ce libellé');
+        throw new ConflictException('Une année porte déjà ce nom');
       throw error;
     }
   }
@@ -334,28 +387,16 @@ export class FinancesService {
     const exercice = await this.prisma.exerciceBudgetaire.findUnique({
       where: { id },
     });
-    if (!exercice) throw new NotFoundException('Exercice introuvable');
+    if (!exercice) throw new NotFoundException("Cette année n'existe plus");
     const cloture = body.cloture === true;
     if (cloture) {
       // On ne ferme pas un exercice qui porte encore des dépenses en cours.
       const enCours = await this.prisma.depense.count({
-        where: {
-          exerciceId: id,
-          statut: {
-            in: [
-              'SOUMISE',
-              'VALIDATION_FINALE',
-              'VALIDEE',
-              'RECEPTIONNEE',
-              'FACTUREE',
-              'PAYEE_PARTIELLEMENT',
-            ],
-          },
-        },
+        where: { exerciceId: id, ...PAS_FINIES },
       });
       if (enCours > 0)
         throw new ConflictException(
-          `${enCours} dépense(s) de cet exercice sont encore en cours : terminez-les ou annulez-les avant la clôture`,
+          `${enCours > 1 ? `${enCours} dépenses de cette année ne sont pas finies` : "Une dépense de cette année n'est pas finie"} : il faut les payer ou les annuler avant de terminer l'année`,
         );
       // Les opérations pas encore passées en comptabilité y entrent avant la fermeture.
       await this.comptabilite.synchroniser();
@@ -467,7 +508,12 @@ export class FinancesService {
   }
 
   async budget(exerciceId?: string) {
-    await this.parametres();
+    // « bloquant » : une demande qui dépasse le budget ne peut pas être envoyée.
+    // « gestionnaires » : les personnes à qui demander de changer un montant.
+    const [{ budgetBloquant: bloquant }, gestionnaires] = await Promise.all([
+      this.regles(),
+      this.nomsDeCeuxQui((compte) => peut(compte, 'edit:finance-settings')),
+    ]);
     const exercices = await this.exercices();
     const exercice =
       exercices.find((item) => item.id === exerciceId) ??
@@ -475,7 +521,14 @@ export class FinancesService {
       exercices[0] ??
       null;
     if (!exercice)
-      return { exercice: null, exercices, lignes: [], totaux: null };
+      return {
+        exercice: null,
+        exercices,
+        bloquant,
+        gestionnaires,
+        lignes: [],
+        totaux: null,
+      };
 
     const [categories, lignesBudget, recettes] = await Promise.all([
       this.prisma.categorieDepense.findMany({ orderBy: { nom: 'asc' } }),
@@ -529,6 +582,8 @@ export class FinancesService {
     return {
       exercice,
       exercices,
+      bloquant,
+      gestionnaires,
       lignes,
       totaux: {
         budget: this.money(somme('budget')),
@@ -548,7 +603,7 @@ export class FinancesService {
     categorieId?: unknown;
     montant?: unknown;
   }) {
-    const exerciceId = texteRequis(body.exerciceId, "L'exercice");
+    const exerciceId = texteRequis(body.exerciceId, "L'année");
     const categorieId = texteRequis(body.categorieId, 'La catégorie');
     const montant = Number(
       saisie(body.montant).replace(/\s/g, '').replace(',', '.'),
@@ -559,23 +614,22 @@ export class FinancesService {
       montant < 0 ||
       montant > 9_999_999_999
     )
-      throw new BadRequestException(
-        'Le budget doit être un montant positif ou nul',
-      );
+      throw new BadRequestException('Mettez un montant, 0 ou plus');
     const [exercice, categorie] = await Promise.all([
       this.prisma.exerciceBudgetaire.findUnique({ where: { id: exerciceId } }),
       this.prisma.categorieDepense.findUnique({ where: { id: categorieId } }),
     ]);
-    if (!exercice) throw new NotFoundException('Exercice introuvable');
-    if (!categorie) throw new NotFoundException('Catégorie introuvable');
+    if (!exercice) throw new NotFoundException("Cette année n'existe plus");
+    if (!categorie)
+      throw new NotFoundException("Cette catégorie n'existe plus");
     if (exercice.cloture)
       throw new ConflictException(
-        "Le budget d'un exercice clôturé ne peut plus être modifié",
+        'Cette année est terminée : son budget ne change plus',
       );
     const consommation = await this.consommation(exerciceId, categorieId);
     if (montant < consommation.total)
       throw new ConflictException(
-        `Le budget ne peut pas descendre sous les ${consommation.total.toLocaleString('fr-FR')} F déjà réservés, engagés ou payés`,
+        `Il y a déjà ${consommation.total.toLocaleString('fr-FR')} F de dépenses dans cette catégorie : mettez au moins ce montant`,
       );
     return this.prisma.ligneBudget.upsert({
       where: { exerciceId_categorieId: { exerciceId, categorieId } },

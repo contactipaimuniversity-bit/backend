@@ -5,12 +5,12 @@ export function requiredDeletionReason(value: string | undefined) {
   const reason = value?.trim();
   if (!reason || reason.length < 5) {
     throw new BadRequestException(
-      'Le motif de suppression doit contenir au moins 5 caractères',
+      'Écrivez pourquoi vous le supprimez, en quelques mots',
     );
   }
   if (reason.length > 500) {
     throw new BadRequestException(
-      'Le motif de suppression ne peut dépasser 500 caractères',
+      'La raison est trop longue : 500 lettres au plus',
     );
   }
   return reason;

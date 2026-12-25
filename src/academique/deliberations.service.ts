@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import type { Prisma } from '../../generated/prisma/client';
 import { Acteur } from '../common/acteur';
-import { personnesCorrespondantes } from '../common/recherche';
+import { parRessemblance, personnesCorrespondantes } from '../common/recherche';
 import {
   estDansLeFutur,
   parseDate,
@@ -76,6 +76,17 @@ type Tentative = {
   saisiLe: string;
 };
 
+// Ce qui empêche encore de valider des résultats, avec de quoi aller le régler.
+type Manque = {
+  quoi:
+    'MATIERES' | 'ETUDIANTS' | 'DEVOIR' | 'NOTES' | 'VALIDATION' | 'SEMESTRE';
+  texte: string;
+  coursId?: string;
+  evaluationId?: string;
+  semestre?: number;
+};
+const textes = (manques: Manque[]) => manques.map((manque) => manque.texte);
+
 // Résultats d'une classe, délibérations, bulletins et passage en année supérieure.
 @Injectable()
 export class DeliberationsService {
@@ -89,7 +100,7 @@ export class DeliberationsService {
     const semestre = Number(value);
     if (![0, 1, 2].includes(semestre))
       throw new BadRequestException(
-        'Semestre attendu : 1, 2 ou 0 pour la délibération annuelle',
+        "Période inconnue : choisissez un semestre ou l'année entière",
       );
     return semestre;
   }
@@ -176,20 +187,59 @@ export class DeliberationsService {
         .map((item) => item.inscriptionId),
     );
     const etudiants = membres.filter((item) => !ailleurs.has(item.id));
-    const problemes: string[] = [];
+    const manques: Manque[] = [];
     if (!cours.length)
-      problemes.push(
-        `Aucune matière au semestre ${semestre} dans la maquette de cette classe`,
-      );
-    if (!etudiants.length) problemes.push('Aucun étudiant dans cette classe');
+      manques.push({
+        quoi: 'MATIERES',
+        texte: `Cette classe n'a pas de matière au semestre ${semestre}`,
+      });
+    if (!etudiants.length)
+      manques.push({
+        quoi: 'ETUDIANTS',
+        texte: "Cette classe n'a pas d'étudiant",
+      });
     for (const item of cours) {
+      // Qui a déjà acquis l'unité ne repasse pas la matière.
+      const attendus = etudiants.filter(
+        (etudiant) =>
+          !acquises.get(etudiant.personneId)?.has(item.matiere.ue.code),
+      );
+      if (etudiants.length && !attendus.length) continue;
       if (!item.evaluations.length)
-        problemes.push(`${item.matiere.nom} : aucune évaluation`);
-      for (const evaluation of item.evaluations)
-        if (evaluation.statut !== 'VALIDEE')
-          problemes.push(
-            `${item.matiere.nom} : « ${evaluation.libelle} » n'est pas validée`,
-          );
+        manques.push({
+          quoi: 'DEVOIR',
+          texte: `${item.matiere.nom} : aucun devoir ni examen`,
+          coursId: item.id,
+        });
+      for (const evaluation of item.evaluations) {
+        const notes = new Set(
+          evaluation.notes
+            .filter((note) => note.absent || note.valeur !== null)
+            .map((note) => note.inscriptionId),
+        );
+        const sansNote =
+          evaluation.type === 'RATTRAPAGE'
+            ? []
+            : attendus.filter((etudiant) => !notes.has(etudiant.id));
+        const lien = { coursId: item.id, evaluationId: evaluation.id };
+        const nom = `${item.matiere.nom}, ${evaluation.libelle}`;
+        if (sansNote.length || !notes.size)
+          manques.push({
+            quoi: 'NOTES',
+            texte: !notes.size
+              ? `${nom} : aucune note`
+              : sansNote.length > 1
+                ? `${nom} : ${sansNote.length} notes manquent`
+                : `${nom} : il manque la note de ${sansNote[0].personne.prenom} ${sansNote[0].personne.nom}`,
+            ...lien,
+          });
+        else if (evaluation.statut !== 'VALIDEE')
+          manques.push({
+            quoi: 'VALIDATION',
+            texte: `${nom} : toutes les notes sont là`,
+            ...lien,
+          });
+      }
     }
     const unites = [
       ...new Map(
@@ -275,9 +325,15 @@ export class DeliberationsService {
       };
     });
     const incomplets = lignes.filter((ligne) => ligne.decision === 'INCOMPLET');
-    if (incomplets.length && cours.length)
-      problemes.push(`Notes incomplètes pour ${incomplets.length} étudiant(s)`);
-    return { problemes, lignes: classer(lignes) as Ligne[] };
+    if (incomplets.length && cours.length && !manques.length)
+      manques.push({
+        quoi: 'NOTES',
+        texte:
+          incomplets.length > 1
+            ? `Il manque des notes pour ${incomplets.length} étudiants`
+            : `Il manque des notes pour ${incomplets[0].personne.prenom} ${incomplets[0].personne.nom}`,
+      });
+    return { manques, lignes: classer(lignes) as Ligne[] };
   }
 
   private async calculAnnuel(classeId: string, dernierNiveau: boolean) {
@@ -315,9 +371,12 @@ export class DeliberationsService {
         ...ailleurs.map((item) => item.deliberation.semestre),
       ]),
     ].sort();
-    const problemes: string[] = [];
+    const manques: Manque[] = [];
     if (!actifs.length)
-      problemes.push('Aucune matière dans la maquette de cette classe');
+      manques.push({
+        quoi: 'MATIERES',
+        texte: "Cette classe n'a pas encore de matières",
+      });
     // Un semestre manque s'il n'est délibéré ni ici ni, pour un étudiant
     // arrivé en cours d'année, dans son ancienne classe.
     for (const semestre of semestresAnnee)
@@ -325,9 +384,11 @@ export class DeliberationsService {
         !deliberations.some((item) => item.semestre === semestre) &&
         etudiants.some((item) => !resultatDe(item.id, semestre))
       )
-        problemes.push(
-          `La délibération du semestre ${semestre} n'est pas clôturée`,
-        );
+        manques.push({
+          quoi: 'SEMESTRE',
+          texte: `Les résultats du semestre ${semestre} ne sont pas encore validés`,
+          semestre,
+        });
     const lignes = etudiants.map((inscription) => {
       const semestres = semestresAnnee.map((semestre) => {
         const deliberation = deliberations.find(
@@ -365,7 +426,7 @@ export class DeliberationsService {
         detail: { semestres },
       };
     });
-    return { problemes, lignes: classer(lignes) as Ligne[] };
+    return { manques, lignes: classer(lignes) as Ligne[] };
   }
 
   private synthese(lignes: Ligne[]) {
@@ -394,20 +455,48 @@ export class DeliberationsService {
 
   async tableau(anneeId?: string) {
     const { annee, classes } = await this.structure.classes(anneeId);
+    const lignes = await Promise.all(
+      classes.map(async (classe) => ({
+        id: classe.id,
+        nom: classe.nom,
+        niveau: classe.niveau,
+        filiere: classe.filiere.nom,
+        effectif: classe.effectif,
+        semestres: await this.semestresActifs(classe.id),
+        deliberations: classe.deliberations,
+      })),
+    );
+    // Combien de matières ont encore des notes à finir : l'écran sait ainsi
+    // quelles classes sont prêtes.
+    const cours = await this.prisma.cours.findMany({
+      where: {
+        classeId: { in: lignes.map((ligne) => ligne.id) },
+        matiere: { actif: true },
+      },
+      select: {
+        classeId: true,
+        matiere: { select: { ue: { select: { semestre: true } } } },
+        evaluations: { select: { statut: true } },
+      },
+    });
     return {
       annee,
       annees: await this.structure.annees(),
-      classes: await Promise.all(
-        classes.map(async (classe) => ({
-          id: classe.id,
-          nom: classe.nom,
-          niveau: classe.niveau,
-          filiere: classe.filiere.nom,
-          effectif: classe.effectif,
-          semestres: await this.semestresActifs(classe.id),
-          deliberations: classe.deliberations,
+      classes: lignes.map((ligne) => ({
+        ...ligne,
+        aFinir: ligne.semestres.map((semestre) => ({
+          semestre,
+          matieres: cours.filter(
+            (item) =>
+              item.classeId === ligne.id &&
+              item.matiere.ue.semestre === semestre &&
+              (!item.evaluations.length ||
+                item.evaluations.some(
+                  (evaluation) => evaluation.statut !== 'VALIDEE',
+                )),
+          ).length,
         })),
-      ),
+      })),
     };
   }
 
@@ -429,12 +518,21 @@ export class DeliberationsService {
         nom: classe.nom,
         niveau: classe.niveau,
         filiere: classe.filiere.nom,
+        filiereId: classe.filiereId,
         annee: classe.anneeAcademique.libelle,
+        anneeId: classe.anneeAcademiqueId,
         anneeCloturee: classe.anneeAcademique.statut === 'CLOTUREE',
+        // Le diplôme ne se remet qu'à la fin du dernier niveau.
+        finDeCycle: await this.structure.finDeCycle(classe),
       },
       semestre,
+      semestres: await this.semestresActifs(classeId),
     };
     if (deliberation?.statut === 'CLOTUREE') {
+      const { avecAnnee, rattrapage } = await this.reouverture(
+        classeId,
+        semestre,
+      );
       // Résultats figés : ils ne bougent plus, même si la maquette change.
       const lignes: Ligne[] = deliberation.resultats.map((resultat) => ({
         inscriptionId: resultat.inscriptionId,
@@ -450,24 +548,34 @@ export class DeliberationsService {
       return {
         ...entete,
         statut: 'CLOTUREE',
+        // Rouvrir ce semestre rouvre aussi l'année ; un rattrapage noté depuis l'empêche.
+        anneeValidee: avecAnnee,
+        rattrapageNote: rattrapage,
         deliberation: { ...deliberation, resultats: undefined },
         problemes: [],
+        manques: [],
         resultats: lignes,
         synthese: this.synthese(lignes),
       };
     }
-    const { problemes, lignes } =
+    const [{ manques, lignes }, dernierJury] = await Promise.all([
       semestre === 0
-        ? await this.calculAnnuel(
-            classeId,
-            await this.structure.finDeCycle(classe),
-          )
-        : await this.calculSemestre(classeId, semestre);
+        ? this.calculAnnuel(classeId, entete.classe.finDeCycle)
+        : this.calculSemestre(classeId, semestre),
+      // Le même jury suit souvent plusieurs classes : on le propose d'avance.
+      this.prisma.deliberation.findFirst({
+        where: { statut: 'CLOTUREE', president: { not: null } },
+        orderBy: { dateCloture: 'desc' },
+        select: { president: true, membres: true },
+      }),
+    ]);
     return {
       ...entete,
       statut: 'OUVERTE',
       deliberation: null,
-      problemes,
+      dernierJury,
+      problemes: textes(manques),
+      manques,
       resultats: lignes,
       synthese: this.synthese(lignes),
     };
@@ -487,14 +595,14 @@ export class DeliberationsService {
       where: { classeId_semestre: { classeId, semestre } },
     });
     if (existante?.statut === 'CLOTUREE')
-      throw new ConflictException('Cette délibération est déjà clôturée');
+      throw new ConflictException('Ces résultats sont déjà validés');
     const president = texteRequis(
       body.president,
       'Le président du jury',
       3,
       160,
     );
-    const { problemes, lignes } =
+    const { manques, lignes } =
       semestre === 0
         ? await this.calculAnnuel(
             classeId,
@@ -503,13 +611,13 @@ export class DeliberationsService {
         : await this.calculSemestre(classeId, semestre);
     // À la délibération annuelle, chaque unité devient acquise ou à rattraper.
     const credits =
-      semestre === 0 && !problemes.length
+      semestre === 0 && !manques.length
         ? await this.creditsAnnuels(classe, lignes)
         : [];
     // On ne délibère que sur des résultats complets et des notes verrouillées.
-    if (problemes.length)
+    if (manques.length)
       throw new ConflictException(
-        `Délibération impossible : ${problemes.slice(0, 6).join(' · ')}${problemes.length > 6 ? ` · et ${problemes.length - 6} autre(s)` : ''}`,
+        `Il manque encore : ${textes(manques).slice(0, 6).join(' ; ')}${manques.length > 6 ? ` ; et ${manques.length - 6} autres choses` : ''}.`,
       );
     const meta = {
       statut: 'CLOTUREE',
@@ -656,48 +764,62 @@ export class DeliberationsService {
     return credits;
   }
 
+  /** Ce qui se rouvre avec ces résultats (l'année s'appuie sur ses semestres) et ce qui l'empêche. */
+  private async reouverture(classeId: string, semestre: number) {
+    const cibles = await this.prisma.deliberation.findMany({
+      where: {
+        classeId,
+        statut: 'CLOTUREE',
+        semestre: { in: [semestre, 0] },
+      },
+      select: { id: true, semestre: true },
+    });
+    const ids = cibles.map((item) => item.id);
+    const credits = await this.prisma.creditUE.findMany({
+      where: { deliberationId: { in: ids } },
+      select: { mode: true, tentatives: true },
+    });
+    return {
+      ids,
+      valides: cibles.some((item) => item.semestre === semestre),
+      avecAnnee: semestre !== 0 && cibles.some((item) => item.semestre === 0),
+      rattrapage: credits.some(
+        (credit) =>
+          credit.mode === 'RATTRAPAGE' ||
+          (credit.tentatives as unknown[]).length > 0,
+      ),
+    };
+  }
+
   async rouvrir(classeId: string, rawSemestre: string | number, body: Body) {
     const semestre = this.verifierSemestre(rawSemestre);
     await this.structure.classeOuverte(classeId);
     // Le motif est conservé dans le journal d'audit.
-    texteRequis(body.motif, 'Le motif de la réouverture', 10, 500);
-    const deliberations = await this.prisma.deliberation.findMany({
-      where: { classeId },
-    });
-    const cible = deliberations.find((item) => item.semestre === semestre);
-    if (cible?.statut !== 'CLOTUREE')
-      throw new ConflictException("Cette délibération n'est pas clôturée");
-    if (
-      semestre !== 0 &&
-      deliberations.some(
-        (item) => item.semestre === 0 && item.statut === 'CLOTUREE',
-      )
-    )
+    texteRequis(body.motif, 'La raison', 10, 500);
+    const { ids, valides, avecAnnee, rattrapage } = await this.reouverture(
+      classeId,
+      semestre,
+    );
+    if (!valides)
+      throw new ConflictException('Ces résultats ne sont pas encore validés');
+    if (avecAnnee && body.avecAnnee !== true)
       throw new ConflictException(
-        "La délibération annuelle s'appuie sur ce semestre : rouvrez-la d'abord",
+        "Les résultats de l'année sont déjà validés avec ce semestre : il faut les rouvrir aussi",
       );
     // Un rattrapage déjà passé s'appuie sur cette délibération : on ne l'efface pas.
-    const credits = await this.prisma.creditUE.findMany({
-      where: { deliberationId: cible.id },
-      select: { mode: true, tentatives: true },
-    });
-    if (
-      credits.some(
-        (credit) =>
-          credit.mode === 'RATTRAPAGE' ||
-          (credit.tentatives as unknown[]).length > 0,
-      )
-    )
+    if (rattrapage)
       throw new ConflictException(
-        "Des crédits issus de cette délibération ont déjà fait l'objet d'un rattrapage : elle ne se rouvre plus",
+        'Un étudiant a déjà passé un rattrapage après ces résultats : ils ne peuvent plus être rouverts',
       );
     await this.prisma.$transaction([
-      this.prisma.creditUE.deleteMany({ where: { deliberationId: cible.id } }),
-      this.prisma.resultatDeliberation.deleteMany({
-        where: { deliberationId: cible.id },
+      this.prisma.creditUE.deleteMany({
+        where: { deliberationId: { in: ids } },
       }),
-      this.prisma.deliberation.update({
-        where: { id: cible.id },
+      this.prisma.resultatDeliberation.deleteMany({
+        where: { deliberationId: { in: ids } },
+      }),
+      this.prisma.deliberation.updateMany({
+        where: { id: { in: ids } },
         data: {
           statut: 'OUVERTE',
           clotureParId: null,
@@ -766,7 +888,7 @@ export class DeliberationsService {
       },
     });
     if (!inscription?.classe)
-      throw new NotFoundException("Cet étudiant n'est affecté à aucune classe");
+      throw new NotFoundException("Cet étudiant n'est dans aucune classe");
     // Sa classe actuelle, ou celle qu'il a quittée en cours d'année et où ce
     // semestre a été délibéré (fin d'un tronc commun).
     const ici = await this.prisma.deliberation.findUnique({
@@ -797,14 +919,14 @@ export class DeliberationsService {
       ici;
     if (deliberation?.statut !== 'CLOTUREE')
       throw new ConflictException(
-        "Le bulletin n'est disponible qu'après clôture de la délibération",
+        "Le bulletin s'imprime une fois les résultats validés",
       );
     const resultat = deliberation.resultats.find(
       (item) => item.inscriptionId === inscriptionId,
     );
     if (!resultat)
       throw new NotFoundException(
-        'Cet étudiant ne figure pas dans cette délibération',
+        "Cet étudiant n'a pas de résultat pour cette période",
       );
     const retenue = await this.retenue(inscriptionId);
     if (retenue) throw new ForbiddenException(retenue);
@@ -876,9 +998,7 @@ export class DeliberationsService {
       include: { resultats: true, credits: true },
     });
     if (deliberation?.statut !== 'CLOTUREE')
-      throw new ConflictException(
-        'Le passage se prépare après clôture de la délibération annuelle',
-      );
+      throw new ConflictException("Validez d'abord les résultats de l'année");
     const debut = Number(classe.anneeAcademique.libelle.slice(0, 4));
     const suivante = `${debut + 1}-${debut + 2}`;
     const annee = await this.prisma.anneeAcademique.findUnique({
@@ -951,7 +1071,7 @@ export class DeliberationsService {
     const { suivante, annee } = await this.contextePassage(classeId);
     if (!annee || annee.statut === 'CLOTUREE')
       throw new ConflictException(
-        `Ouvrez d'abord l'année académique ${suivante} dans la structure académique`,
+        `L'année ${suivante} n'existe pas encore : ajoutez-la dans « Réglages », « Années scolaires »`,
       );
     const choisis = new Set(
       Array.isArray(body.inscriptionIds)
@@ -961,7 +1081,7 @@ export class DeliberationsService {
         : [],
     );
     if (!choisis.size)
-      throw new BadRequestException('Sélectionnez au moins un étudiant');
+      throw new BadRequestException('Choisissez au moins un étudiant');
     const { etudiants } = await this.passage(classeId);
     let creees = 0;
     const ignorees: Array<{ nom: string; raison: string }> = [];
@@ -973,7 +1093,10 @@ export class DeliberationsService {
         continue;
       }
       if (!etudiant.niveauSuivant) {
-        ignorees.push({ nom, raison: 'fin de cycle ou non délibéré' });
+        ignorees.push({
+          nom,
+          raison: 'études terminées, ou résultats pas encore validés',
+        });
         continue;
       }
       // Passe par le circuit normal d'inscription : pièces et frais du niveau sont créés.
@@ -1046,13 +1169,14 @@ export class DeliberationsService {
   // dès que sa moyenne atteint le seuil de validation.
   async rattraper(id: string, body: Body, acteur: Acteur) {
     const credit = await this.prisma.creditUE.findUnique({ where: { id } });
-    if (!credit) throw new NotFoundException('Unité à rattraper introuvable');
+    if (!credit)
+      throw new NotFoundException("Cette unité à rattraper n'existe plus");
     if (credit.statut !== 'DETTE')
-      throw new ConflictException('Cette unité est déjà acquise');
+      throw new ConflictException('Cette unité est déjà rattrapée');
     const date = parseDate(body.date, "La date de l'épreuve");
     if (estDansLeFutur(date))
       throw new BadRequestException(
-        "La date de l'épreuve ne peut pas être dans le futur",
+        "La date du rattrapage n'est pas encore passée",
       );
     const regles = await this.structure.regles();
     const saisies = Array.isArray(body.notes) ? (body.notes as Body[]) : [];
@@ -1070,9 +1194,7 @@ export class DeliberationsService {
       return { ...matiere, moyenne: Math.max(note, matiere.moyenne ?? 0) };
     });
     if (!notes.length)
-      throw new BadRequestException(
-        "Saisissez la note d'au moins une matière repassée",
-      );
+      throw new BadRequestException('Mettez au moins une note');
     const bilan = resultatUE(matieres, regles);
     const tentative: Tentative = {
       date: date.toISOString(),
@@ -1109,7 +1231,7 @@ export class DeliberationsService {
       },
     });
     if (!inscription?.classe)
-      throw new NotFoundException("Cet étudiant n'est affecté à aucune classe");
+      throw new NotFoundException("Cet étudiant n'est dans aucune classe");
     const classe = inscription.classe;
     const deliberations = await this.prisma.deliberation.findMany({
       where: { classeId: classe.id, statut: 'CLOTUREE' },
@@ -1122,7 +1244,7 @@ export class DeliberationsService {
     );
     if (!annuelle || !annuel)
       throw new ConflictException(
-        "Le relevé annuel n'est disponible qu'après clôture de la délibération annuelle",
+        "Le relevé s'imprime une fois les résultats de l'année validés",
       );
     const retenue = await this.retenue(inscriptionId);
     if (retenue) throw new ForbiddenException(retenue);
@@ -1256,8 +1378,9 @@ export class DeliberationsService {
   // Étudiants (personnes affectées à une classe) par nom, prénom ou matricule.
   async rechercherEtudiants(q?: string) {
     if (!(q ?? '').trim()) return [];
-    // Recherche souple : ordre des mots, accents et fautes de frappe tolérés.
-    const trouves = await personnesCorrespondantes(this.prisma, q ?? '');
+    const trouves = await personnesCorrespondantes(this.prisma, q ?? '', {
+      voisins: true,
+    });
     const personnes = await this.prisma.personne.findMany({
       where: {
         OR: [
@@ -1280,10 +1403,10 @@ export class DeliberationsService {
           take: 1,
         },
       },
-      orderBy: [{ nom: 'asc' }, { prenom: 'asc' }],
-      take: 8,
     });
-    return personnes.map(({ inscriptions, ...personne }) => {
+    // Le nom le plus ressemblant d'abord.
+    const rangees = parRessemblance(personnes, trouves, ({ id }) => id);
+    return rangees.slice(0, 8).map(({ inscriptions, ...personne }) => {
       const classe = inscriptions[0]?.classe;
       return {
         ...personne,

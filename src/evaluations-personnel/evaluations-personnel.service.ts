@@ -21,6 +21,7 @@ import {
   grilleDe,
   lireNotes,
   lireRubriques,
+  metierProche,
   moyenne,
   Notes,
   questionsDe,
@@ -38,6 +39,11 @@ const json = (value: unknown) => value as Prisma.InputJsonValue;
 const nomComplet = (personne: { nom: string; prenom: string }) =>
   `${personne.prenom} ${personne.nom}`;
 
+const modeleDe = (cle: unknown): Modele => {
+  const modele = MODELES.find((item) => item.cle === cle);
+  if (!modele) throw new BadRequestException('Ce métier est inconnu');
+  return modele;
+};
 const depuisModele = (bruts: Modele['poste']): Rubrique[] =>
   bruts.map(([titre, lignes]) => ({
     id: randomUUID(),
@@ -47,6 +53,27 @@ const depuisModele = (bruts: Modele['poste']): Rubrique[] =>
       return { id: randomUUID(), texte, detail: detail ?? null };
     }),
   }));
+
+type Fiche = { poste: unknown; objectifs: unknown; competences: unknown };
+// Un modèle ne remplit que ce qui est vide, sauf si l'on change de métier.
+const contenuDuModele = (
+  modele: Modele,
+  existante: Fiche | null | undefined,
+  remplacer = false,
+) =>
+  Object.fromEntries(
+    FICHES.map((cle) => {
+      const deja = (existante?.[cle] as Rubrique[] | undefined) ?? [];
+      return [
+        cle,
+        json(!remplacer && deja.length ? deja : depuisModele(modele[cle])),
+      ];
+    }),
+  ) as Record<(typeof FICHES)[number], Prisma.InputJsonValue>;
+const aDesQuestions = (fiche: Fiche | null | undefined) =>
+  Boolean(fiche && questionsDe(grilleDe(fiche)).length);
+const reste = (nombre: number) =>
+  `Il reste ${nombre} ${nombre > 1 ? 'questions' : 'question'} sans note`;
 
 // Date saisie sans heure : le jour choisi, à minuit UTC.
 const jour = (value: unknown, libelle: string) =>
@@ -68,7 +95,7 @@ export class EvaluationsPersonnelService {
 
   // ---------- Le personnel, ses fiches et les campagnes ----------
 
-  async tableau() {
+  async tableau(acteur: Acteur) {
     const [employes, fiches, campagnes] = await Promise.all([
       this.prisma.employe.findMany({
         where: { statut: 'ACTIF', categorie: { in: CATEGORIES } },
@@ -76,6 +103,7 @@ export class EvaluationsPersonnelService {
           id: true,
           nom: true,
           prenom: true,
+          categorie: true,
           fonction: true,
           utilisateurId: true,
         },
@@ -98,8 +126,15 @@ export class EvaluationsPersonnelService {
         return {
           employeId: employe.id,
           titulaire: nomComplet(employe),
+          // Dans les listes, le nom d'abord : comme la liste des employés.
+          nomListe: `${employe.nom} ${employe.prenom}`,
+          categorie: employe.categorie,
           fonction: employe.fonction,
           compteLie: utilisateurId !== null,
+          // Nul ne se note lui-même ici : la personne connectée se reconnaît.
+          moi: utilisateurId === acteur.id,
+          // Le métier dont les questions lui sont proposées.
+          metier: metierProche(employe),
           superieur: fiche?.superieur ?? null,
           poste: fiche?.poste ?? [],
           objectifs: fiche?.objectifs ?? [],
@@ -131,28 +166,54 @@ export class EvaluationsPersonnelService {
     };
   }
 
+  // Combien de personnes attendent la note du responsable.
+  async compteur(acteur: Acteur) {
+    const employes = await this.prisma.employe.findMany({
+      where: {
+        statut: 'ACTIF',
+        categorie: { in: CATEGORIES },
+        OR: [{ utilisateurId: null }, { utilisateurId: { not: acteur.id } }],
+      },
+      select: { id: true },
+    });
+    const evaluations = await this.prisma.evaluationPersonnel.findMany({
+      where: {
+        responsableLe: null,
+        campagne: { statut: 'OUVERTE' },
+        fiche: { employeId: { in: employes.map((employe) => employe.id) } },
+      },
+      select: { employeLe: true, campagne: true },
+    });
+    return {
+      aNoter: evaluations.filter(
+        (item) => item.employeLe || etatCampagne(item.campagne) === 'TERMINEE',
+      ).length,
+    };
+  }
+
   // La fiche appartient à une personne déjà enregistrée dans le personnel.
   async enregistrerFiche(employeId: string, body: Body, acteur: Acteur) {
     const employe = await this.prisma.employe.findUnique({
       where: { id: employeId },
       select: { nom: true, prenom: true, fonction: true },
     });
-    if (!employe) throw new NotFoundException('Employé introuvable');
+    if (!employe)
+      throw new NotFoundException(
+        "Cette personne n'est plus dans la liste du personnel",
+      );
     const contenu: Record<string, Prisma.InputJsonValue> = {};
     for (const cle of FICHES)
       if (body[cle] !== undefined)
         contenu[cle] = json(lireRubriques(body[cle]));
-    if (body.modele !== undefined) {
-      const modele = MODELES.find((item) => item.cle === body.modele);
-      if (!modele) throw new BadRequestException('Modèle inconnu');
-      const existante = await this.prisma.fichePersonnel.findUnique({
-        where: { employeId },
-      });
-      // Un modèle ne remplit que ce qui est vide.
-      for (const cle of FICHES)
-        if (!(existante?.[cle] as Rubrique[] | undefined)?.length)
-          contenu[cle] = json(depuisModele(modele[cle]));
-    }
+    if (body.modele !== undefined)
+      Object.assign(
+        contenu,
+        contenuDuModele(
+          modeleDe(body.modele),
+          await this.prisma.fichePersonnel.findUnique({ where: { employeId } }),
+          body.remplacer === true,
+        ),
+      );
     const commun = {
       ...contenu,
       titulaire: nomComplet(employe),
@@ -170,7 +231,7 @@ export class EvaluationsPersonnelService {
       });
       await this.repercuter(transaction, fiche);
     });
-    return this.tableau();
+    return this.tableau(acteur);
   }
 
   // Une campagne à venir ou en cours suit la fiche : on n'ajoute une question
@@ -234,12 +295,26 @@ export class EvaluationsPersonnelService {
     const dateDebut = jour(body.dateDebut, 'La date de début');
     const dateFin = jour(body.dateFin, 'La date de fin');
     if (dateFin < dateDebut)
-      throw new BadRequestException('La date de fin doit suivre le début');
+      throw new BadRequestException(
+        'La date de fin doit être après la date de début',
+      );
     return { dateDebut, dateFin };
+  }
+
+  // Les questions choisies pour ceux qui n'en ont pas : { idEmploye: métier }.
+  private metiers(value: unknown) {
+    const choisis = value && typeof value === 'object' ? value : {};
+    return new Map(
+      Object.entries(choisis).map(([employeId, cle]) => [
+        employeId,
+        modeleDe(cle),
+      ]),
+    );
   }
 
   async ouvrir(body: Body, acteur: Acteur) {
     const { dateDebut, dateFin } = this.dates(body);
+    const metiers = this.metiers(body.modeles);
     const periode = choix(body.periode, PERIODES, 'La période');
     const annee = parseEntier(
       body.annee ?? dateDebut.getUTCFullYear(),
@@ -265,59 +340,90 @@ export class EvaluationsPersonnelService {
         const fiches = await transaction.fichePersonnel.findMany({
           where: { employeId: { in: actifs.map((employe) => employe.id) } },
         });
-        let nombre = 0;
-        for (const fiche of fiches) {
-          const grille = grilleDe(fiche);
-          const employe = actifs.find((item) => item.id === fiche.employeId);
+        const nouvelles: Prisma.FichePersonnelCreateManyInput[] = [];
+        const evaluations: Prisma.EvaluationPersonnelCreateManyInput[] = [];
+        for (const employe of actifs) {
+          const existante = fiches.find(
+            (item) => item.employeId === employe.id,
+          );
+          const metier = metiers.get(employe.id);
+          const commun = {
+            titulaire: nomComplet(employe),
+            fonction: employe.fonction,
+          };
+          let ficheId = existante?.id ?? randomUUID();
+          let fiche: Fiche | undefined = existante;
+          if (metier && !aDesQuestions(existante)) {
+            const contenu = contenuDuModele(metier, existante);
+            const complete = {
+              ...commun,
+              ...contenu,
+              modifieParNom: acteur.nom,
+            };
+            if (existante)
+              ficheId = (
+                await transaction.fichePersonnel.update({
+                  where: { id: existante.id },
+                  data: complete,
+                })
+              ).id;
+            else
+              nouvelles.push({
+                id: ficheId,
+                employeId: employe.id,
+                ...complete,
+              });
+            fiche = contenu;
+          }
           // Sans question, il n'y a rien à évaluer.
-          if (!employe || !questionsDe(grille).length) continue;
-          await this.ajouter(
-            transaction,
-            campagne.id,
-            {
-              id: fiche.id,
-              titulaire: nomComplet(employe),
-              fonction: employe.fonction,
-            },
-            grille,
-          );
-          nombre += 1;
+          if (!fiche || !aDesQuestions(fiche)) continue;
+          evaluations.push({
+            campagneId: campagne.id,
+            ficheId,
+            ...commun,
+            grille: json(grilleDe(fiche)),
+          });
         }
-        if (!nombre)
+        if (!evaluations.length)
           throw new BadRequestException(
-            "Remplissez d'abord la fiche d'au moins une personne",
+            "Personne n'a encore de questions : choisissez un métier pour au moins une personne",
           );
+        await transaction.fichePersonnel.createMany({ data: nouvelles });
+        await transaction.evaluationPersonnel.createMany({ data: evaluations });
       });
     } catch (error) {
       if (isUniqueConstraintViolation(error))
         throw new ConflictException(
-          "Cette campagne existe déjà : il y en a une en milieu et une en fin d'année",
+          "Cette évaluation existe déjà : il y en a une en milieu et une en fin d'année",
         );
       throw error;
     }
-    return this.tableau();
+    return this.tableau(acteur);
   }
 
   private async campagne(id: string) {
     const campagne = await this.prisma.campagneEvaluation.findUnique({
       where: { id },
     });
-    if (!campagne) throw new NotFoundException('Campagne introuvable');
+    if (!campagne)
+      throw new NotFoundException("Cette évaluation n'existe plus");
     return campagne;
   }
 
   private exigerOuverte(campagne: { statut: string }) {
     if (campagne.statut === 'CLOTUREE')
-      throw new ForbiddenException('Cette campagne est clôturée');
+      throw new ForbiddenException(
+        'Cette évaluation est terminée : ses notes ne changent plus',
+      );
   }
 
-  async modifierDates(id: string, body: Body) {
+  async modifierDates(id: string, body: Body, acteur: Acteur) {
     this.exigerOuverte(await this.campagne(id));
     await this.prisma.campagneEvaluation.update({
       where: { id },
       data: this.dates(body),
     });
-    return this.tableau();
+    return this.tableau(acteur);
   }
 
   async cloturer(id: string, acteur: Acteur) {
@@ -330,16 +436,16 @@ export class EvaluationsPersonnelService {
         clotureParNom: acteur.nom,
       },
     });
-    return this.tableau();
+    return this.tableau(acteur);
   }
 
-  async rouvrir(id: string) {
+  async rouvrir(id: string, acteur: Acteur) {
     await this.campagne(id);
     await this.prisma.campagneEvaluation.update({
       where: { id },
       data: { statut: 'OUVERTE', clotureLe: null, clotureParNom: null },
     });
-    return this.tableau();
+    return this.tableau(acteur);
   }
 
   // ---------- Évaluations ----------
@@ -366,7 +472,8 @@ export class EvaluationsPersonnelService {
       where: { id },
       include: inclure,
     });
-    if (!evaluation) throw new NotFoundException('Évaluation introuvable');
+    if (!evaluation)
+      throw new NotFoundException("Cette évaluation n'existe plus");
     return (await this.avecCompte([evaluation]))[0];
   }
 
@@ -426,16 +533,14 @@ export class EvaluationsPersonnelService {
       etatCampagne(evaluation.campagne) !== 'TERMINEE'
     )
       throw new ForbiddenException(
-        "La personne doit d'abord envoyer son auto-évaluation",
+        "Cette personne doit d'abord envoyer ses propres notes",
       );
     const grille = evaluation.grille as unknown as Rubrique[];
     const notes = lireNotes(body.notes, grille);
     const terminer = body.terminer === true;
     const manquantes = sansNote(notes, grille);
     if (terminer && manquantes)
-      throw new BadRequestException(
-        `${manquantes} question(s) sans note du responsable`,
-      );
+      throw new BadRequestException(reste(manquantes));
     await this.prisma.evaluationPersonnel.update({
       where: { id },
       data: {
@@ -453,12 +558,12 @@ export class EvaluationsPersonnelService {
     const evaluation = await this.charger(id);
     if (evaluation.compteId)
       throw new ForbiddenException(
-        'Cette personne a un compte : elle remplit elle-même son auto-évaluation',
+        'Cette personne a un compte : elle donne elle-même ses notes',
       );
     await this.enregistrerAuto(
       evaluation,
       body,
-      `${acteur.nom} (d'après la fiche papier)`,
+      `${acteur.nom} (d'après sa feuille)`,
     );
     return this.evaluation(id, acteur);
   }
@@ -470,17 +575,18 @@ export class EvaluationsPersonnelService {
   ) {
     const etat = etatCampagne(evaluation.campagne);
     if (etat === 'A_VENIR')
-      throw new ForbiddenException("La campagne n'a pas encore commencé");
+      throw new ForbiddenException("Cette évaluation n'a pas encore commencé");
     if (etat !== 'EN_COURS')
-      throw new ForbiddenException('La campagne est terminée');
+      throw new ForbiddenException(
+        'La date est passée : on ne peut plus se donner de notes',
+      );
     if (evaluation.employeLe)
-      throw new ForbiddenException("L'auto-évaluation est déjà envoyée");
+      throw new ForbiddenException('Ces notes sont déjà envoyées');
     const grille = evaluation.grille as unknown as Rubrique[];
     const notes = lireNotes(body.notes, grille);
     const envoyer = body.terminer === true;
     const manquantes = sansNote(notes, grille);
-    if (envoyer && manquantes)
-      throw new BadRequestException(`${manquantes} question(s) sans note`);
+    if (envoyer && manquantes) throw new BadRequestException(reste(manquantes));
     await this.prisma.evaluationPersonnel.update({
       where: { id: evaluation.id },
       data: {
@@ -505,13 +611,16 @@ export class EvaluationsPersonnelService {
       (await this.prisma.fichePersonnel.findUnique({
         where: { employeId: employe.id },
       }));
-    if (!employe || !fiche) return { fiche: null, evaluations: [] };
+    // Sans fiche d'employé reliée au compte, l'écran dit quoi faire.
+    const relie = employe !== null;
+    if (!employe || !fiche) return { relie, fiche: null, evaluations: [] };
     const evaluations = await this.prisma.evaluationPersonnel.findMany({
       where: { ficheId: fiche.id },
       include: { campagne: true },
       orderBy: { campagne: { dateDebut: 'desc' } },
     });
     return {
+      relie,
       fiche: {
         titulaire: nomComplet(employe),
         fonction: employe.fonction,

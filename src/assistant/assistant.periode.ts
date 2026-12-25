@@ -97,6 +97,13 @@ export function lirePeriodeTexte(
     const au = jour(fin) > aujourdhui ? aujourdhui : jour(fin);
     const du = jour(new Date(Date.UTC(annee, mois, 1)));
     if (du > aujourdhui) return null;
+    // « Depuis octobre » va jusqu'à aujourd'hui.
+    if (phrase.slice(0, trouve.index).endsWith(' depuis'))
+      return {
+        du,
+        au: aujourdhui,
+        libelle: `depuis ${NOMS[mois]} ${annee}`,
+      };
     return { du, au, libelle: `en ${NOMS[mois]} ${annee}` };
   }
 
@@ -105,6 +112,14 @@ export function lirePeriodeTexte(
       du: jour(new Date(Date.UTC(a, m - 1, 1))),
       au: aujourdhui,
       libelle: 'ce mois-ci',
+    };
+  // « En 2026 » ; « 2026-2027 » est une année scolaire, pas une année civile.
+  const an = Number(/ (?:en|annee) (20\d\d) (?!20\d\d )/.exec(phrase)?.[1]);
+  if (an && an <= a)
+    return {
+      du: `${an}-01-01`,
+      au: an === a ? aujourdhui : `${an}-12-31`,
+      libelle: `en ${an}`,
     };
   return null;
 }

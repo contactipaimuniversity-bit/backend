@@ -232,15 +232,15 @@ describe('regimeDe', () => {
       bourseRetiree: false,
       personnalise: false,
     };
-    expect(regimeDe(base)).toBe('Inscription directe · tarif normal');
+    expect(regimeDe(base)).toBe('Prix ordinaire');
     expect(regimeDe({ ...base, bourse: { nom: 'Bourse excellence' } })).toBe(
       'Bourse excellence',
     );
     expect(regimeDe({ ...base, bourseRetiree: true })).toBe(
-      'Tarif normal (bourse retirée)',
+      'Prix ordinaire (bourse perdue)',
     );
     expect(regimeDe({ ...base, reductionIndividuelle: 20 })).toContain(
-      'réduction individuelle de 20 %',
+      'réduction de 20 %',
     );
   });
 });

@@ -22,7 +22,7 @@ export type EtudiantConnecte = { compteId: string; personneId: string };
 export type RequeteEtudiant = Request & { etudiant: EtudiantConnecte };
 
 export const SESSION_EXPIREE =
-  'Votre session a expiré. Reconnectez-vous à votre espace étudiant.';
+  'Entre de nouveau ton matricule et ton mot de passe.';
 
 @Injectable()
 export class EtudiantGuard implements CanActivate {

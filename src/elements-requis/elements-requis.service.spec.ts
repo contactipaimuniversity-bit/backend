@@ -68,7 +68,7 @@ describe('ElementsRequisService.remove', () => {
     const { transaction, service } = setup();
 
     await expect(service.remove('element-id', 'non', 'user')).rejects.toThrow(
-      'motif',
+      'Écrivez pourquoi',
     );
     expect(transaction.elementRequis.delete).not.toHaveBeenCalled();
   });

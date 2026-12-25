@@ -6,6 +6,7 @@ import {
 import { peut, type Acteur } from '../common/acteur';
 import { FinancesService } from '../depenses/finances.service';
 import { lireSituationsScolarite } from '../frais-scolarite/frais-scolarite.situation';
+import { ressemblance } from '../common/recherche';
 import { PrismaService } from '../prisma/prisma.service';
 import { SuiviFinancesService } from '../rapports/suivi-finances.service';
 import { bornesLocales, jourLocal } from '../rapports/suivi-finances.rules';
@@ -23,21 +24,31 @@ import {
   memeLibelle,
 } from './assistant.recherche';
 import {
+  aUnMotInconnu,
+  etudesCitees,
+  moisCite,
   normaliser,
   peutPoser,
+  questionDirecte,
   questionsVisibles,
   rechercher,
   reformulationFidele,
+  relire,
+  seDetache,
+  type Lecture,
+  type Trouvaille,
 } from './assistant.rules';
 import {
   DESCRIPTIONS_DOMAINES,
   DOMAINES,
   type Contexte,
+  type Etudes,
   type Question,
   type Reponse,
 } from './assistant.types';
 import { CATALOGUE } from './catalogue';
 import { lirePeriodeTexte } from './assistant.periode';
+import { ECRANS } from './ecrans';
 import { RechercheVecteurs } from './assistant.vecteurs';
 
 // Similarité (cosinus) mesurée sur des demandes réelles et hors sujet : les
@@ -53,11 +64,68 @@ const fiche = (question: Question) => ({
   domaine: question.domaine,
   question: question.question,
   parametre: question.parametre ?? null,
-  ecran: question.ecran ?? null,
+  ecran: question.ecran
+    ? { libelle: ECRANS[question.ecran], chemin: question.ecran }
+    : null,
 });
 
-const REFUS =
-  'Cette question ne fait pas partie des fonctionnalités attribuées à votre poste. Adressez-vous à la personne qui en a la charge ou à un administrateur.';
+// Une liste vide n'apprend rien : on le dit avec des mots.
+// « 0 étudiant n'a pas de carte » devient « Personne pour l'instant ».
+const siVide = (question: string, reponse: Reponse): Reponse => {
+  if (reponse.liste?.lignes.length) return reponse;
+  const sansListe = { ...reponse, liste: undefined };
+  const { texte } = reponse;
+  if (!/(^|\s)0 /.test(texte)) return sansListe;
+  const debut = /^0 /.test(texte) ? '' : /^([^,:]*[,:] )0 /.exec(texte)?.[1];
+  // Une réponse qui compte aussi autre chose garde ses nombres.
+  const queDesZeros =
+    debut !== undefined &&
+    (texte.slice(debut.length).match(/\d+/g) ?? []).every(
+      (nombre) => Number(nombre) === 0,
+    );
+  if (!queDesZeros && (!reponse.liste || /^combien/i.test(question)))
+    return sansListe;
+  const qui = /^(qui|à qui)\b/i.test(question);
+  if (debut)
+    return {
+      ...sansListe,
+      texte: `${debut}${qui ? 'personne' : "il n'y en a pas"}.`,
+    };
+  return {
+    ...sansListe,
+    texte: `${qui ? 'Personne' : "Il n'y en a pas"} pour l'instant.`,
+  };
+};
+
+const enPhrase = (reponse: Reponse): Reponse => ({
+  ...reponse,
+  texte: reponse.texte.charAt(0).toUpperCase() + reponse.texte.slice(1),
+});
+
+// On dit toujours de qui l'on parle : « En L1, 12 étudiants… », ou que la
+// réponse vaut pour toute l'école quand elle ne sait pas se limiter.
+function pourQui(
+  { etudes: limitee, parametre, question }: Question,
+  etudes: Etudes | null,
+  reponse: Reponse,
+): Reponse {
+  if (!etudes) return reponse;
+  const { texte } = reponse;
+  if (limitee)
+    return {
+      ...reponse,
+      texte: `En ${etudes.libelle}, ${texte.charAt(0).toLowerCase()}${texte.slice(1)}`,
+    };
+  return parametre || /chaque|par (niveau|classe|filière)/.test(question)
+    ? reponse
+    : {
+        ...reponse,
+        texte: `${texte} C'est pour toute l'école, pas seulement ${etudes.libelle}.`,
+      };
+}
+
+const refus = (sujet?: string) =>
+  `Votre poste ne permet pas de voir ça${sujet ? ` (${sujet})` : ''}. Demandez à la personne qui s'en occupe.`;
 
 @Injectable()
 export class AssistantService {
@@ -69,8 +137,18 @@ export class AssistantService {
     private readonly vecteurs: RechercheVecteurs,
   ) {}
 
-  catalogue(acteur: Acteur) {
-    const visibles = questionsVisibles(acteur, CATALOGUE);
+  async catalogue(acteur: Acteur) {
+    const employe = await this.prisma.employe.findUnique({
+      where: { utilisateurId: acteur.id },
+      select: { categorie: true },
+    });
+    const visibles = questionsVisibles(acteur, CATALOGUE).filter(
+      ({ pour }) =>
+        !pour ||
+        (pour === 'employe'
+          ? Boolean(employe)
+          : employe?.categorie.startsWith('ENSEIGNANT')),
+    );
     return {
       total: CATALOGUE.length,
       modele: this.modele.disponible,
@@ -81,11 +159,8 @@ export class AssistantService {
   // La question demandée, si elle existe et que l'utilisateur peut la poser.
   private question(acteur: Acteur, id: string) {
     const question = CATALOGUE.find((item) => item.id === id);
-    if (!question)
-      throw new NotFoundException(
-        "Cette question n'existe pas dans le catalogue.",
-      );
-    if (!peutPoser(acteur, question)) throw new ForbiddenException(REFUS);
+    if (!question) throw new NotFoundException("Cette question n'existe plus.");
+    if (!peutPoser(acteur, question)) throw new ForbiddenException(refus());
     return question;
   }
 
@@ -93,6 +168,7 @@ export class AssistantService {
     acteur: Acteur,
     parametre: string | null,
     periode: Periode | null = null,
+    etudes: Etudes | null = null,
   ): Promise<Contexte> {
     const employe = await this.prisma.employe.findUnique({
       where: { utilisateurId: acteur.id },
@@ -113,6 +189,7 @@ export class AssistantService {
       periode: periode
         ? { ...bornesLocales(periode.du, periode.au), libelle: periode.libelle }
         : null,
+      etudes,
       situations: () => lireSituationsScolarite(this.prisma),
       suivi: this.suivi,
       finances: this.finances,
@@ -173,12 +250,17 @@ export class AssistantService {
     parametre?: string | null,
     periode: Periode | null = null,
     echeance = Date.now() + 10000,
+    etudes: Etudes | null = null,
   ) {
     const question = this.question(acteur, id);
     const valeur = parametre?.trim().slice(0, 80) || null;
     const retenue = question.periode ? periode : null;
-    const contexte = await this.contexte(acteur, valeur, retenue);
-    const reponse = await question.repondre(contexte);
+    const contexte = await this.contexte(acteur, valeur, retenue, etudes);
+    const reponse = pourQui(
+      question,
+      etudes,
+      enPhrase(siVide(question.question, await question.repondre(contexte))),
+    );
     return {
       question: fiche(question),
       parametre: valeur,
@@ -186,6 +268,83 @@ export class AssistantService {
       reponse,
       formulation: await this.formuler(question, reponse, echeance),
     };
+  }
+
+  // Une question touchée parmi celles que l'assistant proposait : la période, le
+  // nom ou la classe déjà écrits dans la demande sont repris.
+  async repondreDemande(acteur: Acteur, id: string, demande: string) {
+    const question = this.question(acteur, id);
+    const texte = demande.trim().slice(0, 400);
+    const type = question.parametre?.type;
+    const lecture = await this.lire(acteur, texte);
+    const parametre = !type
+      ? null
+      : type === 'nom'
+        ? lecture.nom
+        : await this.choixCite(acteur, question, null, lecture.phrase);
+    if (type && !parametre && !question.parametre?.facultatif)
+      return { question: fiche(question), besoinParametre: true };
+    return this.repondre(
+      acteur,
+      id,
+      parametre,
+      lirePeriodeTexte(lecture.phrase, jourLocal(new Date())),
+      undefined,
+      await this.etudes(lecture.phrase),
+    );
+  }
+
+  // La classe, la filière ou le mois à payer que cite la demande.
+  private async choixCite(
+    acteur: Acteur,
+    question: Question,
+    valeur: string | null,
+    phrase: string,
+  ) {
+    const trouve = trouverOption(
+      await this.options(acteur, question.id),
+      valeur,
+      phrase,
+    );
+    if (trouve || question.parametre?.type !== 'mois') return trouve;
+    const calendrier = await this.prisma.moisScolarite.findMany();
+    return moisCite(phrase, calendrier, new Date())?.id ?? null;
+  }
+
+  // « Cette année », « depuis la rentrée » : l'année scolaire, jusqu'à aujourd'hui.
+  private async anneeCitee(
+    phrase: string,
+    contexte: Contexte,
+  ): Promise<Periode | null> {
+    if (
+      !/ (?:cette annee|annee scolaire|annee en cours|(?:depuis )?la rentree) /.test(
+        ` ${normaliser(phrase)} `,
+      )
+    )
+      return null;
+    const annee = await anneeAcademiqueCourante(contexte);
+    return annee
+      ? {
+          du: jourLocal(annee.dateDebut),
+          au: jourLocal(new Date()),
+          libelle: `depuis la rentrée ${annee.libelle}`,
+        }
+      : null;
+  }
+
+  // Le niveau et la filière cités dans la demande : « en GL L1 ».
+  private async etudes(phrase: string) {
+    const [niveaux, filieres] = await Promise.all([
+      this.prisma.niveau.findMany({
+        where: { actif: true },
+        select: { code: true, libelle: true },
+      }),
+      this.prisma.filiere.findMany({
+        where: { actif: true },
+        select: { id: true, code: true, nom: true },
+      }),
+    ]);
+    return etudesCitees(phrase, niveaux, filieres);
   }
 
   // La reformulation n'est gardée que fidèle aux chiffres ; jamais pour une
@@ -248,44 +407,28 @@ export class AssistantService {
     return valeur;
   }
 
-  // Sans modèle de langage : les mots de la demande qui sont le nom ou le
-  // prénom d'une personne enregistrée (« Ngolo Elise a-t-elle payé… »).
-  private async nomDansTexte(texte: string): Promise<string | null> {
-    const mots = [
-      ...new Set(
-        normaliser(texte)
-          .split(' ')
-          .filter((mot) => mot.length >= 3),
-      ),
-    ].slice(0, 12);
-    if (!mots.length) return null;
-    const personnes = await this.prisma.personne.findMany({
-      where: {
-        OR: mots.flatMap((mot) => [
-          { nom: { equals: mot, mode: 'insensitive' as const } },
-          mot.length >= 4
-            ? { prenom: { startsWith: mot, mode: 'insensitive' as const } }
-            : { prenom: { equals: mot, mode: 'insensitive' as const } },
-        ]),
-      },
-      select: { nom: true, prenom: true },
-      take: 60,
-    });
-    // La personne qui reprend le plus de mots de la demande ; seuls ses mots servent.
-    let meilleurs: string[] = [];
-    for (const personne of personnes) {
-      const siens = [
-        ...normaliser(personne.nom).split(' '),
-        ...normaliser(personne.prenom).split(' '),
-      ];
-      const repris = mots.filter((mot) =>
-        siens.some(
-          (sien) => sien === mot || (mot.length >= 4 && sien.startsWith(mot)),
-        ),
-      );
-      if (repris.length > meilleurs.length) meilleurs = repris;
-    }
-    return meilleurs.length ? meilleurs.join(' ') : null;
+  // La demande relue : mots mal écrits corrigés, et le nom d'un étudiant ou
+  // d'un employé quand il y en a un (« Ngolo Elise a-t-elle payé… »). Les noms ne
+  // sont lus que s'ils servent : un mot inconnu, et le droit d'interroger sur
+  // quelqu'un.
+  private async lire(acteur: Acteur, texte: string): Promise<Lecture> {
+    if (
+      !aUnMotInconnu(texte, CATALOGUE) ||
+      !CATALOGUE.some(
+        (question) =>
+          question.parametre?.type === 'nom' && peutPoser(acteur, question),
+      )
+    )
+      return relire(texte, CATALOGUE, []);
+    const noms = { nom: true, prenom: true } as const;
+    const [personnes, employes] = await Promise.all([
+      this.prisma.personne.findMany({ select: noms }),
+      this.prisma.employe.findMany({ select: noms }),
+    ]);
+    return relire(texte, CATALOGUE, [
+      ...personnes,
+      ...employes.map((employe) => ({ ...employe, employe: true })),
+    ]);
   }
 
   // « Cite-les », « lesquels ? » juste après un chiffre : la question qui
@@ -321,7 +464,7 @@ export class AssistantService {
   // La question au sens le plus proche, quand le modèle de langage ne répond
   // pas. Les mots exacts départagent les questions de sens voisin ; une
   // période citée (« en novembre ») fait préférer une question qui en accepte.
-  private async parLeSens(acteur: Acteur, texte: string) {
+  private async parLeSens(acteur: Acteur, { phrase: texte, nom }: Lecture) {
     // Modèle pas encore chargé (ou désactivé) : la recherche par mots, sans rien lire.
     if (!this.vecteurs.pret) return null;
     // Une période citée oriente vers les questions qui en acceptent une
@@ -329,7 +472,6 @@ export class AssistantService {
     const periode = lirePeriodeTexte(texte, jourLocal(new Date()));
     // Un nom propre éloigne la demande de toutes les questions : il est mis de
     // côté (il servira de paramètre) et remplacé par « l'étudiant ».
-    const nom = await this.nomDansTexte(texte);
     const sansNom = nom
       ? texte
           .split(/\s+/)
@@ -407,7 +549,15 @@ export class AssistantService {
 
     let comprise = texte;
     let choix: Choix | null = null;
-    if (this.modele.disponible) {
+    // La demande la plus courante se reconnaît seule ; un nom cité mène ailleurs.
+    let relue: Lecture | null = null;
+    const lire = async () => (relue ??= await this.lire(acteur, texte));
+    let directe = questionDirecte(
+      relire(texte, CATALOGUE, []).phrase,
+      CATALOGUE,
+    );
+    if (directe && (await lire()).nom) directe = null;
+    if (this.modele.disponible && !directe) {
       const comprehension = await this.modele.comprendre(
         texte,
         DOMAINES.map((nom) => ({
@@ -435,16 +585,41 @@ export class AssistantService {
         echeance,
       });
     }
+    // Le modèle comprend seul les fautes ; sans lui, la demande est relue d'abord.
+    const lecture: Lecture = choix
+      ? { phrase: texte, nom: null, employe: false }
+      : await lire();
     // Sans modèle de langage : la recherche par le sens (embeddings locaux).
-    const sens = choix
-      ? null
-      : (this.detailDemande(acteur, texte, suite) ??
-        (await this.parLeSens(acteur, texte)));
+    const sens =
+      choix || directe
+        ? null
+        : (this.detailDemande(acteur, lecture.phrase, suite) ??
+          (await this.parLeSens(acteur, lecture)));
     const source = choix ? 'modele' : sens ? 'sens' : 'recherche';
+    // Une période citée (« en novembre ») va d'abord aux questions qui en acceptent une.
+    const periodeLue = lirePeriodeTexte(lecture.phrase, jourLocal(new Date()));
+    // Un nom cité va à celles qui demandent un nom : d'étudiant ou d'employé.
+    const duNom = ({ parametre }: Question) =>
+      parametre?.type !== 'nom' || !lecture.nom
+        ? 0
+        : (lecture.employe ? /employé/ : /étudiant/).test(parametre.libelle)
+          ? 1.5
+          : -1.5;
+    const avecPeriode = (trouvaille: Trouvaille<Question>) => ({
+      ...trouvaille,
+      score:
+        trouvaille.score +
+        duNom(trouvaille.question) +
+        (periodeLue && trouvaille.question.periode ? 1 : 0),
+    });
     const proches = rechercher(
-      comprise === texte ? texte : `${texte} ${comprise}`,
+      comprise === texte ? lecture.phrase : `${texte} ${comprise}`,
       visibles,
-    );
+      20,
+    )
+      .map(avecPeriode)
+      .sort((premier, second) => second.score - premier.score)
+      .slice(0, 6);
 
     // Des critères de recherche sur les étudiants.
     if (choix?.recherche) {
@@ -454,7 +629,7 @@ export class AssistantService {
           trouve: false,
           source,
           refus: true,
-          message: `${REFUS} (domaine : ${manque})`,
+          message: refus(manque),
           suggestions: [],
         };
       const reponse = await chercherEtudiants(
@@ -480,7 +655,10 @@ export class AssistantService {
 
     let retenue: Question | undefined;
     let refusee: Question | undefined;
-    if (choix) {
+    if (directe) {
+      if (peutPoser(acteur, directe)) retenue = directe;
+      else refusee = directe;
+    } else if (choix) {
       const choisie = CATALOGUE.find((question) => question.id === choix.id);
       if (choisie && peutPoser(acteur, choisie)) retenue = choisie;
       else refusee = choisie;
@@ -491,17 +669,19 @@ export class AssistantService {
       // Sans modèle : une question interdite qui correspond mieux que toute
       // question permise signale, elle aussi, un domaine fermé.
       const interdite = rechercher(
-        texte,
+        lecture.phrase,
         CATALOGUE.filter((question) => !peutPoser(acteur, question)),
-        1,
-      )[0];
-      if (interdite && interdite.score > (proches[0]?.score ?? 0))
-        refusee = interdite.question;
-      else if (
-        proches[0] &&
-        (proches.length === 1 || proches[0].score > proches[1].score)
+        20,
       )
-        retenue = proches[0].question;
+        .map(avecPeriode)
+        .sort((premier, second) => second.score - premier.score)[0];
+      if (
+        interdite &&
+        interdite.part >= 0.65 &&
+        interdite.score > (proches[0]?.score ?? 0)
+      )
+        refusee = interdite.question;
+      else if (seDetache(proches)) retenue = proches[0].question;
     }
     const suggestions = (sens?.proches ?? proches.map((item) => item.question))
       .map((question) => fiche(question))
@@ -514,15 +694,15 @@ export class AssistantService {
           trouve: false,
           source,
           refus: true,
-          message: `${REFUS} (domaine : ${refusee.domaine})`,
+          message: refus(refusee.domaine),
           suggestions,
         };
       return {
         trouve: false,
         source,
         message: suggestions.length
-          ? "Je n'ai pas bien compris. Vouliez-vous dire l'une de ces questions ?"
-          : "Je n'ai pas compris cette demande, ou elle sort de ce que l'assistant sait calculer. Reformulez-la autrement, ou parcourez les questions par domaine.",
+          ? "Je n'ai pas bien compris. Vouliez-vous demander :"
+          : "Je n'ai pas compris. Essayez avec d'autres mots, ou regardez toutes les questions possibles.",
         suggestions,
       };
     }
@@ -531,14 +711,13 @@ export class AssistantService {
     // classe, une filière ou un mois doit correspondre à l'un des choix permis.
     let parametre: string | null = null;
     const type = retenue.parametre?.type;
-    if (type === 'nom')
-      parametre =
-        choix?.parametre ?? sens?.nom ?? (await this.nomDansTexte(texte));
+    if (type === 'nom') parametre = choix?.parametre ?? (await lire()).nom;
     else if (type)
-      parametre = trouverOption(
-        await this.options(acteur, retenue.id),
+      parametre = await this.choixCite(
+        acteur,
+        retenue,
         choix?.parametre ?? null,
-        `${texte} ${comprise}`,
+        `${lecture.phrase} ${comprise}`,
       );
     if (type && !parametre && !retenue.parametre?.facultatif)
       return {
@@ -553,8 +732,15 @@ export class AssistantService {
       acteur,
       retenue.id,
       parametre,
-      choix?.periode ?? sens?.periode ?? null,
+      choix
+        ? (choix.periode ?? null)
+        : (sens?.periode ??
+            periodeLue ??
+            (retenue.periode
+              ? await this.anneeCitee(lecture.phrase, await contexte())
+              : null)),
       echeance,
+      await this.etudes(lecture.phrase),
     );
     return {
       trouve: true,
@@ -575,10 +761,10 @@ const BUDGET_MS = 22000;
 
 const FICHE_RECHERCHE = {
   id: 'recherche-etudiants',
-  domaine: 'Inscriptions',
+  domaine: 'Étudiants',
   question: 'Recherche d’étudiants',
   parametre: null,
-  ecran: { libelle: 'Inscriptions', chemin: '/inscriptions' },
+  ecran: { libelle: 'Tous les étudiants', chemin: '/academique/etudiants' },
 };
 
 // L'échange précédent, renvoyé par l'écran : du texte, jamais une autorisation.
@@ -603,7 +789,7 @@ function domainesProches(texte: string): string[] {
     (trouvaille) => trouvaille.question.domaine as string,
   );
   const uniques = [...new Set(domaines)].slice(0, 3);
-  return uniques.length ? uniques : ['Pilotage', 'Inscriptions'];
+  return uniques.length ? uniques : ["L'école en bref", 'Étudiants'];
 }
 
 // Le choix (classe, filière, mois) qui correspond à la valeur comprise.
@@ -623,8 +809,16 @@ function trouverOption(
     if (trouvee) return trouvee.valeur;
   }
   const phrase = normaliser(texte);
-  return (
-    options.find((option) => phrase.includes(normaliser(option.libelle)))
-      ?.valeur ?? null
+  const ecrite = options.find((option) =>
+    phrase.includes(normaliser(option.libelle)),
   );
+  if (ecrite) return ecrite.valeur;
+  // Mal écrite : le choix dont tous les mots se retrouvent à peu près.
+  const [proche, suivante] = options
+    .map((option) => ({ option, note: ressemblance(option.libelle, texte) }))
+    .filter(({ note }) => note >= 2)
+    .sort((premier, second) => second.note - premier.note);
+  return proche && proche.note > (suivante?.note ?? 0)
+    ? proche.option.valeur
+    : null;
 }
