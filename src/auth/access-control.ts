@@ -225,7 +225,9 @@ export function requiredPermissionForRequest(
     // vérifie en plus le niveau de validation et la séparation des tâches.
     if (/\/(valider|rejeter)$/.test(normalizedPath))
       return ['edit:expense-approval', 'edit:expense-final-approval'];
-    if (/\/(facture|decaissements)$/.test(normalizedPath))
+    // Une dépense déjà payée se note par la personne qui tient les finances :
+    // le service vérifie qu'elle donne aussi les accords.
+    if (/\/(facture|decaissements|deja-payee)$/.test(normalizedPath))
       return ['edit:expense-payment'];
     if (/\/reception$/.test(normalizedPath))
       return ['edit:expenses', 'edit:expense-payment'];

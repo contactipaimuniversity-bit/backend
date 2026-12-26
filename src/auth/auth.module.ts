@@ -9,7 +9,9 @@ import { JwtAuthGuard } from './guards/jwt-auth.guard';
   imports: [
     JwtModule.register({
       secret: process.env.JWT_SECRET,
-      signOptions: { expiresIn: '8h' },
+      // Une journée de travail entière sans redonner son mot de passe.
+      // Les droits, eux, sont relus à chaque demande (JwtAuthGuard).
+      signOptions: { expiresIn: '12h' },
     }),
   ],
   controllers: [AuthController],

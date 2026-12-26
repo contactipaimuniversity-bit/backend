@@ -4631,10 +4631,13 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
       journal.operations.filter((item: Body) => item.nature === nature);
     expect(sorte('Inscription').length).toBeGreaterThan(0);
     expect(sorte('Salaires').length).toBeGreaterThan(0);
+    // Le nom et « pour quoi » d'abord ; la classe se lit à part.
+    expect(sorte('Inscription')[0].classe).toMatch(/^(L|M|B)/);
+    expect(sorte('Salaires')[0].classe).toBeUndefined();
     const paiements = await prisma.paiement.findMany({
       where: { typePaiement: { notIn: ['REPORT', 'REMBOURSEMENT'] } },
     });
-    const manuelles = sorte('Écriture de la comptabilité')
+    const manuelles = sorte('Autre entrée')
       .filter((item: Body) => item.sens === 'ENTREE')
       .reduce((total: number, item: Body) => total + item.montant, 0);
     const attendu = paiements.reduce(

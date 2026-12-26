@@ -1,3 +1,4 @@
+import { PAIEMENTS_COMPTES } from '../../depenses/depenses.rules';
 import {
   anneeScolaireCourante,
   aucunResultat,
@@ -1168,7 +1169,10 @@ const pilotage: Question[] = [
             select: { montant: true },
           }),
           contexte.prisma.decaissement.findMany({
-            where: filtre ? { datePaiement: filtre } : {},
+            where: {
+              ...PAIEMENTS_COMPTES,
+              ...(filtre ? { datePaiement: filtre } : {}),
+            },
             select: { montant: true },
           }),
           contexte.prisma.prospect.count({

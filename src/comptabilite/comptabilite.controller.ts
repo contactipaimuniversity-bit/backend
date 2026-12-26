@@ -67,6 +67,11 @@ export class ComptabiliteController {
     return this.comptabilite.etats(query);
   }
 
+  @Post('entrees')
+  ajouterEntree(@Body() body: Body, @Req() request: AuthenticatedRequest) {
+    return this.comptabilite.ajouterEntree(body, acteurDe(request));
+  }
+
   @Post('ecritures')
   createEcriture(@Body() body: Body, @Req() request: AuthenticatedRequest) {
     return this.comptabilite.createEcriture(body, acteurDe(request));

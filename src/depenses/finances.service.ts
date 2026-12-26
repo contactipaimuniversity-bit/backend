@@ -21,6 +21,7 @@ import {
   STATUTS_RESERVES,
   texteOptionnel,
   texteRequis,
+  tientLesFinances,
 } from './depenses.rules';
 
 const PARAMETRES_ID = 'finance';
@@ -93,18 +94,23 @@ export class FinancesService {
     }
   }
 
-  // Les règles, avec les personnes qu'elles concernent : qui donne son accord,
-  // qui paie.
+  // Les règles, avec les personnes qu'elles concernent : qui tient les
+  // finances, qui donne son accord, qui paie.
   async parametresEtPersonnes() {
-    const [parametres, accord, deuxiemeAccord, paiement] = await Promise.all([
-      this.parametres(),
-      this.nomsDeCeuxQui((compte) => peut(compte, 'edit:expense-approval')),
-      this.nomsDeCeuxQui((compte) =>
-        peut(compte, 'edit:expense-final-approval'),
-      ),
-      this.nomsDeCeuxQui((compte) => peut(compte, 'edit:expense-payment')),
-    ]);
-    return { ...parametres, qui: { accord, deuxiemeAccord, paiement } };
+    const [parametres, finances, accord, deuxiemeAccord, paiement] =
+      await Promise.all([
+        this.parametres(),
+        this.nomsDeCeuxQui(tientLesFinances),
+        this.nomsDeCeuxQui((compte) => peut(compte, 'edit:expense-approval')),
+        this.nomsDeCeuxQui((compte) =>
+          peut(compte, 'edit:expense-final-approval'),
+        ),
+        this.nomsDeCeuxQui((compte) => peut(compte, 'edit:expense-payment')),
+      ]);
+    return {
+      ...parametres,
+      qui: { finances, accord, deuxiemeAccord, paiement },
+    };
   }
 
   async regles(): Promise<ReglesFinance> {
@@ -112,20 +118,17 @@ export class FinancesService {
     return {
       seuilDoubleValidation: Number(parametres.seuilDoubleValidation),
       budgetBloquant: parametres.budgetBloquant,
-      separationPaiement: parametres.separationPaiement,
     };
   }
 
   async updateParametres(body: {
     seuilDoubleValidation?: unknown;
     budgetBloquant?: unknown;
-    separationPaiement?: unknown;
   }) {
     await this.parametres();
     const data: {
       seuilDoubleValidation?: string;
       budgetBloquant?: boolean;
-      separationPaiement?: boolean;
     } = {};
     if (body.seuilDoubleValidation !== undefined) {
       const seuil = Number(
@@ -144,8 +147,6 @@ export class FinancesService {
     }
     if (body.budgetBloquant !== undefined)
       data.budgetBloquant = body.budgetBloquant === true;
-    if (body.separationPaiement !== undefined)
-      data.separationPaiement = body.separationPaiement === true;
     return this.prisma.parametresFinance.update({
       where: { id: PARAMETRES_ID },
       data,
@@ -324,6 +325,13 @@ export class FinancesService {
         dateDebut: { lte: date },
         dateFin: { gte: date },
       },
+    });
+  }
+
+  // L'année de budget d'un jour donné, même terminée.
+  exerciceDu(date: Date) {
+    return this.prisma.exerciceBudgetaire.findFirst({
+      where: { dateDebut: { lte: date }, dateFin: { gte: date } },
     });
   }
 

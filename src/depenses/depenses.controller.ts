@@ -69,6 +69,21 @@ export class DepensesController {
     return this.depensesService.create(body, acteurDe(request));
   }
 
+  // La responsable des finances note ce qui est déjà payé : pas d'accord à attendre.
+  @Post('deja-payee')
+  @UseInterceptors(fichier())
+  noterDepensePayee(
+    @Body() body: Record<string, unknown>,
+    @UploadedFile() file: FichierRecu | undefined,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.depensesService.noterDepensePayee(
+      body,
+      file,
+      acteurDe(request),
+    );
+  }
+
   @Patch(':id')
   update(
     @Param('id') id: string,
@@ -109,14 +124,17 @@ export class DepensesController {
   }
 
   @Post(':id/valider')
+  @UseInterceptors(fichier())
   valider(
     @Param('id') id: string,
-    @Body() body: { commentaire?: string },
+    @Body() body: Record<string, unknown> | undefined,
+    @UploadedFile() file: FichierRecu | undefined,
     @Req() request: AuthenticatedRequest,
   ) {
     return this.depensesService.valider(
       id,
-      body?.commentaire,
+      body ?? {},
+      file,
       acteurDe(request),
     );
   }

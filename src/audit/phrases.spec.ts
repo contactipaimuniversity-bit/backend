@@ -164,6 +164,13 @@ describe('les phrases du journal', () => {
     );
   });
 
+  it('dit si une dépense est seulement acceptée, ou aussi payée', () => {
+    const valider = (envoye: Record<string, unknown>) =>
+      decrire(evenement('POST', '/depenses/d1/valider', envoye)).phrase;
+    expect(valider({})).toBe('Dépense acceptée');
+    expect(valider({ mode: 'ESPECES' })).toBe('Dépense validée et payée');
+  });
+
   it('rend lisibles les plus anciennes lignes, sans adresse', () => {
     expect(
       decrire({

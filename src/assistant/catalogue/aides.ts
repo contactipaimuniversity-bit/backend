@@ -274,6 +274,22 @@ export const porteeDepenses = ({ acteur }: Contexte) =>
   voitTout(acteur) ? {} : { initiateurId: acteur.id };
 export const voitToutesDepenses = ({ acteur }: Contexte) => voitTout(acteur);
 
+// Une dépense compte le jour où elle est payée, comme dans le livre des comptes ;
+// acceptée mais pas encore payée, elle compte le jour où elle est demandée.
+export const depensesDe = (bornes: Bornes | null) =>
+  bornes
+    ? {
+        OR: [
+          { decaissements: { some: { datePaiement: bornes } } },
+          { decaissements: { none: {} }, dateCreation: bornes },
+        ],
+      }
+    : {};
+export const jourDepense = (depense: {
+  dateCreation: Date;
+  decaissements: Array<{ datePaiement: Date }>;
+}) => depense.decaissements[0]?.datePaiement ?? depense.dateCreation;
+
 // Un enseignant sans rôle de scolarité ne voit que ses propres cours.
 export const sesCours = ({ enseignantId }: Contexte) =>
   enseignantId ? { enseignantId } : {};

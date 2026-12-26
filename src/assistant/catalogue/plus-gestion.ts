@@ -1,5 +1,9 @@
 import { jourLocal } from '../../rapports/suivi-finances.rules';
-import { STATUTS_ENGAGES, montantRetenu } from '../../depenses/depenses.rules';
+import {
+  PAIEMENTS_COMPTES,
+  STATUTS_ENGAGES,
+  montantRetenu,
+} from '../../depenses/depenses.rules';
 import {
   anneeScolaireCourante,
   date,
@@ -19,6 +23,7 @@ import type { Contexte, Question, Reponse } from '../assistant.types';
 import {
   D,
   dansJours,
+  depensesDe,
   ilYA,
   joursEntre,
   moyenne,
@@ -550,7 +555,7 @@ function depensesPar(
         where: {
           ...porteeDepenses(contexte),
           statut: { in: [...STATUTS_ENGAGES] },
-          ...(bornes ? { dateCreation: bornes } : {}),
+          ...depensesDe(bornes),
         },
         include: {
           categorie: { select: { nom: true } },
@@ -617,11 +622,14 @@ const depenses: Question[] = [
     ],
     droits: D.controleDepenses,
     periode: true,
-    ecran: '/depenses/execution',
+    ecran: '/journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
       const lignes = await contexte.prisma.decaissement.findMany({
-        where: bornes ? { datePaiement: bornes } : {},
+        where: {
+          ...PAIEMENTS_COMPTES,
+          ...(bornes ? { datePaiement: bornes } : {}),
+        },
       });
       const groupes = totauxPar(
         lignes,
@@ -658,11 +666,14 @@ const depenses: Question[] = [
     ],
     droits: D.controleDepenses,
     periode: true,
-    ecran: '/depenses/execution',
+    ecran: '/journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
       const lignes = await contexte.prisma.decaissement.findMany({
-        where: bornes ? { datePaiement: bornes } : {},
+        where: {
+          ...PAIEMENTS_COMPTES,
+          ...(bornes ? { datePaiement: bornes } : {}),
+        },
         include: {
           depense: {
             select: {
@@ -772,7 +783,7 @@ const depenses: Question[] = [
       'conformes',
     ],
     droits: D.depenses,
-    ecran: '/depenses/execution',
+    ecran: '/etats-de-besoin',
     async repondre(contexte) {
       const lignes = await contexte.prisma.depense.findMany({
         where: { ...porteeDepenses(contexte), receptionConforme: false },
@@ -810,7 +821,7 @@ const depenses: Question[] = [
       'payer',
     ],
     droits: D.controleDepenses,
-    ecran: '/depenses/execution',
+    ecran: '/depenses/validation',
     async repondre({ prisma }) {
       const lignes = await prisma.depense.findMany({
         where: {
@@ -921,7 +932,7 @@ const depenses: Question[] = [
         where: {
           ...porteeDepenses(contexte),
           statut: { in: [...STATUTS_ENGAGES] },
-          ...(bornes ? { dateCreation: bornes } : {}),
+          ...depensesDe(bornes),
         },
         include: { categorie: { select: { nom: true } } },
       });
@@ -1122,10 +1133,12 @@ const depenses: Question[] = [
   {
     id: 'payees-sans-preuve',
     domaine: 'Dépenses',
-    question: 'À quelles dépenses payées manque-t-il la facture ou la preuve ?',
+    question: "Quelles dépenses payées n'ont ni facture ni reçu ?",
     motsCles: [
       'preuve',
       'facture',
+      'reçu',
+      'sans papier',
       'pièce manquante',
       'justificatif',
       'contrôle',
@@ -1134,32 +1147,31 @@ const depenses: Question[] = [
       'jointe',
     ],
     droits: D.controleDepenses,
-    ecran: '/depenses/execution',
+    ecran: '/etats-de-besoin',
     async repondre({ prisma }) {
       const lignes = await prisma.depense.findMany({
-        where: { statut: { in: ['PAYEE', 'PAYEE_PARTIELLEMENT'] } },
-        include: { pieces: { select: { type: true } } },
+        where: {
+          statut: { in: ['PAYEE', 'PAYEE_PARTIELLEMENT'] },
+          pieces: { none: { type: { in: ['FACTURE', 'PREUVE_PAIEMENT'] } } },
+        },
+        include: {
+          decaissements: {
+            select: { datePaiement: true },
+            orderBy: { datePaiement: 'desc' },
+          },
+        },
         orderBy: { dateCreation: 'desc' },
       });
-      const incompletes = lignes.filter(
-        (ligne) =>
-          !ligne.pieces.some((piece) => piece.type === 'FACTURE') ||
-          !ligne.pieces.some((piece) => piece.type === 'PREUVE_PAIEMENT'),
-      );
       return {
-        texte: `${pluriel(incompletes.length, 'dépense payée', 'dépenses payées')} sans facture ou sans preuve de paiement jointe.`,
+        texte: `${pluriel(lignes.length, 'dépense payée', 'dépenses payées')} sans facture ni reçu.`,
         liste: liste(
-          ['Numéro', 'Objet', 'Montant', 'Facture', 'Preuve de paiement'],
-          incompletes.map((ligne) => [
+          ['Numéro', 'Objet', 'Montant', 'Payée le', 'Demandé par'],
+          lignes.map((ligne) => [
             ligne.numero,
             ligne.objet,
             montant(montantRetenu(ligne)),
-            ligne.pieces.some((piece) => piece.type === 'FACTURE')
-              ? 'Oui'
-              : 'Non',
-            ligne.pieces.some((piece) => piece.type === 'PREUVE_PAIEMENT')
-              ? 'Oui'
-              : 'Non',
+            date(ligne.decaissements[0]?.datePaiement),
+            ligne.initiateurNom,
           ]),
         ),
       };
@@ -1184,7 +1196,7 @@ const depenses: Question[] = [
     ecran: '/journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
-      // Le même calcul que l'écran « Argent entré et sorti ».
+      // Le même calcul que le « Livre des comptes ».
       const { totalEntrees, totalSorties, solde } =
         await contexte.suivi.journal({
           debut: bornes ? jourLocal(bornes.gte) : undefined,

@@ -34,6 +34,7 @@ const depenseSteps: Array<[string, string]> = [
   ['/reception', 'Réception de livraison'],
   ['/facture', 'Enregistrement de facture'],
   ['/decaissements', 'Paiement'],
+  ['/deja-payee', 'Ajout déjà payé'],
   ['/pieces', 'Ajout de pièce'],
 ];
 

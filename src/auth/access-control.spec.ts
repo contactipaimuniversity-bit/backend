@@ -197,6 +197,9 @@ describe('requiredPermissionForRequest', () => {
     expect(
       requiredPermissionForRequest('/depenses/123/decaissements', 'POST'),
     ).toEqual(['edit:expense-payment']);
+    expect(
+      requiredPermissionForRequest('/depenses/deja-payee', 'POST'),
+    ).toEqual(['edit:expense-payment']);
     expect(requiredPermissionForRequest('/depenses/123', 'GET')).toContain(
       'view:expense-payment',
     );

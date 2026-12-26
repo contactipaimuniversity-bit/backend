@@ -11,9 +11,12 @@ import { duMois } from '../common/heure-locale';
 import { isUniqueConstraintViolation } from '../common/prisma-errors';
 import { rechercheSouple } from '../common/recherche';
 import {
+  choix,
+  estDansLeFutur,
   meta,
   pagination,
   parseDate,
+  parseMontant,
   parseNombre,
   roundMoney,
   texteOptionnel,
@@ -200,8 +203,14 @@ export class ComptabiliteService {
     const extourne = await this.enregistrer(transaction, {
       journal: origine.journal,
       // Une paie rouverte sera validée de nouveau à la date de son mois : son
-      // annulation y revient aussi, sinon ce mois compterait deux fois les salaires.
-      date: origine.sourceType === 'PAIE' ? origine.date : new Date(),
+      // annulation y revient aussi, sinon ce mois compterait deux fois les
+      // salaires. Une dépense annulée quitte de même le jour où elle comptait,
+      // comme dans le livre des comptes.
+      date: ['PAIE', 'FACTURE_DEPENSE', 'DECAISSEMENT'].includes(
+        origine.sourceType,
+      )
+        ? origine.date
+        : new Date(),
       // Ce qui est annulé se lit dans la phrase ; son numéro n'y dirait rien.
       libelle: `Annulation : ${origine.libelle} (${motif})`,
       reference: origine.reference ?? origine.numero,
@@ -329,10 +338,20 @@ export class ComptabiliteService {
           creees += 1;
         }
 
-        // 2. Factures des dépenses : la charge est constatée, la dette fournisseur naît.
+        // 2. Dépenses facturées ou déjà payées : la charge est constatée, la dette
+        // fournisseur naît.
         const depenses = await transaction.depense.findMany({
-          where: { numeroFacture: { not: null } },
-          include: { categorie: true, fournisseur: true, decaissements: true },
+          where: {
+            OR: [
+              { numeroFacture: { not: null } },
+              { decaissements: { some: {} } },
+            ],
+          },
+          include: {
+            categorie: true,
+            fournisseur: true,
+            decaissements: { orderBy: { datePaiement: 'asc' } },
+          },
         });
         const facturees = new Map(
           depenses
@@ -343,13 +362,26 @@ export class ComptabiliteService {
             )
             .map((depense) => [depense.id, depense]),
         );
+        const payees = new Set(
+          [...facturees.values()].flatMap((depense) =>
+            depense.decaissements.map((decaissement) => decaissement.id),
+          ),
+        );
         for (const depense of facturees.values()) {
           if (!existe.has(`FACTURE_DEPENSE:${depense.id}`)) {
             const montant = Number(depense.montantFacture ?? depense.montant);
             await this.enregistrer(transaction, {
               journal: 'AC',
-              date: depense.dateFacture ?? new Date(),
-              libelle: `Facture ${depense.numeroFacture} · ${depense.fournisseur?.nom ?? depense.objet}`,
+              // Payée sans facture : elle compte le jour où l'argent est sorti.
+              date:
+                depense.dateFacture ??
+                depense.decaissements[0]?.datePaiement ??
+                new Date(),
+              libelle: depense.numeroFacture
+                ? `Facture ${depense.numeroFacture} · ${depense.fournisseur?.nom ?? depense.objet}`
+                : [depense.objet, depense.fournisseur?.nom]
+                    .filter(Boolean)
+                    .join(' · '),
               reference: depense.numero,
               sourceType: 'FACTURE_DEPENSE',
               sourceId: depense.id,
@@ -476,6 +508,8 @@ export class ComptabiliteService {
               !paiementsConnus.has(ecriture.sourceId ?? '')) ||
             (ecriture.sourceType === 'FACTURE_DEPENSE' &&
               !facturees.has(ecriture.sourceId ?? '')) ||
+            (ecriture.sourceType === 'DECAISSEMENT' &&
+              !payees.has(ecriture.sourceId ?? '')) ||
             (ecriture.sourceType === 'PAIE' &&
               !periodesValidees.has(ecriture.sourceId ?? ''));
           if (!disparue) continue;
@@ -540,6 +574,45 @@ export class ComptabiliteService {
         creeParId: acteur.id,
         creeParNom: acteur.nom,
         lignes,
+      }),
+    );
+    return this.ecriture(ecriture.id);
+  }
+
+  // De l'argent reçu qui ne vient pas d'un étudiant : un don, une aide, une
+  // vente… Il compte tout de suite, et le système choisit les comptes.
+  async ajouterEntree(body: Body, acteur: Acteur) {
+    await this.comptes();
+    const libelle = texteRequis(body.libelle, "D'où vient l'argent", 3, 200);
+    const montant = parseMontant(body.montant, 'Le montant');
+    const date = parseDate(body.date, 'La date');
+    if (estDansLeFutur(date))
+      throw new BadRequestException("Cette date n'est pas encore passée");
+    const mode = choix(
+      body.mode,
+      ['ESPECES', 'MOBILE_MONEY', 'VIREMENT', 'CHEQUE'],
+      "Comment l'argent est arrivé",
+    );
+    await this.refuserExerciceClos(date);
+    const { compte, journal } = tresorerie(mode);
+    const ecriture = await this.prisma.$transaction((transaction) =>
+      this.enregistrer(transaction, {
+        journal,
+        date,
+        libelle,
+        reference: texteOptionnel(body.reference, 60),
+        sourceType: 'MANUELLE',
+        creeParId: acteur.id,
+        creeParNom: acteur.nom,
+        lignes: [
+          { compte, debit: montant, credit: 0 },
+          {
+            // Ce qu'il faudra rendre est une dette, pas de l'argent gagné.
+            compte: body.aRendre === true ? '162' : '758',
+            debit: 0,
+            credit: montant,
+          },
+        ],
       }),
     );
     return this.ecriture(ecriture.id);

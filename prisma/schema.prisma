@@ -693,7 +693,7 @@ model ParametresFinance {
   id                    String  @id
   seuilDoubleValidation Decimal @default(500000) @db.Decimal(12, 2)
   budgetBloquant        Boolean @default(true)
-  // Le payeur ne peut pas être l'un des valideurs de la dépense.
+  // N'est plus lu : la personne qui tient les finances valide et paie.
   separationPaiement    Boolean @default(true)
 
   @@map("parametres_finance")

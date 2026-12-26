@@ -1018,7 +1018,7 @@ export class RapportsService {
         }),
       ]);
 
-    // Même règle que « Argent entré et sorti » : un trop-perçu déplacé ne fait
+    // Même règle que le « Livre des comptes » : un trop-perçu déplacé ne fait
     // rien entrer, un paiement annulé se retire, l'argent rendu est une sortie.
     const entrees = recettes(
       paiements.filter((item) => faitEntrer(item.typePaiement)),

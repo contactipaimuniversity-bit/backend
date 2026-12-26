@@ -449,14 +449,19 @@ const REGLES: Record<Rubrique, Regle[]> = {
     ['POST', '/depenses', 'Demande de dépense préparée', 'depense'],
     ['PATCH', '/depenses/:depense', 'Demande de dépense corrigée'],
     ['POST', '/depenses/:depense/soumettre', 'Demande de dépense envoyée'],
-    ['POST', '/depenses/:depense/valider', 'Dépense acceptée'],
+    ['POST', '/depenses/deja-payee', 'Dépense déjà payée notée', 'depense'],
+    [
+      'POST',
+      '/depenses/:depense/valider',
+      ({ mode }) => (mode ? 'Dépense validée et payée' : 'Dépense acceptée'),
+    ],
     ['POST', '/depenses/:depense/rejeter', 'Dépense refusée'],
     [
       'POST',
       '/depenses/:depense/reprendre',
       'Demande de dépense reprise pour la corriger',
     ],
-    ['POST', '/depenses/:depense/annuler', 'Dépense abandonnée'],
+    ['POST', '/depenses/:depense/annuler', 'Dépense annulée'],
     ['POST', '/depenses/:depense/reception', 'Livraison reçue'],
     ['POST', '/depenses/:depense/facture', 'Facture enregistrée'],
     ['POST', '/depenses/:depense/decaissements', 'Dépense payée'],
@@ -608,6 +613,7 @@ const REGLES: Record<Rubrique, Regle[]> = {
     ],
   ],
   Comptabilité: [
+    ['POST', '/comptabilite/entrees', "Entrée d'argent ajoutée", 'ecriture'],
     [
       'POST',
       '/comptabilite/ecritures',

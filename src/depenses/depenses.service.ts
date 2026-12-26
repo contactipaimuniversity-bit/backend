@@ -6,12 +6,17 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { parRessemblance, rechercheSouple } from '../common/recherche';
-import { CloudinaryService, FichierRecu } from '../fichiers/cloudinary.service';
+import {
+  CloudinaryService,
+  FichierHeberge,
+  FichierRecu,
+} from '../fichiers/cloudinary.service';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   Acteur,
   actionsPossibles,
   blocageAnnulation,
+  blocageDepenseFaite,
   blocageEtape,
   blocageFacture,
   blocagePaiement,
@@ -19,6 +24,8 @@ import {
   blocageValidation,
   DepenseCircuit,
   estDansLeFutur,
+  EtapeDepense,
+  etapeSuivante,
   exiger,
   niveauxRequis,
   parseDate,
@@ -27,9 +34,9 @@ import {
   ReglesFinance,
   roundMoney,
   STATUTS_A_EXECUTER,
-  STATUTS_RESERVES,
   texteOptionnel,
   texteRequis,
+  validerPaie,
   voitTout,
 } from './depenses.rules';
 import { FinancesService } from './finances.service';
@@ -70,6 +77,12 @@ const STATUTS: StatutDepense[] = [
 ];
 const PIECES_DEMANDE: TypePiece[] = ['LETTRE_DEMANDE', 'DEVIS', 'AUTRE'];
 const MODES = ['ESPECES', 'MOBILE_MONEY', 'VIREMENT', 'CHEQUE'] as const;
+/** Comment et quand l'argent est sorti. */
+type Paiement = {
+  mode: (typeof MODES)[number];
+  reference: string | null;
+  datePaiement: Date;
+};
 const CATEGORIE_ARRETEE =
   "Cette catégorie n'est plus utilisée : choisissez-en une autre";
 
@@ -86,7 +99,11 @@ const DETAIL = {
 const RESUME = {
   categorie: true,
   fournisseur: true,
-  decaissements: { select: { montant: true } },
+  exercice: { select: { cloture: true } },
+  decaissements: {
+    select: { montant: true, datePaiement: true },
+    orderBy: { datePaiement: 'asc' as const },
+  },
 };
 
 type DepenseResume = {
@@ -98,6 +115,7 @@ type DepenseResume = {
   montant: unknown;
   montantFacture: unknown;
   categorie: { livraisonRequise: boolean };
+  exercice?: { cloture: boolean } | null;
   decaissements: Array<{ montant: unknown }>;
 };
 
@@ -143,14 +161,11 @@ export class DepensesService {
           0,
         ),
       ),
+      anneeTerminee: depense.exercice?.cloture ?? false,
     };
   }
 
-  private presenter<T extends DepenseResume>(
-    depense: T,
-    acteur: Acteur,
-    regles: ReglesFinance,
-  ) {
+  private presenter<T extends DepenseResume>(depense: T, acteur: Acteur) {
     const circuit = this.circuit(depense);
     const aPayer = Number(depense.montantFacture ?? depense.montant);
     return {
@@ -159,7 +174,7 @@ export class DepensesService {
       resteAPayer: roundMoney(Math.max(0, aPayer - circuit.totalPaye)).toFixed(
         2,
       ),
-      actions: actionsPossibles(circuit, acteur, regles),
+      actions: actionsPossibles(circuit, acteur),
     };
   }
 
@@ -215,7 +230,7 @@ export class DepensesService {
       : null;
     const where = trouvees ? { id: { in: trouvees } } : visibles;
     const choisies = trouvees?.slice((page - 1) * limit, page * limit);
-    const [total, lignes, regles] = await Promise.all([
+    const [total, lignes] = await Promise.all([
       this.prisma.depense.count({ where }),
       this.prisma.depense.findMany({
         where: choisies ? { id: { in: choisies } } : where,
@@ -223,13 +238,12 @@ export class DepensesService {
         orderBy: [{ dateCreation: 'desc' }, { numero: 'desc' }],
         ...(choisies ? {} : { skip: (page - 1) * limit, take: limit }),
       }),
-      this.finances.regles(),
     ]);
     const depenses = choisies
       ? parRessemblance(lignes, choisies, ({ id }) => id)
       : lignes;
     return {
-      data: depenses.map((depense) => this.presenter(depense, acteur, regles)),
+      data: depenses.map((depense) => this.presenter(depense, acteur)),
       meta: {
         page,
         limit,
@@ -247,62 +261,46 @@ export class DepensesService {
         ? ['VALIDATION_FINALE' as const]
         : []),
     ];
-    const [depenses, regles] = await Promise.all([
-      this.prisma.depense.findMany({
-        where: { statut: { in: statuts } },
-        include: RESUME,
-        orderBy: { dateSoumission: 'asc' },
-      }),
-      this.finances.regles(),
-    ]);
-    return depenses.map((depense) => this.presenter(depense, acteur, regles));
+    const depenses = await this.prisma.depense.findMany({
+      where: { statut: { in: statuts } },
+      include: RESUME,
+      orderBy: { dateSoumission: 'asc' },
+    });
+    return depenses.map((depense) => this.presenter(depense, acteur));
   }
 
   async aExecuter(acteur: Acteur) {
-    const [depenses, regles] = await Promise.all([
-      this.prisma.depense.findMany({
-        where: {
-          statut: { in: [...STATUTS_A_EXECUTER] },
-          // Sans rôle de contrôle, on ne suit que ses propres demandes.
-          ...(voitTout(acteur) ? {} : { initiateurId: acteur.id }),
-        },
-        include: RESUME,
-        orderBy: { dateBonCommande: 'asc' },
-      }),
-      this.finances.regles(),
-    ]);
-    return depenses.map((depense) => this.presenter(depense, acteur, regles));
+    const depenses = await this.prisma.depense.findMany({
+      where: {
+        statut: { in: [...STATUTS_A_EXECUTER] },
+        // Sans rôle de contrôle, on ne suit que ses propres demandes.
+        ...(voitTout(acteur) ? {} : { initiateurId: acteur.id }),
+      },
+      include: RESUME,
+      orderBy: { dateBonCommande: 'asc' },
+    });
+    return depenses.map((depense) => this.presenter(depense, acteur));
   }
 
   async compteurs(acteur: Acteur) {
-    // « mine » : ses propres demandes ; « others » : celles des autres, seules
-    // qu'on puisse valider (personne ne valide ce qu'il a initié).
-    const count = (statuts: StatutDepense[], scope?: 'mine' | 'others') =>
+    const count = (statuts: StatutDepense[], siennes = false) =>
       this.prisma.depense.count({
         where: {
           statut: { in: statuts },
-          ...(scope === 'mine' ? { initiateurId: acteur.id } : {}),
-          ...(scope === 'others' ? { initiateurId: { not: acteur.id } } : {}),
+          ...(siennes ? { initiateurId: acteur.id } : {}),
         },
       });
-    const [brouillons, rejetees, validation1, validation2, aExecuter] =
-      await Promise.all([
-        count(['BROUILLON'], 'mine'),
-        count(['REJETEE'], 'mine'),
-        peut(acteur, 'view:expense-approval')
-          ? count(['SOUMISE'], 'others')
-          : 0,
-        peut(acteur, 'view:expense-final-approval')
-          ? count(['VALIDATION_FINALE'], 'others')
-          : 0,
-        peut(acteur, 'view:expense-payment')
-          ? count([...STATUTS_A_EXECUTER])
-          : 0,
-      ]);
+    const [brouillons, rejetees, enAttente, aExecuter] = await Promise.all([
+      count(['BROUILLON'], true),
+      count(['REJETEE'], true),
+      this.aValider(acteur),
+      peut(acteur, 'edit:expense-payment') ? count([...STATUTS_A_EXECUTER]) : 0,
+    ]);
     return {
       brouillons,
       rejetees,
-      aValider: validation1 + validation2,
+      // Seulement ce qu'il peut décider lui-même : le même nombre qu'à l'écran.
+      aValider: enAttente.filter((depense) => depense.actions.valider).length,
       aExecuter,
     };
   }
@@ -336,9 +334,9 @@ export class DepensesService {
     const aEnvoyer =
       depense.statut === 'BROUILLON' && depense.initiateurId === acteur.id;
     return {
-      ...this.presenter(depense, acteur, regles),
+      ...this.presenter(depense, acteur),
       manques: aEnvoyer ? (await this.avantEnvoi(depense, regles)).manques : [],
-      attend: await this.quiPeutContinuer(this.circuit(depense), regles),
+      ...(await this.suite(this.circuit(depense))),
       // Budget restant de la catégorie avant cette dépense : aide à la décision.
       budget: budget
         ? {
@@ -349,20 +347,26 @@ export class DepensesService {
     };
   }
 
-  // Ceux qui peuvent faire l'étape suivante, pour savoir à qui parler.
-  private async quiPeutContinuer(
+  // L'étape suivante et ceux qui peuvent la faire, pour savoir à qui parler.
+  // Payer règle tout : la livraison et la facture ne sont nommées que si
+  // personne ne peut encore payer.
+  private async suite(
     circuit: DepenseCircuit,
-    regles: ReglesFinance,
-  ): Promise<string[]> {
-    if (
-      ![...STATUTS_RESERVES, ...STATUTS_A_EXECUTER].some(
-        (statut) => statut === circuit.statut,
-      )
-    )
-      return [];
-    return this.finances.nomsDeCeuxQui(
-      (compte) => blocageEtape(circuit, compte, regles) === null,
-    );
+  ): Promise<{ etape: EtapeDepense | null; attend: string[] }> {
+    const etape = etapeSuivante(circuit);
+    if (!etape) return { etape: null, attend: [] };
+    if (etape !== 'ACCORD') {
+      const payeurs = await this.finances.nomsDeCeuxQui(
+        (compte) => blocagePaiement(circuit, compte) === null,
+      );
+      if (payeurs.length) return { etape: 'PAIEMENT', attend: payeurs };
+    }
+    return {
+      etape,
+      attend: await this.finances.nomsDeCeuxQui(
+        (compte) => blocageEtape(circuit, compte) === null,
+      ),
+    };
   }
 
   private async avantEnvoi(
@@ -477,14 +481,78 @@ export class DepensesService {
       );
   }
 
-  private async contenu(body: DepenseBody) {
-    const objet = texteRequis(body.objet, "L'objet de la dépense", 3, 200);
-    const justification = texteRequis(
-      body.justification,
-      'La raison de la dépense',
-      10,
-      1000,
-    );
+  // Comment et quand l'argent est sorti.
+  private lirePaiement(body: Record<string, unknown>): Paiement {
+    const mode = MODES.find((item) => item === body.mode);
+    if (!mode)
+      throw new BadRequestException(
+        'Dites comment la dépense est payée : espèces, mobile money, virement ou chèque',
+      );
+    const reference =
+      mode === 'ESPECES'
+        ? texteOptionnel(body.reference, 120)
+        : texteRequis(
+            body.reference,
+            'Le numéro de la transaction, du virement ou du chèque',
+            2,
+            120,
+          );
+    const datePaiement = parseDate(body.datePaiement, 'La date du paiement');
+    if (estDansLeFutur(datePaiement))
+      throw new BadRequestException(
+        "La date du paiement n'est pas encore passée",
+      );
+    return { mode, reference, datePaiement };
+  }
+
+  // La preuve (reçu, bordereau) est facultative mais conservée si fournie.
+  private async garderPreuve(
+    fichier: FichierRecu | undefined,
+    dossier: string,
+  ): Promise<FichierHeberge | null> {
+    return fichier?.buffer?.length
+      ? this.cloudinary.envoyer(
+          this.cloudinary.verifier(fichier, 'Preuve de paiement'),
+          `ipaim/depenses/${dossier}`,
+        )
+      : null;
+  }
+
+  // L'argent sort : un paiement numéroté, avec son reçu s'il existe.
+  private async sortirArgent(
+    transaction: Transaction,
+    depenseId: string,
+    montant: number,
+    paiement: Paiement,
+    preuve: FichierHeberge | null,
+    acteur: Acteur,
+  ): Promise<string> {
+    const numero = await this.numero(transaction, 'DEC');
+    await transaction.decaissement.create({
+      data: {
+        ...paiement,
+        numero,
+        depenseId,
+        montant: montant.toFixed(2),
+        payeParId: acteur.id,
+        payeParNom: acteur.nom,
+      },
+    });
+    if (preuve)
+      await transaction.depensePiece.create({
+        data: {
+          depenseId,
+          type: 'PREUVE_PAIEMENT',
+          ...preuve,
+          ajouteParId: acteur.id,
+          ajouteParNom: acteur.nom,
+        },
+      });
+    return numero;
+  }
+
+  // Dans quelle catégorie la ranger, et à qui elle est payée.
+  private async rangement(body: DepenseBody) {
     const categorieId = texteRequis(body.categorieId, 'La catégorie');
     const fournisseurId =
       typeof body.fournisseurId === 'string' && body.fournisseurId.trim()
@@ -501,6 +569,18 @@ export class DepensesService {
       throw new BadRequestException(
         "Ce fournisseur n'est plus utilisé : choisissez-en un autre",
       );
+    return { categorieId, fournisseurId };
+  }
+
+  private async contenu(body: DepenseBody) {
+    const objet = texteRequis(body.objet, "L'objet de la dépense", 3, 200);
+    const justification = texteRequis(
+      body.justification,
+      'La raison de la dépense',
+      10,
+      1000,
+    );
+    const { categorieId, fournisseurId } = await this.rangement(body);
 
     if (!Array.isArray(body.lignes) || body.lignes.length === 0)
       throw new BadRequestException("Dites ce qu'il faut acheter ou payer");
@@ -569,6 +649,76 @@ export class DepensesService {
         'Création de la demande',
         'BROUILLON',
         acteur,
+      );
+      return depense.id;
+    });
+    return this.findOne(id, acteur);
+  }
+
+  // Une dépense déjà faite (loyer, professeurs…), notée par la responsable des
+  // finances : elle n'attend l'accord de personne et compte tout de suite.
+  async noterDepensePayee(
+    body: DepenseBody & Record<string, unknown>,
+    fichier: FichierRecu | undefined,
+    acteur: Acteur,
+  ) {
+    exiger(blocageDepenseFaite(acteur));
+    const objet = texteRequis(body.objet, "L'objet de la dépense", 3, 200);
+    const montant = parseMontant(body.montant, 'Le montant');
+    const paiement = this.lirePaiement(body);
+    const { categorieId, fournisseurId } = await this.rangement(body);
+    // Le budget la compte, mais ne la bloque pas : l'argent est déjà sorti.
+    const exercice = await this.finances.exerciceDu(paiement.datePaiement);
+    if (exercice?.cloture)
+      throw new ConflictException(
+        `L'année de budget ${exercice.libelle} est terminée : on ne peut plus y ajouter de dépense. Choisissez une autre date`,
+      );
+    const prevu = exercice
+      ? await this.finances.disponible(exercice.id, categorieId)
+      : null;
+    const preuve = await this.garderPreuve(fichier, 'deja-payees');
+    const id = await this.prisma.$transaction(async (transaction) => {
+      const depense = await transaction.depense.create({
+        data: {
+          numero: await this.numero(transaction, 'DA'),
+          objet,
+          justification: texteOptionnel(body.justification, 1000) ?? '',
+          categorieId,
+          fournisseurId,
+          exerciceId: exercice?.id ?? null,
+          montant: montant.toFixed(2),
+          statut: 'PAYEE',
+          horsBudget:
+            prevu !== null && prevu.budget > 0 && montant > prevu.disponible,
+          initiateurId: acteur.id,
+          initiateurNom: acteur.nom,
+          lignes: {
+            create: [
+              {
+                designation: objet,
+                quantite: '1.00',
+                prixUnitaire: montant.toFixed(2),
+                ordre: 1,
+              },
+            ],
+          },
+        },
+      });
+      const numero = await this.sortirArgent(
+        transaction,
+        depense.id,
+        montant,
+        paiement,
+        preuve,
+        acteur,
+      );
+      await this.tracer(
+        transaction,
+        depense.id,
+        `Notée, déjà payée : ${montant.toLocaleString('fr-FR')} F (${numero})`,
+        'PAYEE',
+        acteur,
+        paiement.reference,
       );
       return depense.id;
     });
@@ -696,19 +846,43 @@ export class DepensesService {
 
   // ---------- Validation ----------
 
-  async valider(id: string, commentaire: unknown, acteur: Acteur) {
+  // Donner son accord. La responsable des finances dit en même temps comment
+  // c'est payé : dès qu'elle valide, l'argent est sorti.
+  async valider(
+    id: string,
+    body: Record<string, unknown>,
+    fichier: FichierRecu | undefined,
+    acteur: Acteur,
+  ) {
     const depense = await this.charger(id, acteur);
-    exiger(blocageValidation(this.circuit(depense), acteur));
-    const note = texteOptionnel(commentaire);
+    const circuit = this.circuit(depense);
+    exiger(blocageValidation(circuit, acteur));
+    if (depense.exercice?.cloture)
+      throw new ConflictException(
+        "L'année de budget de cette dépense est terminée : annulez-la, puis refaites la demande",
+      );
+    const note = texteOptionnel(body.commentaire);
+    const paiement = body.mode ? this.lirePaiement(body) : null;
+    if (paiement && !validerPaie(circuit, acteur))
+      throw new ConflictException(
+        'Cette dépense ne se paie pas en la validant : rouvrez-la pour voir où elle en est',
+      );
+    const preuve = paiement
+      ? await this.garderPreuve(fichier, depense.numero)
+      : null;
     const maintenant = new Date();
     await this.prisma.$transaction(async (transaction) => {
-      if (depense.exercice?.cloture)
-        throw new ConflictException(
-          "L'année de budget de cette dépense est terminée : annulez-la, puis refaites la demande",
-        );
       const premier = depense.statut === 'SOUMISE';
-      const finale = !premier || depense.niveauxRequis === 1;
-      const statut: StatutDepense = finale ? 'VALIDEE' : 'VALIDATION_FINALE';
+      // Ce que demande la responsable des finances n'attend personne d'autre.
+      const finale =
+        !premier ||
+        depense.niveauxRequis === 1 ||
+        depense.initiateurId === acteur.id;
+      const statut: StatutDepense = paiement
+        ? 'PAYEE'
+        : finale
+          ? 'VALIDEE'
+          : 'VALIDATION_FINALE';
       await this.transition(transaction, id, [depense.statut], {
         statut,
         ...(premier
@@ -722,14 +896,35 @@ export class DepensesService {
               validation2ParNom: acteur.nom,
               dateValidation2: maintenant,
             }),
-        // La validation finale engage la dépense : le bon de commande est émis.
-        ...(finale
+        // La validation finale engage la dépense : le bon de commande est émis,
+        // sauf si elle est déjà payée.
+        ...(finale && !paiement
           ? {
               numeroBonCommande: await this.numero(transaction, 'BC'),
               dateBonCommande: maintenant,
             }
           : {}),
       });
+      if (paiement) {
+        const montant = Number(depense.montant);
+        const numero = await this.sortirArgent(
+          transaction,
+          id,
+          montant,
+          paiement,
+          preuve,
+          acteur,
+        );
+        await this.tracer(
+          transaction,
+          id,
+          `Validée et payée : ${montant.toLocaleString('fr-FR')} F (${numero})`,
+          statut,
+          acteur,
+          note ?? paiement.reference,
+        );
+        return;
+      }
       await this.tracer(
         transaction,
         id,
@@ -814,10 +1009,11 @@ export class DepensesService {
         statut: 'ANNULEE',
         motifAnnulation,
       });
+      // Déjà payée, elle quitte aussi le livre des comptes ; sa fiche garde tout.
       await this.tracer(
         transaction,
         id,
-        'Annulée',
+        depense.decaissements.length ? 'Annulée après paiement' : 'Annulée',
         'ANNULEE',
         acteur,
         motifAnnulation,
@@ -981,9 +1177,8 @@ export class DepensesService {
     acteur: Acteur,
   ) {
     const depense = await this.charger(id, acteur);
-    const regles = await this.finances.regles();
     const circuit = this.circuit(depense);
-    exiger(blocagePaiement(circuit, acteur, regles));
+    exiger(blocagePaiement(circuit, acteur));
     const montant = parseMontant(body.montant, 'Le montant payé');
     const reste = roundMoney(
       Number(depense.montantFacture ?? depense.montant) - circuit.totalPaye,
@@ -992,32 +1187,8 @@ export class DepensesService {
       throw new BadRequestException(
         `Il ne reste que ${reste.toLocaleString('fr-FR')} F à payer`,
       );
-    const mode = MODES.find((item) => item === body.mode);
-    if (!mode)
-      throw new BadRequestException(
-        'Dites comment la dépense est payée : espèces, mobile money, virement ou chèque',
-      );
-    const reference =
-      mode === 'ESPECES'
-        ? texteOptionnel(body.reference, 120)
-        : texteRequis(
-            body.reference,
-            'Le numéro de la transaction, du virement ou du chèque',
-            2,
-            120,
-          );
-    const datePaiement = parseDate(body.datePaiement, 'La date du paiement');
-    if (estDansLeFutur(datePaiement))
-      throw new BadRequestException(
-        "La date du paiement n'est pas encore passée",
-      );
-    // La preuve (reçu, bordereau) est facultative mais conservée si fournie.
-    const heberge = fichier?.buffer?.length
-      ? await this.cloudinary.envoyer(
-          this.cloudinary.verifier(fichier, 'Preuve de paiement'),
-          `ipaim/depenses/${depense.numero}`,
-        )
-      : null;
+    const paiement = this.lirePaiement(body);
+    const preuve = await this.garderPreuve(fichier, depense.numero);
     await this.prisma.$transaction(async (transaction) => {
       const solde = roundMoney(reste - montant) === 0;
       const statut: StatutDepense = solde ? 'PAYEE' : 'PAYEE_PARTIELLEMENT';
@@ -1031,36 +1202,21 @@ export class DepensesService {
         throw new ConflictException(
           "Quelqu'un vient de payer cette dépense : rouvrez-la pour voir ce qui reste",
         );
-      const numero = await this.numero(transaction, 'DEC');
-      await transaction.decaissement.create({
-        data: {
-          numero,
-          depenseId: id,
-          montant: montant.toFixed(2),
-          mode,
-          reference,
-          datePaiement,
-          payeParId: acteur.id,
-          payeParNom: acteur.nom,
-        },
-      });
-      if (heberge)
-        await transaction.depensePiece.create({
-          data: {
-            depenseId: id,
-            type: 'PREUVE_PAIEMENT',
-            ...heberge,
-            ajouteParId: acteur.id,
-            ajouteParNom: acteur.nom,
-          },
-        });
+      const numero = await this.sortirArgent(
+        transaction,
+        id,
+        montant,
+        paiement,
+        preuve,
+        acteur,
+      );
       await this.tracer(
         transaction,
         id,
         `${solde ? 'Payée en entier' : 'Payée en partie'} : ${montant.toLocaleString('fr-FR')} F (${numero})`,
         statut,
         acteur,
-        reference,
+        paiement.reference,
       );
     });
     return this.findOne(id, acteur);

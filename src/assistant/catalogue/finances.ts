@@ -1,6 +1,7 @@
 import type { AccessPermission } from '../../auth/access-control';
 import { CHAMPS_RECETTE, recettes } from '../../common/recettes';
 import {
+  PAIEMENTS_COMPTES,
   STATUTS_ENGAGES,
   montantRetenu,
   voitTout,
@@ -1309,7 +1310,7 @@ const depenses: Question[] = [
       'engagée',
     ],
     droits: [...CONTROLEURS_DEPENSES, 'view:accounting'],
-    ecran: '/depenses/execution',
+    ecran: '/depenses/validation',
     async repondre({ suivi, maintenant }) {
       const jour = jourLocal(maintenant);
       const { depensesNonPayees } = await suivi.journal({
@@ -1352,10 +1353,13 @@ const depenses: Question[] = [
       'view:finance-settings',
       'view:accounting',
     ],
-    ecran: '/depenses/execution',
+    ecran: '/journal',
     async repondre({ prisma, maintenant }) {
       const lignes = await prisma.decaissement.findMany({
-        where: { datePaiement: moisEnCours(maintenant) },
+        where: {
+          datePaiement: moisEnCours(maintenant),
+          ...PAIEMENTS_COMPTES,
+        },
         include: { depense: { select: { objet: true, numero: true } } },
         orderBy: { datePaiement: 'desc' },
       });
@@ -1587,18 +1591,13 @@ const depenses: Question[] = [
       // Valeurs par défaut du schéma tant que rien n'a été enregistré.
       const seuil = Number(parametres?.seuilDoubleValidation ?? 500000);
       const bloquant = parametres?.budgetBloquant ?? true;
-      const separation = parametres?.separationPaiement ?? true;
       return {
-        texte: `Une dépense d'au moins ${montant(seuil)} demande deux accords.`,
+        texte: `Une dépense d'au moins ${montant(seuil)} demande deux accords. Celles que note la personne qui tient les finances n'attendent personne.`,
         chiffres: [
           { libelle: 'Deux accords à partir de', valeur: montant(seuil) },
           {
             libelle: 'On ne peut pas dépasser le budget',
             valeur: bloquant ? 'Oui' : 'Non',
-          },
-          {
-            libelle: 'Qui donne son accord ne paie pas',
-            valeur: separation ? 'Oui' : 'Non',
           },
         ],
       };

@@ -1,5 +1,9 @@
 import { CHAMPS_RECETTE, recettes, recettesPar } from '../../common/recettes';
-import { STATUTS_ENGAGES, montantRetenu } from '../../depenses/depenses.rules';
+import {
+  PAIEMENTS_COMPTES,
+  STATUTS_ENGAGES,
+  montantRetenu,
+} from '../../depenses/depenses.rules';
 import {
   anneeAcademiqueCourante,
   date,
@@ -19,7 +23,9 @@ import type { Question } from '../assistant.types';
 import {
   D,
   dansJours,
+  depensesDe,
   heuresDe,
+  jourDepense,
   minutesDe,
   moyenne,
   periodeDe,
@@ -190,13 +196,21 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
         where: {
           ...porteeDepenses(contexte),
           statut: { in: [...STATUTS_ENGAGES] },
-          ...(bornes ? { dateCreation: bornes } : {}),
+          ...depensesDe(bornes),
         },
-        select: { montant: true, montantFacture: true, dateCreation: true },
+        select: {
+          montant: true,
+          montantFacture: true,
+          dateCreation: true,
+          decaissements: {
+            select: { datePaiement: true },
+            orderBy: { datePaiement: 'asc' },
+          },
+        },
       });
       const groupes = totauxPar(
         lignes,
-        (ligne) => moisDe(ligne.dateCreation),
+        (ligne) => moisDe(jourDepense(ligne)),
         (ligne) => montantRetenu(ligne),
       ).sort((a, b) => ordreMois(a[0]).localeCompare(ordreMois(b[0])));
       return {
@@ -227,11 +241,14 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
     ],
     droits: D.controleDepenses,
     periode: true,
-    ecran: '/depenses/execution',
+    ecran: '/journal',
     async repondre(contexte) {
       const { bornes, quand } = await periodeDe(contexte, 'mois');
       const lignes = await contexte.prisma.decaissement.findMany({
-        where: bornes ? { datePaiement: bornes } : {},
+        where: {
+          ...PAIEMENTS_COMPTES,
+          ...(bornes ? { datePaiement: bornes } : {}),
+        },
         select: { montant: true, payeParNom: true },
       });
       return {

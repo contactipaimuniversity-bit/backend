@@ -3,6 +3,7 @@ import type { Fiche } from '../audit/cibles';
 import type { Acteur } from '../common/acteur';
 import { duMois } from '../common/heure-locale';
 import { parseDate, parseNombre } from '../common/saisie';
+import { PAIEMENTS_COMPTES } from '../depenses/depenses.rules';
 import { situationsScolarite } from '../frais-scolarite/frais-scolarite.situation';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -15,9 +16,12 @@ type Operation = {
   id: string;
   date: Date;
   sens: 'ENTREE' | 'SORTIE';
+  // Pour quoi : « Scolarité », « Polo », « Loyer »… Sert aussi aux totaux.
   nature: string;
   libelle: string;
   detail: string | null;
+  // Où étudie la personne qui a payé : « L1 Génie logiciel ».
+  classe?: string;
   mode: string | null;
   reference: string | null;
   parNom: string | null;
@@ -29,6 +33,8 @@ type Operation = {
   nonRecu: boolean;
   // Où voir le détail : l'étudiant, la dépense ou la paie.
   fiche: Fiche | null;
+  // Écrite à la main : elle s'annule là où on la lit.
+  aLaMain: boolean;
 };
 
 const NATURES: Record<string, string> = {
@@ -40,6 +46,13 @@ const NATURES: Record<string, string> = {
   REMBOURSEMENT: 'Argent rendu',
   ANNULATION: 'Paiement annulé',
 };
+
+// Où une écriture a fait bouger l'argent, d'après le compte touché.
+const MODE_DU_COMPTE: Array<[debut: string, mode: string]> = [
+  ['57', 'ESPECES'],
+  ['55', 'MOBILE_MONEY'],
+  ['52', 'BANQUE'],
+];
 
 const SOLDE_DEPART = 'unique';
 const arrondir = (montant: number) => Math.round(montant * 100) / 100;
@@ -75,7 +88,7 @@ export class SuiviFinancesService {
         },
       }),
       this.prisma.decaissement.findMany({
-        where: { datePaiement: pendant },
+        where: { datePaiement: pendant, ...PAIEMENTS_COMPTES },
         include: {
           depense: {
             select: {
@@ -119,22 +132,27 @@ export class SuiviFinancesService {
           id: paiement.id,
           date: paiement.datePaiement,
           sens: sortie ? 'SORTIE' : 'ENTREE',
-          nature: NATURES[paiement.typePaiement] ?? paiement.typePaiement,
+          // « Polo », « Badge »… : un autre frais dit son nom.
+          nature:
+            (paiement.typePaiement === 'FRAIS_ANNEXE' &&
+              paiement.ligneScolarite?.libelle) ||
+            (NATURES[paiement.typePaiement] ?? paiement.typePaiement),
           libelle: personne
             ? `${personne.nom} ${personne.prenom}`
             : 'Personne non précisée',
           detail:
             [
-              paiement.ligneScolarite?.libelle,
-              paiement.inscription
-                ? `${paiement.inscription.niveau} ${paiement.inscription.filiere}`
-                : paiement.demandeBourse
-                  ? `Bourse · ${paiement.demandeBourse.filiereSouhaitee}`
-                  : null,
+              paiement.typePaiement !== 'FRAIS_ANNEXE' &&
+                paiement.ligneScolarite?.libelle,
               paiement.motif,
             ]
               .filter(Boolean)
               .join(' · ') || null,
+          classe: paiement.inscription
+            ? `${paiement.inscription.niveau} ${paiement.inscription.filiere}`
+            : paiement.demandeBourse
+              ? `Bourse · ${paiement.demandeBourse.filiereSouhaitee}`
+              : undefined,
           // Les premiers encaissements n'ont pas de mode : ils sont en espèces.
           mode:
             paiement.modePaiement ??
@@ -150,18 +168,16 @@ export class SuiviFinancesService {
             paiement.statutRemise === 'EN_ATTENTE',
           nonRecu: !paiement.annulation && paiement.statutRemise === 'NON_RECU',
           fiche: personne ? { genre: 'personne', id: personne.id } : null,
+          aLaMain: false,
         };
       }),
       ...decaissements.map((item): Operation => ({
         id: item.id,
         date: item.datePaiement,
         sens: 'SORTIE',
-        nature: 'Dépense',
+        nature: item.depense.categorie.nom,
         libelle: item.depense.objet,
-        detail:
-          [item.depense.categorie.nom, item.depense.fournisseur?.nom]
-            .filter(Boolean)
-            .join(' · ') || null,
+        detail: item.depense.fournisseur?.nom ?? null,
         mode: item.mode,
         reference: item.numero,
         parNom: item.payeParNom,
@@ -169,6 +185,7 @@ export class SuiviFinancesService {
         aConfirmer: false,
         nonRecu: false,
         fiche: { genre: 'depense', id: item.depenseId },
+        aLaMain: false,
       })),
       ...paies.map((paie): Operation => ({
         id: paie.id,
@@ -187,6 +204,7 @@ export class SuiviFinancesService {
         aConfirmer: false,
         nonRecu: false,
         fiche: { genre: 'paie', id: paie.id },
+        aLaMain: false,
       })),
       ...manuelles.flatMap((ecriture): Operation[] => {
         // Un virement de la caisse vers la banque ne change pas le total.
@@ -201,21 +219,30 @@ export class SuiviFinancesService {
             ),
         );
         if (!net) return [];
+        const modes = new Set(
+          ecriture.lignes.map(
+            ({ compte }) =>
+              MODE_DU_COMPTE.find(([debut]) =>
+                compte.numero.startsWith(debut),
+              )?.[1] ?? null,
+          ),
+        );
         return [
           {
             id: ecriture.id,
             date: ecriture.date,
             sens: net > 0 ? 'ENTREE' : 'SORTIE',
-            nature: 'Écriture de la comptabilité',
+            nature: net > 0 ? 'Autre entrée' : 'Autre sortie',
             libelle: ecriture.libelle,
-            detail: ecriture.numero,
-            mode: especes ? 'ESPECES' : null,
+            detail: null,
+            mode: especes ? 'ESPECES' : modes.size === 1 ? [...modes][0] : null,
             reference: ecriture.reference,
             parNom: ecriture.creeParNom,
             montant: Math.abs(net),
             aConfirmer: false,
             nonRecu: false,
             fiche: null,
+            aLaMain: true,
           },
         ];
       }),

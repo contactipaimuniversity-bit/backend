@@ -92,6 +92,17 @@ suite('Circuit de dépense (e2e)', () => {
       valideur2: ['view:expense-final-approval', 'edit:expense-final-approval'],
       comptable: ['view:expense-payment', 'edit:expense-payment'],
       gestionnaire: ['view:finance-settings', 'edit:finance-settings'],
+      // La responsable des finances : elle accepte, elle paie et tient les comptes.
+      finances: [
+        'view:expenses',
+        'edit:expenses',
+        'view:expense-approval',
+        'edit:expense-approval',
+        'view:expense-payment',
+        'edit:expense-payment',
+        'view:accounting',
+        'edit:accounting',
+      ],
       // Demande et valide : ne doit jamais se voir proposer ses propres demandes.
       chefService: [
         'view:expenses',
@@ -138,7 +149,11 @@ suite('Circuit de dépense (e2e)', () => {
     expect(regles.body).toMatchObject({
       seuilDoubleValidation: '500000',
       budgetBloquant: true,
-      separationPaiement: true,
+    });
+    // Tient les finances : qui donne son accord et paie.
+    expect(regles.body.qui).toMatchObject({
+      finances: ['finances', 'valideur1'],
+      paiement: ['comptable', 'finances', 'valideur1'],
     });
     const categories = await api('demandeur').get('/finances/categories');
     categorieId = (categories.body as Body[]).find(
@@ -242,7 +257,12 @@ suite('Circuit de dépense (e2e)', () => {
     expect(soumise.body).toMatchObject({ statut: 'SOUMISE', niveauxRequis: 2 });
     // La demande dit qui peut donner son accord, jamais son auteur.
     expect(soumise.body.manques).toEqual([]);
-    expect(soumise.body.attend).toEqual(['chefService', 'valideur1']);
+    expect(soumise.body.etape).toBe('ACCORD');
+    expect(soumise.body.attend).toEqual([
+      'chefService',
+      'finances',
+      'valideur1',
+    ]);
 
     // Une demande soumise est figée.
     await api('demandeur')
@@ -254,9 +274,17 @@ suite('Circuit de dépense (e2e)', () => {
     // La validation finale n'intervient pas avant la première.
     await api('valideur2').post(`/depenses/${depenseId}/valider`).expect(403);
 
+    // Il faut encore un accord : l'argent ne sort pas maintenant.
+    await api('valideur1')
+      .post(`/depenses/${depenseId}/valider`, {
+        mode: 'ESPECES',
+        datePaiement: new Date().toISOString(),
+      })
+      .expect(409);
     const premiere = await api('valideur1')
       .post(`/depenses/${depenseId}/valider`)
       .expect(201);
+    expect(premiere.body.actions.validerPaie).toBe(false);
     expect(premiere.body.statut).toBe('VALIDATION_FINALE');
     expect(premiere.body.attend).toEqual(['valideur2']);
     expect(premiere.body.numeroBonCommande).toBeNull();
@@ -271,6 +299,12 @@ suite('Circuit de dépense (e2e)', () => {
       .expect(201);
     expect(finale.body.statut).toBe('VALIDEE');
     expect(finale.body.numeroBonCommande).toMatch(/^BC-\d{4}-0001$/);
+    // Une livraison est prévue, mais on nomme d'abord qui peut déjà payer :
+    // ceux qui ont les deux droits, l'accord et le paiement.
+    expect(finale.body).toMatchObject({
+      etape: 'PAIEMENT',
+      attend: ['finances', 'valideur1'],
+    });
   });
 
   it('liste plusieurs états à la fois, et à chacun ce qui le concerne', async () => {
@@ -410,11 +444,10 @@ suite('Circuit de dépense (e2e)', () => {
       reference,
       datePaiement: new Date().toISOString(),
     });
-    // Un valideur de la dépense ne la paie pas, même s'il a le rôle de payeur.
-    const juge = await api('valideur1')
+    // Donner son accord ne donne pas le droit de payer.
+    await api('chefService')
       .upload(`${path}/decaissements`, paiement('100000'), false)
       .expect(403);
-    expect(juge.body.message).toMatch(/donné votre accord/);
     // Un virement sans référence est refusé.
     await api('comptable')
       .upload(`${path}/decaissements`, paiement('100000', 'VIREMENT'), false)
@@ -442,10 +475,11 @@ suite('Circuit de dépense (e2e)', () => {
     expect(solde.body.decaissements[1].numero).toMatch(/^DEC-\d{4}-0002$/);
     expect(solde.body.historique.length).toBeGreaterThanOrEqual(8);
 
-    // Une dépense payée ne s'annule plus.
-    await api('valideur2')
-      .post(`${path}/annuler`, { motif: 'Tentative après paiement' })
-      .expect(403);
+    // Une fois payée, seule la responsable des finances peut encore l'annuler.
+    for (const autre of ['valideur2', 'chefService', 'demandeur'])
+      await api(autre)
+        .post(`${path}/annuler`, { motif: 'Tentative après paiement' })
+        .expect(403);
   });
 
   it('reflète la dépense dans le suivi budgétaire', async () => {
@@ -493,6 +527,240 @@ suite('Circuit de dépense (e2e)', () => {
     // ... mais bien dans celui d'un autre valideur.
     const autre = await api('valideur1').get('/depenses/compteurs');
     expect(autre.body.aValider).toBe(1);
+  });
+
+  // Le livre des comptes d'un jour, et la caisse telle que la comptabilité la voit.
+  const jour = (recul = 0) =>
+    new Date(Date.now() - recul * 86_400_000).toISOString().slice(0, 10);
+  const livre = async (date: string) =>
+    (
+      await api('finances')
+        .get(`/rapports/journal-operations?debut=${date}&fin=${date}`)
+        .expect(200)
+    ).body as Body;
+  const caisse = async () => {
+    const { body } = await api('finances')
+      .get('/comptabilite/balance')
+      .expect(200);
+    const compte = (numero: string) => {
+      const ligne = (body.lignes as Body[]).find(
+        (item) => item.numero === numero,
+      );
+      return ligne ? ligne.soldeDebiteur - ligne.soldeCrediteur : 0;
+    };
+    expect(body.totaux.debit).toBeCloseTo(body.totaux.credit, 2);
+    return { caisse: compte('571'), fournisseurs: compte('401') };
+  };
+  const envoyer = async (qui: string, prix: string) => {
+    const created = await api(qui).post('/depenses', demande(prix)).expect(201);
+    const path = `/depenses/${created.body.id}`;
+    for (const type of ['LETTRE_DEMANDE', 'DEVIS'])
+      await api(qui).upload(`${path}/pieces`, { type }).expect(201);
+    await api(qui).post(`${path}/soumettre`).expect(201);
+    return path;
+  };
+
+  it("sort l'argent dès que la responsable des finances valide", async () => {
+    const path = await envoyer('demandeur', '10');
+    const vue = await api('finances').get(path).expect(200);
+    expect(vue.body.actions).toMatchObject({
+      valider: true,
+      validerPaie: true,
+      annuler: true,
+    });
+    const avant = await caisse();
+    const paiement = { mode: 'ESPECES', datePaiement: jour(2) };
+    // Un mode de paiement inconnu, ou une date à venir, ne valide rien.
+    await api('finances')
+      .upload(`${path}/valider`, { ...paiement, mode: 'TROC' }, false)
+      .expect(400);
+    await api('finances')
+      .upload(`${path}/valider`, { ...paiement, datePaiement: jour(-5) }, false)
+      .expect(400);
+    const payee = await api('finances')
+      .upload(`${path}/valider`, paiement)
+      .expect(201);
+    expect(payee.body).toMatchObject({
+      statut: 'PAYEE',
+      validation1ParNom: 'finances',
+      numeroBonCommande: null,
+      totalPaye: '100200.00',
+      resteAPayer: '0.00',
+    });
+    expect(payee.body.pieces).toContainEqual(
+      expect.objectContaining({ type: 'PREUVE_PAIEMENT' }),
+    );
+    await api('finances').upload(`${path}/valider`, paiement).expect(403);
+    // Elle est au livre le jour dit, avec son nom, et sortie de la caisse.
+    const { operations } = await livre(jour(2));
+    expect(operations).toMatchObject([
+      {
+        sens: 'SORTIE',
+        libelle: 'Achat de chaises',
+        montant: 100200,
+        mode: 'ESPECES',
+        fiche: { genre: 'depense', id: payee.body.id },
+      },
+    ]);
+    const apres = await caisse();
+    expect(apres.caisse).toBe(avant.caisse - 100200);
+    expect(apres.fournisseurs).toBe(avant.fournisseurs);
+  });
+
+  it('laisse la responsable des finances valider ses propres demandes', async () => {
+    const avant = await api('finances').get('/depenses/compteurs');
+    const path = await envoyer('finances', '5');
+    const apres = await api('finances').get('/depenses/compteurs');
+    expect(apres.body.aValider).toBe((avant.body.aValider as number) + 1);
+    const payee = await api('finances')
+      .post(`${path}/valider`, { mode: 'ESPECES', datePaiement: jour() })
+      .expect(201);
+    expect(payee.body.statut).toBe('PAYEE');
+  });
+
+  it("paie directement une dépense qu'une autre personne a acceptée", async () => {
+    const path = await envoyer('autreDemandeur', '2');
+    const acceptee = await api('chefService')
+      .post(`${path}/valider`)
+      .expect(201);
+    expect(acceptee.body).toMatchObject({
+      statut: 'VALIDEE',
+      actions: { validerPaie: false, payer: false },
+    });
+    // Ni bon de livraison ni facture à fournir d'abord.
+    const payee = await api('finances')
+      .upload(
+        `${path}/decaissements`,
+        {
+          montant: '100040',
+          mode: 'MOBILE_MONEY',
+          reference: 'MM-1',
+          datePaiement: jour(),
+        },
+        false,
+      )
+      .expect(201);
+    expect(payee.body.statut).toBe('PAYEE');
+  });
+
+  it('note une dépense déjà payée sans attendre, puis la retire partout', async () => {
+    const categories = await api('finances').get('/finances/categories');
+    // Rien n'est prévu pour le loyer : la dépense déjà faite passe quand même.
+    const loyer = (categories.body as Body[]).find((item) =>
+      /loyer/i.test(item.nom),
+    )!;
+    const depense = {
+      objet: 'Loyer du mois',
+      categorieId: loyer.id as string,
+      montant: '150000',
+      mode: 'ESPECES',
+      datePaiement: jour(3),
+    };
+    const noter = (qui: string, valeurs: Body = {}) =>
+      api(qui).upload(
+        '/depenses/deja-payee',
+        { ...depense, ...valeurs },
+        false,
+      );
+    for (const autre of ['demandeur', 'chefService', 'comptable', 'valideur2'])
+      await noter(autre).expect(403);
+    await noter('finances', { objet: '' }).expect(400);
+    await noter('finances', { montant: '0' }).expect(400);
+    await noter('finances', { mode: 'VIREMENT' }).expect(400);
+    await noter('finances', { datePaiement: jour(-5) }).expect(400);
+    await noter('finances', { categorieId: 'inconnue' }).expect(400);
+
+    const avant = await caisse();
+    const { body: notee } = await noter('finances').expect(201);
+    expect(notee).toMatchObject({
+      statut: 'PAYEE',
+      montant: '150000',
+      initiateurNom: 'finances',
+      validation1ParId: null,
+      horsBudget: false,
+      actions: { annuler: true, valider: false, payer: false },
+    });
+    expect(notee.decaissements[0]).toMatchObject({ montant: '150000' });
+    const ecrit = await livre(jour(3));
+    expect(ecrit.operations).toMatchObject([
+      { libelle: 'Loyer du mois', nature: loyer.nom, montant: 150000 },
+    ]);
+    expect(ecrit.totalSorties).toBe(150000);
+    expect((await caisse()).caisse).toBe(avant.caisse - 150000);
+
+    // Notée par erreur : elle quitte le livre et les comptes, sa fiche reste.
+    const path = `/depenses/${notee.id}/annuler`;
+    await api('chefService')
+      .post(path, { motif: 'Je ne devrais pas pouvoir' })
+      .expect(403);
+    await api('finances').post(path, { motif: 'Erreur' }).expect(400);
+    const annulee = await api('finances')
+      .post(path, { motif: 'Notée deux fois par erreur' })
+      .expect(201);
+    expect(annulee.body).toMatchObject({
+      statut: 'ANNULEE',
+      motifAnnulation: 'Notée deux fois par erreur',
+    });
+    expect((await livre(jour(3))).operations).toEqual([]);
+    expect(await caisse()).toEqual(avant);
+    await api('finances')
+      .post(path, { motif: 'Une deuxième fois, pour voir' })
+      .expect(403);
+  });
+
+  it("ajoute une autre entrée d'argent au livre, puis l'annule", async () => {
+    const entree = {
+      libelle: "Don d'un parent",
+      montant: '75000',
+      date: jour(4),
+      mode: 'ESPECES',
+    };
+    const ajouter = (qui: string, valeurs: Body = {}) =>
+      api(qui).post('/comptabilite/entrees', { ...entree, ...valeurs });
+    await ajouter('comptable').expect(403);
+    await ajouter('finances', { libelle: 'x' }).expect(400);
+    await ajouter('finances', { montant: '-5' }).expect(400);
+    await ajouter('finances', { mode: '' }).expect(400);
+    await ajouter('finances', { date: jour(-5) }).expect(400);
+
+    const avant = await caisse();
+    const { body: ajoutee } = await ajouter('finances').expect(201);
+    expect(ajoutee).toMatchObject({ statut: 'VALIDEE', journal: 'CA' });
+    const { operations, totalEntrees } = await livre(jour(4));
+    expect(operations).toMatchObject([
+      {
+        id: ajoutee.id,
+        sens: 'ENTREE',
+        nature: 'Autre entrée',
+        libelle: "Don d'un parent",
+        mode: 'ESPECES',
+        montant: 75000,
+        aLaMain: true,
+      },
+    ]);
+    expect(totalEntrees).toBe(75000);
+    expect((await caisse()).caisse).toBe(avant.caisse + 75000);
+    // De l'argent à rendre est une dette, pas une recette.
+    const { body: pret } = await ajouter('finances', {
+      libelle: 'Avance à rendre',
+      mode: 'CHEQUE',
+      date: jour(5),
+      aRendre: true,
+    }).expect(201);
+    expect(
+      pret.lignes.map((ligne: Body) => ligne.compte.numero as string).sort(),
+    ).toEqual(['162', '521']);
+    expect((await livre(jour(5))).operations[0]).toMatchObject({
+      mode: 'BANQUE',
+    });
+
+    await api('finances')
+      .post(`/comptabilite/ecritures/${ajoutee.id}/extourner`, {
+        motif: 'Écrite deux fois',
+      })
+      .expect(201);
+    expect((await livre(jour(4))).operations).toEqual([]);
+    expect((await caisse()).caisse).toBe(avant.caisse);
   });
 
   it("ouvre l'année suivante avec les montants prévus cette année", async () => {
