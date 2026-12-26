@@ -276,18 +276,13 @@ const minuscules = (code: string) => {
 
 const ETAPES_DEPENSE: Record<string, string> = {
   BROUILLON: 'Pas envoyée',
-  SOUMISE: 'Attend un accord',
   VALIDATION_FINALE: 'Attend un deuxième accord',
-  VALIDEE: 'Acceptée',
-  RECEPTIONNEE: 'Livrée',
-  FACTUREE: 'À payer',
-  PAYEE_PARTIELLEMENT: 'Payée en partie',
-  PAYEE: 'Payée',
+  PAYEE: 'Validée et payée',
   REJETEE: 'Refusée',
   ANNULEE: 'Annulée',
 };
 export const etapeDepense = (statut: string) =>
-  ETAPES_DEPENSE[statut] ?? libelle(statut);
+  ETAPES_DEPENSE[statut] ?? 'À valider';
 
 // L'année scolaire suivie : celle de l'année académique en cours, sinon la plus
 // récente des inscriptions (les deux portent le même libellé, ex. 2026-2027).

@@ -1,7 +1,6 @@
 import { CHAMPS_RECETTE, recettes, recettesPar } from '../../common/recettes';
 import {
   PAIEMENTS_COMPTES,
-  STATUTS_ENGAGES,
   montantRetenu,
 } from '../../depenses/depenses.rules';
 import {
@@ -23,7 +22,7 @@ import type { Question } from '../assistant.types';
 import {
   D,
   dansJours,
-  depensesDe,
+  depensesPayees,
   heuresDe,
   jourDepense,
   minutesDe,
@@ -195,8 +194,7 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
       const lignes = await contexte.prisma.depense.findMany({
         where: {
           ...porteeDepenses(contexte),
-          statut: { in: [...STATUTS_ENGAGES] },
-          ...depensesDe(bornes),
+          ...depensesPayees(bornes),
         },
         select: {
           montant: true,
@@ -214,7 +212,7 @@ export const QUESTIONS_PLUS_COMPLEMENTS: Question[] = [
         (ligne) => montantRetenu(ligne),
       ).sort((a, b) => ordreMois(a[0]).localeCompare(ordreMois(b[0])));
       return {
-        texte: `${quand}, ${montant(somme(lignes.map((ligne) => montantRetenu(ligne))))} de dépenses acceptées.`,
+        texte: `${quand}, ${montant(somme(lignes.map((ligne) => montantRetenu(ligne))))} de dépenses payées.`,
         liste: liste(
           ['Mois', 'Montant', 'Dépenses'],
           groupes.map(([mois, valeur, nombre]) => [

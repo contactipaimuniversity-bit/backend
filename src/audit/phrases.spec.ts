@@ -164,10 +164,10 @@ describe('les phrases du journal', () => {
     );
   });
 
-  it('dit si une dépense est seulement acceptée, ou aussi payée', () => {
+  it("dit si une dépense est validée et payée, ou si c'est un premier accord", () => {
     const valider = (envoye: Record<string, unknown>) =>
       decrire(evenement('POST', '/depenses/d1/valider', envoye)).phrase;
-    expect(valider({})).toBe('Dépense acceptée');
+    expect(valider({})).toBe('Accord donné pour une dépense');
     expect(valider({ mode: 'ESPECES' })).toBe('Dépense validée et payée');
   });
 

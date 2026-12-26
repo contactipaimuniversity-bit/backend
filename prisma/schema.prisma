@@ -702,7 +702,7 @@ model ParametresFinance {
 model CategorieDepense {
   id               String  @id @default(uuid())
   nom              String  @unique
-  // Achat de biens ou services : un bon de livraison est exigé avant la facture.
+  // N'est plus lu : la livraison ne se note plus, valider une dépense la paie.
   livraisonRequise Boolean @default(true)
   actif            Boolean @default(true)
 

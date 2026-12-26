@@ -227,10 +227,8 @@ export function requiredPermissionForRequest(
       return ['edit:expense-approval', 'edit:expense-final-approval'];
     // Une dépense déjà payée se note par la personne qui tient les finances :
     // le service vérifie qu'elle donne aussi les accords.
-    if (/\/(facture|decaissements|deja-payee)$/.test(normalizedPath))
+    if (normalizedPath === '/depenses/deja-payee')
       return ['edit:expense-payment'];
-    if (/\/reception$/.test(normalizedPath))
-      return ['edit:expenses', 'edit:expense-payment'];
     if (/\/annuler$/.test(normalizedPath))
       return [
         'edit:expenses',

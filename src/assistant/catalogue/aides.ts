@@ -274,17 +274,12 @@ export const porteeDepenses = ({ acteur }: Contexte) =>
   voitTout(acteur) ? {} : { initiateurId: acteur.id };
 export const voitToutesDepenses = ({ acteur }: Contexte) => voitTout(acteur);
 
-// Une dépense compte le jour où elle est payée, comme dans le livre des comptes ;
-// acceptée mais pas encore payée, elle compte le jour où elle est demandée.
-export const depensesDe = (bornes: Bornes | null) =>
-  bornes
-    ? {
-        OR: [
-          { decaissements: { some: { datePaiement: bornes } } },
-          { decaissements: { none: {} }, dateCreation: bornes },
-        ],
-      }
-    : {};
+// Les dépenses validées, donc payées. Chacune compte le jour où l'argent est
+// sorti, comme dans le livre des comptes.
+export const depensesPayees = (bornes: Bornes | null) => ({
+  statut: 'PAYEE' as const,
+  ...(bornes ? { decaissements: { some: { datePaiement: bornes } } } : {}),
+});
 export const jourDepense = (depense: {
   dateCreation: Date;
   decaissements: Array<{ datePaiement: Date }>;

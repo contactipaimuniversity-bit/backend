@@ -49,11 +49,6 @@ export class DepensesController {
     return this.depensesService.aValider(acteurDe(request));
   }
 
-  @Get('a-executer')
-  aExecuter(@Req() request: AuthenticatedRequest) {
-    return this.depensesService.aExecuter(acteurDe(request));
-  }
-
   @Get('compteurs')
   compteurs(@Req() request: AuthenticatedRequest) {
     return this.depensesService.compteurs(acteurDe(request));
@@ -123,6 +118,7 @@ export class DepensesController {
     return this.depensesService.soumettre(id, acteurDe(request));
   }
 
+  // Valider, c'est payer : le corps dit quand et comment, le fichier est le reçu.
   @Post(':id/valider')
   @UseInterceptors(fichier())
   valider(
@@ -160,38 +156,5 @@ export class DepensesController {
     @Req() request: AuthenticatedRequest,
   ) {
     return this.depensesService.annuler(id, body?.motif, acteurDe(request));
-  }
-
-  @Post(':id/reception')
-  @UseInterceptors(fichier())
-  reception(
-    @Param('id') id: string,
-    @Body() body: Record<string, unknown>,
-    @UploadedFile() file: FichierRecu | undefined,
-    @Req() request: AuthenticatedRequest,
-  ) {
-    return this.depensesService.reception(id, body, file, acteurDe(request));
-  }
-
-  @Post(':id/facture')
-  @UseInterceptors(fichier())
-  facture(
-    @Param('id') id: string,
-    @Body() body: Record<string, unknown>,
-    @UploadedFile() file: FichierRecu | undefined,
-    @Req() request: AuthenticatedRequest,
-  ) {
-    return this.depensesService.facture(id, body, file, acteurDe(request));
-  }
-
-  @Post(':id/decaissements')
-  @UseInterceptors(fichier())
-  decaisser(
-    @Param('id') id: string,
-    @Body() body: Record<string, unknown>,
-    @UploadedFile() file: FichierRecu | undefined,
-    @Req() request: AuthenticatedRequest,
-  ) {
-    return this.depensesService.decaisser(id, body, file, acteurDe(request));
   }
 }

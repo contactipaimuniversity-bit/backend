@@ -2,7 +2,7 @@ import type { AccessPermission } from '../../auth/access-control';
 import { CHAMPS_RECETTE, recettes } from '../../common/recettes';
 import {
   PAIEMENTS_COMPTES,
-  STATUTS_ENGAGES,
+  STATUTS_A_VALIDER,
   montantRetenu,
   voitTout,
 } from '../../depenses/depenses.rules';
@@ -1222,10 +1222,10 @@ const depenses: Question[] = [
       'soumise',
     ],
     droits: ['view:expense-approval', 'view:expense-final-approval'],
-    ecran: '/depenses/validation',
+    ecran: '/etats-de-besoin?etat=a-valider',
     async repondre({ prisma }) {
       const lignes = await prisma.depense.findMany({
-        where: { statut: { in: ['SOUMISE', 'VALIDATION_FINALE'] } },
+        where: { statut: { in: [...STATUTS_A_VALIDER] } },
         orderBy: { dateSoumission: 'asc' },
       });
       return {
@@ -1305,12 +1305,13 @@ const depenses: Question[] = [
       'dépense',
       'non payée',
       'reste à payer',
-      'fournisseur',
-      'facture',
-      'engagée',
+      'dette',
+      'on doit',
+      'fournisseurs à payer',
+      'facture impayée',
     ],
     droits: [...CONTROLEURS_DEPENSES, 'view:accounting'],
-    ecran: '/depenses/validation',
+    ecran: '/etats-de-besoin?etat=a-valider',
     async repondre({ suivi, maintenant }) {
       const jour = jourLocal(maintenant);
       const { depensesNonPayees } = await suivi.journal({
@@ -1318,19 +1319,9 @@ const depenses: Question[] = [
         fin: jour,
       });
       return {
-        texte: `${pluriel(depensesNonPayees.nombre, 'dépense n’est', 'dépenses ne sont')} pas encore payée${depensesNonPayees.nombre > 1 ? 's' : ''}, pour ${montant(depensesNonPayees.montant)} restant à payer.`,
-        chiffres: [
-          {
-            libelle: 'Attendent un accord',
-            valeur: nb(depensesNonPayees.aValider),
-          },
-          {
-            libelle: 'Reste à payer',
-            valeur: montant(depensesNonPayees.montant),
-          },
-        ],
+        texte: `${pluriel(depensesNonPayees.nombre, 'dépense attend', 'dépenses attendent')} d’être validée${depensesNonPayees.nombre > 1 ? 's' : ''}, pour ${montant(depensesNonPayees.montant)}. Une dépense validée est payée aussitôt : l’école ne doit rien d’autre.`,
         liste: liste(
-          ['Numéro', 'Objet', 'Catégorie', 'Étape', 'Reste', 'Demandé par'],
+          ['Numéro', 'Objet', 'Catégorie', 'Étape', 'Montant', 'Demandé par'],
           depensesNonPayees.liste.map((item) => [
             item.numero,
             item.objet,
@@ -1462,7 +1453,7 @@ const depenses: Question[] = [
       const exercice = await exerciceOuvert(contexte);
       const lignes = await contexte.prisma.depense.findMany({
         where: {
-          statut: { in: [...STATUTS_ENGAGES] },
+          statut: 'PAYEE',
           ...(exercice ? { exerciceId: exercice.id } : {}),
         },
         select: {
@@ -1479,7 +1470,7 @@ const depenses: Question[] = [
         );
       const total = somme([...parCategorie.values()]);
       return {
-        texte: `${montant(total)} de dépenses acceptées${exercice ? ` en ${exercice.libelle}` : ''}.`,
+        texte: `${montant(total)} de dépenses payées${exercice ? ` en ${exercice.libelle}` : ''}.`,
         liste: liste(
           ['Catégorie', 'Montant'],
           [...parCategorie.entries()]
@@ -1508,10 +1499,7 @@ const depenses: Question[] = [
     ecran: '/finances/parametres?vue=fournisseurs',
     async repondre({ prisma }) {
       const lignes = await prisma.depense.findMany({
-        where: {
-          statut: { in: [...STATUTS_ENGAGES] },
-          fournisseurId: { not: null },
-        },
+        where: { statut: 'PAYEE', fournisseurId: { not: null } },
         select: {
           montant: true,
           montantFacture: true,
@@ -1528,7 +1516,7 @@ const depenses: Question[] = [
         });
       }
       return {
-        texte: `${pluriel(parFournisseur.size, 'fournisseur a', 'fournisseurs ont')} des dépenses acceptées.`,
+        texte: `L’école a payé ${pluriel(parFournisseur.size, 'fournisseur')}.`,
         liste: liste(
           ['Fournisseur', 'Dépenses', 'Montant'],
           [...parFournisseur.entries()]

@@ -195,9 +195,6 @@ describe('requiredPermissionForRequest', () => {
       requiredPermissionForRequest('/depenses/123/valider', 'POST'),
     ).toEqual(['edit:expense-approval', 'edit:expense-final-approval']);
     expect(
-      requiredPermissionForRequest('/depenses/123/decaissements', 'POST'),
-    ).toEqual(['edit:expense-payment']);
-    expect(
       requiredPermissionForRequest('/depenses/deja-payee', 'POST'),
     ).toEqual(['edit:expense-payment']);
     expect(requiredPermissionForRequest('/depenses/123', 'GET')).toContain(

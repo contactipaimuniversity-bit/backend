@@ -1,7 +1,6 @@
 import { jourLocal } from '../../rapports/suivi-finances.rules';
 import {
   PAIEMENTS_COMPTES,
-  STATUTS_ENGAGES,
   montantRetenu,
 } from '../../depenses/depenses.rules';
 import {
@@ -23,7 +22,7 @@ import type { Contexte, Question, Reponse } from '../assistant.types';
 import {
   D,
   dansJours,
-  depensesDe,
+  depensesPayees,
   ilYA,
   joursEntre,
   moyenne,
@@ -554,8 +553,7 @@ function depensesPar(
       const lignes = await contexte.prisma.depense.findMany({
         where: {
           ...porteeDepenses(contexte),
-          statut: { in: [...STATUTS_ENGAGES] },
-          ...depensesDe(bornes),
+          ...depensesPayees(bornes),
         },
         include: {
           categorie: { select: { nom: true } },
@@ -569,7 +567,7 @@ function depensesPar(
       );
       const total = somme(lignes.map(montantRetenu));
       return {
-        texte: `${quand}, ${montant(total)} pour ${pluriel(lignes.length, sesDepenses(contexte, 'dépense acceptée'))}.`,
+        texte: `${quand}, ${montant(total)} pour ${pluriel(lignes.length, sesDepenses(contexte, 'dépense payée'))}.`,
         liste: liste(
           [colonne, 'Montant', 'Dépenses', 'Part'],
           groupes.map(([libelleGroupe, total2, nombre]) => [
@@ -745,7 +743,7 @@ const depenses: Question[] = [
       'gros montant',
     ],
     droits: D.controleDepenses,
-    ecran: '/depenses/validation',
+    ecran: '/etats-de-besoin?etat=a-valider',
     async repondre({ prisma, maintenant }) {
       const lignes = await prisma.depense.findMany({
         where: { statut: 'VALIDATION_FINALE' },
@@ -763,98 +761,6 @@ const depenses: Question[] = [
             ligne.dateValidation1
               ? `${nb(joursEntre(ligne.dateValidation1, maintenant))} j`
               : '—',
-          ]),
-        ),
-      };
-    },
-  },
-  {
-    id: 'receptions-non-conformes',
-    domaine: 'Dépenses',
-    question: "Quelles livraisons n'étaient pas bonnes ?",
-    motsCles: [
-      'non conforme',
-      'livraison',
-      'réception',
-      'problème',
-      'défaut',
-      'manque',
-      'reçues',
-      'conformes',
-    ],
-    droits: D.depenses,
-    ecran: '/etats-de-besoin',
-    async repondre(contexte) {
-      const lignes = await contexte.prisma.depense.findMany({
-        where: { ...porteeDepenses(contexte), receptionConforme: false },
-        include: { fournisseur: { select: { nom: true } } },
-        orderBy: { dateReception: 'desc' },
-      });
-      return {
-        texte: `${pluriel(lignes.length, 'livraison avec un problème', 'livraisons avec un problème')}.`,
-        liste: liste(
-          ['Numéro', 'Objet', 'Fournisseur', 'Reçue le', 'Problème'],
-          lignes.map((ligne) => [
-            ligne.numero,
-            ligne.objet,
-            ligne.fournisseur?.nom ?? '—',
-            date(ligne.dateReception),
-            ligne.receptionCommentaire ?? '—',
-          ]),
-        ),
-      };
-    },
-  },
-  {
-    id: 'dettes-fournisseurs',
-    domaine: 'Dépenses',
-    question: 'Combien doit-on encore à nos fournisseurs ?',
-    motsCles: [
-      'dette',
-      'fournisseur',
-      'reste à payer',
-      'facture impayée',
-      'on doit',
-      'fournisseur à payer',
-      'fournisseurs à payer',
-      'payer les fournisseurs',
-      'payer',
-    ],
-    droits: D.controleDepenses,
-    ecran: '/depenses/validation',
-    async repondre({ prisma }) {
-      const lignes = await prisma.depense.findMany({
-        where: {
-          statut: {
-            in: ['VALIDEE', 'RECEPTIONNEE', 'FACTUREE', 'PAYEE_PARTIELLEMENT'],
-          },
-        },
-        include: {
-          fournisseur: { select: { nom: true } },
-          decaissements: { select: { montant: true } },
-        },
-      });
-      const restes = lignes
-        .map((ligne) => ({
-          ligne,
-          reste:
-            montantRetenu(ligne) -
-            somme(ligne.decaissements.map((item) => item.montant)),
-        }))
-        .filter((item) => item.reste > 0);
-      const groupes = totauxPar(
-        restes,
-        (item) => item.ligne.fournisseur?.nom ?? 'Sans fournisseur',
-        (item) => item.reste,
-      );
-      return {
-        texte: `${montant(somme(restes.map((item) => item.reste)))} restent à payer pour ${pluriel(restes.length, 'dépense acceptée')}.`,
-        liste: liste(
-          ['Fournisseur', 'Reste à payer', 'Dépenses'],
-          groupes.map(([fournisseur, total, nombre]) => [
-            fournisseur,
-            montant(total),
-            nb(nombre),
           ]),
         ),
       };
@@ -888,26 +794,18 @@ const depenses: Question[] = [
           dateSoumission: true,
           dateValidation1: true,
           dateValidation2: true,
-          decaissements: { select: { datePaiement: true } },
         },
       });
       const validation = moyenne(
         lignes.map((ligne) =>
-          joursEntre(ligne.dateSoumission!, ligne.dateValidation1!),
+          joursEntre(
+            ligne.dateSoumission!,
+            ligne.dateValidation2 ?? ligne.dateValidation1!,
+          ),
         ),
       );
-      const paiement = moyenne(
-        lignes
-          .filter((ligne) => ligne.decaissements.length)
-          .map((ligne) =>
-            joursEntre(
-              ligne.dateSoumission!,
-              ligne.decaissements[0].datePaiement,
-            ),
-          ),
-      );
       return {
-        texte: `${quand}, il faut en moyenne ${enJours(validation)} pour avoir l'accord${paiement === null ? '' : ` et ${enJours(paiement)} pour être payé`} (${pluriel(lignes.length, 'dépense')}).`,
+        texte: `${quand}, il faut en moyenne ${enJours(validation)} pour avoir l'accord (${pluriel(lignes.length, 'dépense')}).`,
       };
     },
   },
@@ -931,8 +829,7 @@ const depenses: Question[] = [
       const lignes = await contexte.prisma.depense.findMany({
         where: {
           ...porteeDepenses(contexte),
-          statut: { in: [...STATUTS_ENGAGES] },
-          ...depensesDe(bornes),
+          ...depensesPayees(bornes),
         },
         include: { categorie: { select: { nom: true } } },
       });
@@ -940,7 +837,7 @@ const depenses: Question[] = [
         .sort((a, b) => montantRetenu(b) - montantRetenu(a))
         .slice(0, 15);
       return {
-        texte: `${quand}, les ${nb(triees.length)} plus grosses dépenses acceptées${voitToutesDepenses(contexte) ? '' : ' (les vôtres)'}.`,
+        texte: `${quand}, les ${nb(triees.length)} plus grosses dépenses payées${voitToutesDepenses(contexte) ? '' : ' (les vôtres)'}.`,
         liste: liste(
           ['Numéro', 'Objet', 'Catégorie', 'Montant', 'Étape'],
           triees.map((ligne) => [
@@ -1042,7 +939,7 @@ const depenses: Question[] = [
     ],
     droits: D.controleDepenses,
     ecran: '/budget',
-    async repondre({ prisma, maintenant }) {
+    async repondre({ prisma, finances, maintenant }) {
       const exercice =
         (await prisma.exerciceBudgetaire.findFirst({
           where: {
@@ -1056,39 +953,29 @@ const depenses: Question[] = [
           orderBy: { dateDebut: 'desc' },
         }));
       if (!exercice) return { texte: 'Aucune année de budget n’est ouverte.' };
-      const [lignes, engagees] = await Promise.all([
-        prisma.ligneBudget.findMany({
-          where: { exerciceId: exercice.id },
-          include: { categorie: { select: { nom: true } } },
-        }),
-        prisma.depense.findMany({
-          where: {
-            exerciceId: exercice.id,
-            statut: { in: [...STATUTS_ENGAGES] },
-          },
-          select: { categorieId: true, montant: true, montantFacture: true },
-        }),
-      ]);
-      const alertes = lignes
-        .map((ligne) => {
-          const consomme = somme(
-            engagees
-              .filter((depense) => depense.categorieId === ligne.categorieId)
-              .map(montantRetenu),
-          );
-          return {
-            ligne,
-            consomme,
-            taux:
-              Number(ligne.montant) > 0 ? consomme / Number(ligne.montant) : 1,
-          };
-        })
+      const lignes = await prisma.ligneBudget.findMany({
+        where: { exerciceId: exercice.id },
+        include: { categorie: { select: { nom: true } } },
+      });
+      // Le même calcul que l'écran « Budget ».
+      const alertes = (
+        await Promise.all(
+          lignes.map(async (ligne) => {
+            const { total: consomme } = await finances.consommation(
+              exercice.id,
+              ligne.categorieId,
+            );
+            const prevu = Number(ligne.montant);
+            return { ligne, consomme, taux: prevu > 0 ? consomme / prevu : 1 };
+          }),
+        )
+      )
         .filter((item) => item.taux >= 0.8)
         .sort((a, b) => b.taux - a.taux);
       return {
         texte: `${pluriel(alertes.length, 'catégorie a', 'catégories ont')} déjà utilisé 80 % de leur budget ${exercice.libelle}, ou plus.`,
         liste: liste(
-          ['Catégorie', 'Prévu', 'Accepté', 'Utilisé'],
+          ['Catégorie', 'Prévu', 'Déjà pris', 'Part'],
           alertes.map((item) => [
             item.ligne.categorie.nom,
             montant(item.ligne.montant),
@@ -1151,7 +1038,7 @@ const depenses: Question[] = [
     async repondre({ prisma }) {
       const lignes = await prisma.depense.findMany({
         where: {
-          statut: { in: ['PAYEE', 'PAYEE_PARTIELLEMENT'] },
+          statut: 'PAYEE',
           pieces: { none: { type: { in: ['FACTURE', 'PREUVE_PAIEMENT'] } } },
         },
         include: {

@@ -453,7 +453,8 @@ const REGLES: Record<Rubrique, Regle[]> = {
     [
       'POST',
       '/depenses/:depense/valider',
-      ({ mode }) => (mode ? 'Dépense validée et payée' : 'Dépense acceptée'),
+      ({ mode }) =>
+        mode ? 'Dépense validée et payée' : 'Accord donné pour une dépense',
     ],
     ['POST', '/depenses/:depense/rejeter', 'Dépense refusée'],
     [

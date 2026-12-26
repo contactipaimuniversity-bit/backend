@@ -3,15 +3,11 @@ import {
   actionsPossibles,
   blocageAnnulation,
   blocageDepenseFaite,
-  blocageEtape,
-  etapeSuivante,
-  blocageFacture,
-  blocagePaiement,
-  blocageReception,
   blocageValidation,
   DepenseCircuit,
   niveauxRequis,
   parseMontant,
+  STATUTS_A_VALIDER,
   tientLesFinances,
   validerPaie,
 } from './depenses.rules';
@@ -23,7 +19,7 @@ const acteur = (id: string, ...permissions: string[]): Acteur => ({
   permissions,
 });
 
-// Elle donne l'accord et elle paie : la responsable des finances.
+// Elle valide pour tout le monde et pour elle : la responsable des finances.
 const responsable = (id = 'finances') =>
   acteur(id, 'edit:expense-approval', 'edit:expense-payment');
 
@@ -32,10 +28,6 @@ const depense = (overrides: Partial<DepenseCircuit> = {}): DepenseCircuit => ({
   niveauxRequis: 1,
   initiateurId: 'initiateur',
   validation1ParId: null,
-  validation2ParId: null,
-  montant: '100000.00',
-  montantFacture: null,
-  livraisonRequise: true,
   totalPaye: 0,
   ...overrides,
 });
@@ -67,45 +59,49 @@ describe('règles du circuit de dépense', () => {
     ).toBeNull();
     const admin: Acteur = { ...acteur('initiateur'), role: 'admin' };
     expect(blocageValidation(depense(), admin)).toBeNull();
-    // Demander des dépenses ne donne pas le droit de les accepter.
+    // Demander des dépenses ne donne pas le droit de les valider.
     expect(
       blocageValidation(depense(), acteur('initiateur', 'edit:expenses')),
-    ).toMatch(/pas le droit d'accepter/);
+    ).toMatch(/pas le droit de valider/);
   });
 
-  it("fait sortir l'argent quand la responsable des finances valide", () => {
+  it("fait sortir l'argent à chaque validation, qui que ce soit qui valide", () => {
+    const chef = acteur('chef', 'edit:expense-approval');
     expect(tientLesFinances(responsable())).toBe(true);
-    expect(tientLesFinances(acteur('chef', 'edit:expense-approval'))).toBe(
-      false,
-    );
-    expect(validerPaie(depense(), responsable())).toBe(true);
-    // Une personne qui donne seulement son accord ne sort pas l'argent.
-    expect(
-      validerPaie(depense(), acteur('chef', 'edit:expense-approval')),
-    ).toBe(false);
-    // Une grosse demande attend d'abord un deuxième accord…
+    expect(tientLesFinances(chef)).toBe(false);
+    for (const qui of [chef, responsable()])
+      expect(validerPaie(depense(), qui)).toBe(true);
+    // Rien ne sort pour qui ne peut pas valider, ni quand c'est déjà fait.
+    expect(validerPaie(depense(), acteur('x', 'edit:expenses'))).toBe(false);
+    for (const statut of ['BROUILLON', 'PAYEE', 'REJETEE', 'ANNULEE'])
+      expect(validerPaie(depense({ statut }), responsable())).toBe(false);
+  });
+
+  it('attend le deuxième de deux accords pour payer', () => {
     const grosse = depense({ niveauxRequis: 2 });
-    expect(validerPaie(grosse, responsable())).toBe(false);
     expect(blocageValidation(grosse, responsable())).toBeNull();
-    // … donné par quelqu'un d'autre, puis elle paie.
-    const direction = acteur(
-      'direction',
-      'edit:expense-approval',
-      'edit:expense-final-approval',
-      'edit:expense-payment',
-    );
+    expect(validerPaie(grosse, responsable())).toBe(false);
     const enFinale = depense({
       statut: 'VALIDATION_FINALE',
       niveauxRequis: 2,
       validation1ParId: 'finances',
     });
-    expect(blocageValidation(enFinale, direction)).toBeNull();
-    expect(validerPaie(enFinale, direction)).toBe(false);
+    expect(
+      validerPaie(enFinale, acteur('direction', 'edit:expense-final-approval')),
+    ).toBe(true);
+    // Celle qui a donné le premier ne donne pas aussi le deuxième.
+    expect(validerPaie(enFinale, responsable())).toBe(false);
     // Les siennes n'attendent personne, quel que soit le montant.
     expect(validerPaie(grosse, responsable('initiateur'))).toBe(true);
-    expect(validerPaie(depense({ statut: 'PAYEE' }), responsable())).toBe(
-      false,
-    );
+  });
+
+  it("fait payer en la validant une dépense d'avant, acceptée mais pas payée", () => {
+    for (const statut of STATUTS_A_VALIDER.slice(2)) {
+      expect(validerPaie(depense({ statut }), responsable())).toBe(true);
+      expect(
+        actionsPossibles(depense({ statut }), responsable()),
+      ).toMatchObject({ valider: true, validerPaie: true });
+    }
   });
 
   it('ne laisse noter une dépense déjà payée que par la responsable des finances', () => {
@@ -124,7 +120,7 @@ describe('règles du circuit de dépense', () => {
         depense(),
         acteur('autre', 'edit:expense-final-approval'),
       ),
-    ).toMatch(/pas le droit d'accepter/);
+    ).toMatch(/pas le droit de valider/);
     expect(
       blocageValidation(
         depense({ statut: 'VALIDATION_FINALE', validation1ParId: 'v1' }),
@@ -147,73 +143,12 @@ describe('règles du circuit de dépense', () => {
     ).toBeNull();
   });
 
-  it('exige la livraison avant la facture quand la catégorie le prévoit', () => {
-    const comptable = acteur('comptable', 'edit:expense-payment');
-    expect(blocageFacture(depense({ statut: 'VALIDEE' }), comptable)).toMatch(
-      /livraison/,
-    );
-    expect(
-      blocageFacture(depense({ statut: 'RECEPTIONNEE' }), comptable),
-    ).toBeNull();
-    expect(
-      blocageFacture(
-        depense({ statut: 'VALIDEE', livraisonRequise: false }),
-        comptable,
-      ),
-    ).toBeNull();
-  });
-
-  it('laisse le demandeur ou le service exécutant constater la livraison', () => {
-    const validee = depense({ statut: 'VALIDEE' });
-    expect(blocageReception(validee, acteur('initiateur'))).toBeNull();
-    expect(blocageReception(validee, acteur('tiers'))).not.toBeNull();
-    expect(
-      blocageReception(
-        depense({ statut: 'VALIDEE', livraisonRequise: false }),
-        acteur('initiateur'),
-      ),
-    ).toMatch(/livraison/);
-  });
-
-  it('attend la facture quand une autre personne paie, pas quand la responsable paie', () => {
-    const caisse = acteur('caisse', 'edit:expense-payment');
-    expect(blocagePaiement(depense({ statut: 'FACTUREE' }), caisse)).toBeNull();
-    expect(blocagePaiement(depense({ statut: 'VALIDEE' }), caisse)).toMatch(
-      /Ajoutez d'abord la facture/,
-    );
-    expect(
-      blocagePaiement(
-        depense({ statut: 'FACTUREE' }),
-        acteur('initiateur', 'edit:expense-payment'),
-      ),
-    ).toMatch(/vous avez demandé/i);
-    for (const statut of [
-      'VALIDEE',
-      'RECEPTIONNEE',
-      'FACTUREE',
-      'PAYEE_PARTIELLEMENT',
-    ])
-      expect(blocagePaiement(depense({ statut }), responsable())).toBeNull();
-    // Elle paie aussi ce qu'elle a demandé ou accepté.
-    expect(
-      blocagePaiement(
-        depense({ statut: 'VALIDEE', validation1ParId: 'initiateur' }),
-        responsable('initiateur'),
-      ),
-    ).toBeNull();
-    for (const statut of ['SOUMISE', 'PAYEE', 'ANNULEE'])
-      expect(blocagePaiement(depense({ statut }), responsable())).toMatch(
-        /ne se paie pas maintenant/,
-      );
-    expect(
-      blocagePaiement(depense({ statut: 'FACTUREE' }), acteur('x')),
-    ).toMatch(/pas le droit de payer/);
-  });
-
   it("réserve l'annulation après paiement à la responsable des finances", () => {
     const valideur = acteur('v1', 'edit:expense-approval');
-    for (const statut of ['PAYEE', 'PAYEE_PARTIELLEMENT']) {
-      const payee = depense({ statut, totalPaye: 10 });
+    for (const payee of [
+      depense({ statut: 'PAYEE', totalPaye: 10 }),
+      depense({ statut: 'PAYEE_PARTIELLEMENT', totalPaye: 10 }),
+    ]) {
       expect(blocageAnnulation(payee, valideur)).toMatch(/déjà payée/);
       expect(blocageAnnulation(payee, acteur('initiateur'))).toMatch(
         /déjà payée/,
@@ -223,17 +158,18 @@ describe('règles du circuit de dépense', () => {
         blocageAnnulation({ ...payee, anneeTerminee: true }, responsable()),
       ).toMatch(/terminée/);
     }
+    // Pas encore payée : la personne qui l'a demandée, ou qui donne les accords.
+    for (const qui of [acteur('initiateur'), valideur, responsable()])
+      expect(blocageAnnulation(depense(), qui)).toBeNull();
+    expect(blocageAnnulation(depense(), acteur('tiers'))).toMatch(
+      /ne peut être annulée que par/,
+    );
     expect(
-      blocageAnnulation(depense({ statut: 'VALIDEE' }), acteur('initiateur')),
-    ).toMatch(/donne les accords/);
-    expect(
-      blocageAnnulation(depense({ statut: 'VALIDEE' }), valideur),
-    ).toBeNull();
-    expect(blocageAnnulation(depense(), acteur('initiateur'))).toBeNull();
-    expect(blocageAnnulation(depense(), responsable())).toBeNull();
-    expect(
-      blocageAnnulation(depense({ statut: 'ANNULEE' }), responsable()),
-    ).toMatch(/ne peut plus/);
+      blocageAnnulation(
+        depense({ statut: 'ANNULEE', totalPaye: 10 }),
+        responsable(),
+      ),
+    ).toMatch(/déjà annulée/);
   });
 
   it("ne propose à l'écran que les actions réellement permises", () => {
@@ -246,18 +182,16 @@ describe('règles du circuit de dépense', () => {
       soumettre: true,
       valider: false,
       validerPaie: false,
-      payer: false,
       annuler: true,
     });
     expect(actionsPossibles(depense(), responsable())).toMatchObject({
       valider: true,
       validerPaie: true,
-      payer: false,
       annuler: true,
     });
     expect(
       actionsPossibles(depense({ statut: 'PAYEE' }), responsable()),
-    ).toMatchObject({ valider: false, payer: false, annuler: true });
+    ).toMatchObject({ valider: false, validerPaie: false, annuler: true });
   });
 
   it("n'explique un refus qu'à la personne qui a ce rôle", () => {
@@ -270,13 +204,13 @@ describe('règles du circuit de dépense', () => {
         .blocageValidation,
     ).toMatch(/déjà donné/);
     // Aux autres, l'écran dit seulement qui doit agir.
-    for (const statut of ['SOUMISE', 'VALIDATION_FINALE', 'FACTUREE'])
+    for (const statut of ['SOUMISE', 'VALIDATION_FINALE'])
       expect(
         actionsPossibles(
           depense({ statut }),
           acteur('initiateur', 'edit:expenses'),
-        ),
-      ).toMatchObject({ blocageValidation: null, blocagePaiement: null });
+        ).blocageValidation,
+      ).toBeNull();
   });
 
   it('refuse les montants nuls, négatifs ou trop précis', () => {
@@ -284,51 +218,5 @@ describe('règles du circuit de dépense', () => {
     expect(() => parseMontant('0', 'Montant')).toThrow();
     expect(() => parseMontant('-5', 'Montant')).toThrow();
     expect(() => parseMontant('1.234', 'Montant')).toThrow();
-  });
-
-  it("dit pour chaque étape si l'acteur peut la faire", () => {
-    const caisse = acteur('caisse', 'edit:expense-payment');
-    const chef = acteur('chef', 'edit:expense-approval');
-    expect(blocageEtape(depense(), chef)).toBeNull();
-    expect(blocageEtape(depense(), responsable())).toBeNull();
-    expect(blocageEtape(depense(), caisse)).toMatch(/pas le droit/);
-    // La livraison se note par la personne qui a demandé, ou par la caisse.
-    const acceptee = depense({ statut: 'VALIDEE', validation1ParId: 'chef' });
-    expect(blocageEtape(acceptee, acteur('initiateur'))).toBeNull();
-    expect(blocageEtape(acceptee, caisse)).toBeNull();
-    expect(blocageEtape(acceptee, responsable())).toBeNull();
-    expect(blocageEtape(acceptee, chef)).toMatch(/livraison/);
-    // Sans livraison à attendre, l'étape suivante est la facture.
-    const sansLivraison = depense({
-      statut: 'VALIDEE',
-      livraisonRequise: false,
-    });
-    expect(blocageEtape(sansLivraison, acteur('initiateur'))).toMatch(
-      /pas le droit de payer/,
-    );
-    expect(blocageEtape(sansLivraison, caisse)).toBeNull();
-    expect(blocageEtape(depense({ statut: 'FACTUREE' }), caisse)).toBeNull();
-    // Une demande pas envoyée ou déjà payée n'attend personne.
-    for (const statut of ['BROUILLON', 'REJETEE', 'PAYEE', 'ANNULEE'])
-      expect(blocageEtape(depense({ statut }), caisse)).toBeUndefined();
-  });
-
-  it("nomme l'étape suivante du circuit", () => {
-    const etapes = (livraisonRequise: boolean) =>
-      [
-        'SOUMISE',
-        'VALIDATION_FINALE',
-        'VALIDEE',
-        'RECEPTIONNEE',
-        'FACTUREE',
-        'PAYEE_PARTIELLEMENT',
-        'PAYEE',
-      ].map((statut) => etapeSuivante(depense({ statut, livraisonRequise })));
-    const [accord, fin] = [
-      ['ACCORD', 'ACCORD'],
-      ['FACTURE', 'PAIEMENT', 'PAIEMENT', null],
-    ];
-    expect(etapes(true)).toEqual([...accord, 'LIVRAISON', ...fin]);
-    expect(etapes(false)).toEqual([...accord, 'FACTURE', ...fin]);
   });
 });

@@ -17,23 +17,18 @@ import {
   actionsPossibles,
   blocageAnnulation,
   blocageDepenseFaite,
-  blocageEtape,
-  blocageFacture,
-  blocagePaiement,
-  blocageReception,
   blocageValidation,
   DepenseCircuit,
   estDansLeFutur,
-  EtapeDepense,
-  etapeSuivante,
   exiger,
+  montantRetenu,
   niveauxRequis,
   parseDate,
   parseMontant,
   peut,
   ReglesFinance,
   roundMoney,
-  STATUTS_A_EXECUTER,
+  STATUTS_A_VALIDER,
   texteOptionnel,
   texteRequis,
   validerPaie,
@@ -111,10 +106,8 @@ type DepenseResume = {
   niveauxRequis: number;
   initiateurId: string;
   validation1ParId: string | null;
-  validation2ParId: string | null;
   montant: unknown;
   montantFacture: unknown;
-  categorie: { livraisonRequise: boolean };
   exercice?: { cloture: boolean } | null;
   decaissements: Array<{ montant: unknown }>;
 };
@@ -151,10 +144,6 @@ export class DepensesService {
       niveauxRequis: depense.niveauxRequis,
       initiateurId: depense.initiateurId,
       validation1ParId: depense.validation1ParId,
-      validation2ParId: depense.validation2ParId,
-      montant: depense.montant,
-      montantFacture: depense.montantFacture,
-      livraisonRequise: depense.categorie.livraisonRequise,
       totalPaye: roundMoney(
         depense.decaissements.reduce(
           (total, item) => total + Number(item.montant),
@@ -167,15 +156,17 @@ export class DepensesService {
 
   private presenter<T extends DepenseResume>(depense: T, acteur: Acteur) {
     const circuit = this.circuit(depense);
-    const aPayer = Number(depense.montantFacture ?? depense.montant);
     return {
       ...depense,
       totalPaye: circuit.totalPaye.toFixed(2),
-      resteAPayer: roundMoney(Math.max(0, aPayer - circuit.totalPaye)).toFixed(
-        2,
-      ),
+      resteAPayer: Math.max(0, this.reste(depense, circuit)).toFixed(2),
       actions: actionsPossibles(circuit, acteur),
     };
+  }
+
+  /** Ce qui sort en validant : tout, ou ce qui n'était pas encore payé. */
+  private reste(depense: DepenseResume, { totalPaye }: DepenseCircuit) {
+    return roundMoney(montantRetenu(depense) - totalPaye);
   }
 
   async findAll(
@@ -255,12 +246,14 @@ export class DepensesService {
 
   // File d'attente du valideur : uniquement les niveaux qui lui sont attribués.
   async aValider(acteur: Acteur) {
-    const statuts: StatutDepense[] = [
-      ...(peut(acteur, 'view:expense-approval') ? ['SOUMISE' as const] : []),
-      ...(peut(acteur, 'view:expense-final-approval')
-        ? ['VALIDATION_FINALE' as const]
-        : []),
-    ];
+    const statuts = STATUTS_A_VALIDER.filter((statut) =>
+      peut(
+        acteur,
+        statut === 'VALIDATION_FINALE'
+          ? 'view:expense-final-approval'
+          : 'view:expense-approval',
+      ),
+    );
     const depenses = await this.prisma.depense.findMany({
       where: { statut: { in: statuts } },
       include: RESUME,
@@ -269,39 +262,21 @@ export class DepensesService {
     return depenses.map((depense) => this.presenter(depense, acteur));
   }
 
-  async aExecuter(acteur: Acteur) {
-    const depenses = await this.prisma.depense.findMany({
-      where: {
-        statut: { in: [...STATUTS_A_EXECUTER] },
-        // Sans rôle de contrôle, on ne suit que ses propres demandes.
-        ...(voitTout(acteur) ? {} : { initiateurId: acteur.id }),
-      },
-      include: RESUME,
-      orderBy: { dateBonCommande: 'asc' },
-    });
-    return depenses.map((depense) => this.presenter(depense, acteur));
-  }
-
   async compteurs(acteur: Acteur) {
-    const count = (statuts: StatutDepense[], siennes = false) =>
+    const siennes = (statut: StatutDepense) =>
       this.prisma.depense.count({
-        where: {
-          statut: { in: statuts },
-          ...(siennes ? { initiateurId: acteur.id } : {}),
-        },
+        where: { statut, initiateurId: acteur.id },
       });
-    const [brouillons, rejetees, enAttente, aExecuter] = await Promise.all([
-      count(['BROUILLON'], true),
-      count(['REJETEE'], true),
+    const [brouillons, rejetees, enAttente] = await Promise.all([
+      siennes('BROUILLON'),
+      siennes('REJETEE'),
       this.aValider(acteur),
-      peut(acteur, 'edit:expense-payment') ? count([...STATUTS_A_EXECUTER]) : 0,
     ]);
     return {
       brouillons,
       rejetees,
       // Seulement ce qu'il peut décider lui-même : le même nombre qu'à l'écran.
       aValider: enAttente.filter((depense) => depense.actions.valider).length,
-      aExecuter,
     };
   }
 
@@ -333,10 +308,16 @@ export class DepensesService {
       : null;
     const aEnvoyer =
       depense.statut === 'BROUILLON' && depense.initiateurId === acteur.id;
+    const circuit = this.circuit(depense);
     return {
       ...this.presenter(depense, acteur),
       manques: aEnvoyer ? (await this.avantEnvoi(depense, regles)).manques : [],
-      ...(await this.suite(this.circuit(depense))),
+      // Ceux qui peuvent la valider maintenant, pour savoir à qui parler.
+      attend: STATUTS_A_VALIDER.some((statut) => statut === depense.statut)
+        ? await this.finances.nomsDeCeuxQui(
+            (compte) => blocageValidation(circuit, compte) === null,
+          )
+        : [],
       // Budget restant de la catégorie avant cette dépense : aide à la décision.
       budget: budget
         ? {
@@ -344,28 +325,6 @@ export class DepensesService {
             disponibleAvant: budget.disponible.toFixed(2),
           }
         : null,
-    };
-  }
-
-  // L'étape suivante et ceux qui peuvent la faire, pour savoir à qui parler.
-  // Payer règle tout : la livraison et la facture ne sont nommées que si
-  // personne ne peut encore payer.
-  private async suite(
-    circuit: DepenseCircuit,
-  ): Promise<{ etape: EtapeDepense | null; attend: string[] }> {
-    const etape = etapeSuivante(circuit);
-    if (!etape) return { etape: null, attend: [] };
-    if (etape !== 'ACCORD') {
-      const payeurs = await this.finances.nomsDeCeuxQui(
-        (compte) => blocagePaiement(circuit, compte) === null,
-      );
-      if (payeurs.length) return { etape: 'PAIEMENT', attend: payeurs };
-    }
-    return {
-      etape,
-      attend: await this.finances.nomsDeCeuxQui(
-        (compte) => blocageEtape(circuit, compte) === null,
-      ),
     };
   }
 
@@ -432,7 +391,7 @@ export class DepensesService {
 
   private async numero(
     transaction: Transaction,
-    prefixe: 'DA' | 'BC' | 'DEC',
+    prefixe: 'DA' | 'DEC',
   ): Promise<string> {
     const cle = `${prefixe}-${new Date().getFullYear()}`;
     const sequence = await transaction.sequenceNumero.upsert({
@@ -846,8 +805,8 @@ export class DepensesService {
 
   // ---------- Validation ----------
 
-  // Donner son accord. La responsable des finances dit en même temps comment
-  // c'est payé : dès qu'elle valide, l'argent est sorti.
+  // Valider, c'est payer : on dit quand et comment, et l'argent est sorti. Seul
+  // le premier de deux accords ne paie rien : le deuxième validera et paiera.
   async valider(
     id: string,
     body: Record<string, unknown>,
@@ -861,81 +820,57 @@ export class DepensesService {
       throw new ConflictException(
         "L'année de budget de cette dépense est terminée : annulez-la, puis refaites la demande",
       );
-    const note = texteOptionnel(body.commentaire);
-    const paiement = body.mode ? this.lirePaiement(body) : null;
-    if (paiement && !validerPaie(circuit, acteur))
+    const paie = validerPaie(circuit, acteur);
+    if (body.mode && !paie)
       throw new ConflictException(
-        'Cette dépense ne se paie pas en la validant : rouvrez-la pour voir où elle en est',
+        "Il faut encore l'accord d'une deuxième personne : c'est elle qui dira comment la dépense est payée",
       );
+    const paiement = paie ? this.lirePaiement(body) : null;
+    const note = texteOptionnel(body.commentaire);
     const preuve = paiement
       ? await this.garderPreuve(fichier, depense.numero)
       : null;
+    const montant = this.reste(depense, circuit);
     const maintenant = new Date();
-    await this.prisma.$transaction(async (transaction) => {
-      const premier = depense.statut === 'SOUMISE';
-      // Ce que demande la responsable des finances n'attend personne d'autre.
-      const finale =
-        !premier ||
-        depense.niveauxRequis === 1 ||
-        depense.initiateurId === acteur.id;
-      const statut: StatutDepense = paiement
-        ? 'PAYEE'
-        : finale
-          ? 'VALIDEE'
-          : 'VALIDATION_FINALE';
-      await this.transition(transaction, id, [depense.statut], {
-        statut,
-        ...(premier
+    const accord =
+      depense.statut === 'SOUMISE'
+        ? {
+            validation1ParId: acteur.id,
+            validation1ParNom: acteur.nom,
+            dateValidation1: maintenant,
+          }
+        : depense.statut === 'VALIDATION_FINALE'
           ? {
-              validation1ParId: acteur.id,
-              validation1ParNom: acteur.nom,
-              dateValidation1: maintenant,
-            }
-          : {
               validation2ParId: acteur.id,
               validation2ParNom: acteur.nom,
               dateValidation2: maintenant,
-            }),
-        // La validation finale engage la dépense : le bon de commande est émis,
-        // sauf si elle est déjà payée.
-        ...(finale && !paiement
-          ? {
-              numeroBonCommande: await this.numero(transaction, 'BC'),
-              dateBonCommande: maintenant,
             }
-          : {}),
+          : {};
+    await this.prisma.$transaction(async (transaction) => {
+      const statut: StatutDepense = paiement ? 'PAYEE' : 'VALIDATION_FINALE';
+      await this.transition(transaction, id, [depense.statut], {
+        statut,
+        ...accord,
       });
-      if (paiement) {
-        const montant = Number(depense.montant);
-        const numero = await this.sortirArgent(
+      const numero =
+        paiement &&
+        (await this.sortirArgent(
           transaction,
           id,
           montant,
           paiement,
           preuve,
           acteur,
-        );
-        await this.tracer(
-          transaction,
-          id,
-          `Validée et payée : ${montant.toLocaleString('fr-FR')} F (${numero})`,
-          statut,
-          acteur,
-          note ?? paiement.reference,
-        );
-        return;
-      }
+        ));
       await this.tracer(
         transaction,
         id,
-        premier
-          ? finale
-            ? 'Acceptée, bon de commande prêt'
-            : 'Premier accord donné'
-          : 'Deuxième accord donné, bon de commande prêt',
+        numero
+          ? `Validée et payée : ${montant.toLocaleString('fr-FR')} F (${numero})`
+          : 'Premier accord donné',
         statut,
         acteur,
-        note,
+        note ?? paiement?.reference,
       );
     });
     return this.findOne(id, acteur);
@@ -943,7 +878,13 @@ export class DepensesService {
 
   async rejeter(id: string, motif: unknown, acteur: Acteur) {
     const depense = await this.charger(id, acteur);
-    exiger(blocageValidation(this.circuit(depense), acteur));
+    const circuit = this.circuit(depense);
+    exiger(blocageValidation(circuit, acteur));
+    // Une dépense d'avant, payée en partie : l'argent déjà sorti se retire en l'annulant.
+    if (circuit.totalPaye > 0)
+      throw new ConflictException(
+        'Une partie de cette dépense est déjà payée : annulez-la au lieu de la refuser',
+      );
     const motifRejet = texteRequis(motif, 'La raison du refus', 10, 500);
     await this.prisma.$transaction(async (transaction) => {
       await this.transition(transaction, id, [depense.statut], {
@@ -1017,206 +958,6 @@ export class DepensesService {
         'ANNULEE',
         acteur,
         motifAnnulation,
-      );
-    });
-    return this.findOne(id, acteur);
-  }
-
-  // ---------- Exécution ----------
-
-  async reception(
-    id: string,
-    body: Record<string, unknown>,
-    fichier: FichierRecu | undefined,
-    acteur: Acteur,
-  ) {
-    const depense = await this.charger(id, acteur);
-    exiger(blocageReception(this.circuit(depense), acteur));
-    const numeroBonLivraison = texteRequis(
-      body.numeroBonLivraison,
-      'Le numéro du bon de livraison',
-      1,
-      80,
-    );
-    const dateReception = parseDate(
-      body.dateReception,
-      'La date de la livraison',
-    );
-    if (estDansLeFutur(dateReception))
-      throw new BadRequestException(
-        "La date de la livraison n'est pas encore passée",
-      );
-    const conforme = String(body.conforme) === 'true';
-    const commentaire = conforme
-      ? texteOptionnel(body.commentaire)
-      : texteRequis(body.commentaire, 'Le problème de la livraison', 10, 500);
-    const heberge = await this.cloudinary.envoyer(
-      this.cloudinary.verifier(fichier, 'Bon de livraison'),
-      `ipaim/depenses/${depense.numero}`,
-    );
-    await this.prisma.$transaction(async (transaction) => {
-      // Une livraison non conforme est consignée, mais la dépense n'avance pas.
-      const statut: StatutDepense = conforme ? 'RECEPTIONNEE' : 'VALIDEE';
-      await this.transition(
-        transaction,
-        id,
-        ['VALIDEE'],
-        conforme
-          ? {
-              statut,
-              numeroBonLivraison,
-              dateReception,
-              receptionParId: acteur.id,
-              receptionParNom: acteur.nom,
-              receptionConforme: true,
-              receptionCommentaire: commentaire,
-            }
-          : { receptionConforme: false, receptionCommentaire: commentaire },
-      );
-      await transaction.depensePiece.create({
-        data: {
-          depenseId: id,
-          type: 'BON_LIVRAISON',
-          ...heberge,
-          ajouteParId: acteur.id,
-          ajouteParNom: acteur.nom,
-        },
-      });
-      await this.tracer(
-        transaction,
-        id,
-        conforme
-          ? `Livraison reçue, bon n° ${numeroBonLivraison}`
-          : `Livraison refusée, bon n° ${numeroBonLivraison}`,
-        statut,
-        acteur,
-        commentaire,
-      );
-    });
-    return this.findOne(id, acteur);
-  }
-
-  async facture(
-    id: string,
-    body: Record<string, unknown>,
-    fichier: FichierRecu | undefined,
-    acteur: Acteur,
-  ) {
-    const depense = await this.charger(id, acteur);
-    exiger(blocageFacture(this.circuit(depense), acteur));
-    const numeroFacture = texteRequis(
-      body.numeroFacture,
-      'Le numéro de la facture',
-      1,
-      80,
-    );
-    const dateFacture = parseDate(body.dateFacture, 'La date de la facture');
-    if (estDansLeFutur(dateFacture))
-      throw new BadRequestException(
-        "La date de la facture n'est pas encore passée",
-      );
-    const montantFacture = parseMontant(
-      body.montantFacture,
-      'Le montant de la facture',
-    );
-    // On ne paie jamais plus que ce qui a été validé et commandé.
-    if (montantFacture > Number(depense.montant))
-      throw new BadRequestException(
-        `La facture est plus grande que le montant accepté (${Number(depense.montant).toLocaleString('fr-FR')} F) : faites une autre demande pour le reste`,
-      );
-    const doublon = await this.prisma.depense.findFirst({
-      where: {
-        id: { not: id },
-        fournisseurId: depense.fournisseurId,
-        numeroFacture: { equals: numeroFacture, mode: 'insensitive' },
-        statut: { not: 'ANNULEE' },
-      },
-      select: { numero: true },
-    });
-    if (doublon)
-      throw new ConflictException(
-        `Cette facture est déjà utilisée pour la dépense ${doublon.numero}`,
-      );
-    const heberge = await this.cloudinary.envoyer(
-      this.cloudinary.verifier(fichier, 'Facture'),
-      `ipaim/depenses/${depense.numero}`,
-    );
-    await this.prisma.$transaction(async (transaction) => {
-      await this.transition(transaction, id, [depense.statut], {
-        statut: 'FACTUREE',
-        numeroFacture,
-        dateFacture,
-        montantFacture: montantFacture.toFixed(2),
-        factureParId: acteur.id,
-        factureParNom: acteur.nom,
-      });
-      await transaction.depensePiece.create({
-        data: {
-          depenseId: id,
-          type: 'FACTURE',
-          ...heberge,
-          ajouteParId: acteur.id,
-          ajouteParNom: acteur.nom,
-        },
-      });
-      await this.tracer(
-        transaction,
-        id,
-        `Facture n° ${numeroFacture} de ${montantFacture.toLocaleString('fr-FR')} F`,
-        'FACTUREE',
-        acteur,
-      );
-    });
-    return this.findOne(id, acteur);
-  }
-
-  async decaisser(
-    id: string,
-    body: Record<string, unknown>,
-    fichier: FichierRecu | undefined,
-    acteur: Acteur,
-  ) {
-    const depense = await this.charger(id, acteur);
-    const circuit = this.circuit(depense);
-    exiger(blocagePaiement(circuit, acteur));
-    const montant = parseMontant(body.montant, 'Le montant payé');
-    const reste = roundMoney(
-      Number(depense.montantFacture ?? depense.montant) - circuit.totalPaye,
-    );
-    if (montant > reste)
-      throw new BadRequestException(
-        `Il ne reste que ${reste.toLocaleString('fr-FR')} F à payer`,
-      );
-    const paiement = this.lirePaiement(body);
-    const preuve = await this.garderPreuve(fichier, depense.numero);
-    await this.prisma.$transaction(async (transaction) => {
-      const solde = roundMoney(reste - montant) === 0;
-      const statut: StatutDepense = solde ? 'PAYEE' : 'PAYEE_PARTIELLEMENT';
-      await this.transition(transaction, id, [depense.statut], { statut });
-      // Recalcul sous verrou : deux caissiers ne peuvent pas payer deux fois.
-      const dejaPaye = await transaction.decaissement.aggregate({
-        where: { depenseId: id },
-        _sum: { montant: true },
-      });
-      if (roundMoney(Number(dejaPaye._sum.montant ?? 0)) !== circuit.totalPaye)
-        throw new ConflictException(
-          "Quelqu'un vient de payer cette dépense : rouvrez-la pour voir ce qui reste",
-        );
-      const numero = await this.sortirArgent(
-        transaction,
-        id,
-        montant,
-        paiement,
-        preuve,
-        acteur,
-      );
-      await this.tracer(
-        transaction,
-        id,
-        `${solde ? 'Payée en entier' : 'Payée en partie'} : ${montant.toLocaleString('fr-FR')} F (${numero})`,
-        statut,
-        acteur,
-        paiement.reference,
       );
     });
     return this.findOne(id, acteur);

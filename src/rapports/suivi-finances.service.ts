@@ -3,7 +3,11 @@ import type { Fiche } from '../audit/cibles';
 import type { Acteur } from '../common/acteur';
 import { duMois } from '../common/heure-locale';
 import { parseDate, parseNombre } from '../common/saisie';
-import { PAIEMENTS_COMPTES } from '../depenses/depenses.rules';
+import {
+  montantRetenu,
+  PAIEMENTS_COMPTES,
+  STATUTS_A_VALIDER,
+} from '../depenses/depenses.rules';
 import { situationsScolarite } from '../frais-scolarite/frais-scolarite.situation';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -284,20 +288,9 @@ export class SuiviFinancesService {
     const [operations, { depart, report }, demandes] = await Promise.all([
       this.operations(gte, lt, especes),
       this.report(gte, especes),
-      // Dépenses demandées mais pas encore payées : elles ne sont pas au journal.
+      // Dépenses demandées mais pas encore validées : l'argent n'est pas sorti.
       this.prisma.depense.findMany({
-        where: {
-          statut: {
-            in: [
-              'SOUMISE',
-              'VALIDATION_FINALE',
-              'VALIDEE',
-              'RECEPTIONNEE',
-              'FACTUREE',
-              'PAYEE_PARTIELLEMENT',
-            ],
-          },
-        },
+        where: { statut: { in: [...STATUTS_A_VALIDER] } },
         select: {
           id: true,
           numero: true,
@@ -308,22 +301,29 @@ export class SuiviFinancesService {
           initiateurNom: true,
           dateCreation: true,
           dateSoumission: true,
-          categorie: { select: { nom: true, livraisonRequise: true } },
+          categorie: { select: { nom: true } },
           decaissements: { select: { montant: true } },
         },
         orderBy: { dateCreation: 'asc' },
       }),
     ]);
 
-    // Ce qui reste à payer d'une dépense : la facture (ou la demande) moins ce qui est déjà réglé.
-    const reste = (item: (typeof demandes)[number]) =>
-      arrondir(
-        Number(item.montantFacture ?? item.montant) -
-          item.decaissements.reduce(
-            (paye, decaissement) => paye + Number(decaissement.montant),
-            0,
-          ),
-      );
+    // Ce qui sortira quand elles seront validées.
+    const nonPayees = demandes.map((item) => ({
+      id: item.id,
+      numero: item.numero,
+      objet: item.objet,
+      statut: item.statut,
+      categorie: item.categorie.nom,
+      demandeParNom: item.initiateurNom,
+      date: item.dateSoumission ?? item.dateCreation,
+      reste: arrondir(
+        item.decaissements.reduce(
+          (reste, { montant }) => reste - Number(montant),
+          montantRetenu(item),
+        ),
+      ),
+    }));
     const somme = (liste: Operation[]) =>
       arrondir(liste.reduce((total, item) => total + item.montant, 0));
     const entrees = operations.filter((item) => item.sens === 'ENTREE');
@@ -363,26 +363,12 @@ export class SuiviFinancesService {
         : null,
       aConfirmer: somme(entrees.filter((item) => item.aConfirmer)),
       depensesNonPayees: {
-        nombre: demandes.length,
-        aValider: demandes.filter((item) =>
-          ['SOUMISE', 'VALIDATION_FINALE'].includes(item.statut),
-        ).length,
+        nombre: nonPayees.length,
         montant: arrondir(
-          demandes.reduce((total, item) => total + reste(item), 0),
+          nonPayees.reduce((total, { reste }) => total + reste, 0),
         ),
         // Pour les montrer d'un clic : qui les a demandées, où elles en sont.
-        liste: demandes.map((item) => ({
-          id: item.id,
-          numero: item.numero,
-          objet: item.objet,
-          statut: item.statut,
-          categorie: item.categorie.nom,
-          livraisonRequise: item.categorie.livraisonRequise,
-          demandeParNom: item.initiateurNom,
-          date: item.dateSoumission ?? item.dateCreation,
-          montant: Number(item.montantFacture ?? item.montant),
-          reste: reste(item),
-        })),
+        liste: nonPayees,
       },
       parNature: [...parNature.values()].sort(
         (premier, second) => second.total - premier.total,

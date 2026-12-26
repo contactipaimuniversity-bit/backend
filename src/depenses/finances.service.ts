@@ -16,33 +16,29 @@ import {
   ReglesFinance,
   roundMoney,
   saisie,
-  STATUTS_A_EXECUTER,
-  STATUTS_ENGAGES,
-  STATUTS_RESERVES,
+  STATUTS_A_VALIDER,
   texteOptionnel,
   texteRequis,
   tientLesFinances,
 } from './depenses.rules';
 
 const PARAMETRES_ID = 'finance';
-/** Les dépenses qui attendent encore un accord ou un paiement. */
-const PAS_FINIES = {
-  statut: { in: [...STATUTS_RESERVES, ...STATUTS_A_EXECUTER] },
-};
+/** Les dépenses qui attendent encore d'être validées. */
+const PAS_FINIES = { statut: { in: [...STATUTS_A_VALIDER] } };
 
 // Catégories proposées à la première utilisation ; l'établissement les adapte.
-const CATEGORIES_INITIALES: Array<[string, boolean]> = [
-  ['Fournitures de bureau', true],
-  ['Matériel et équipement', true],
-  ['Matériel pédagogique', true],
-  ['Entretien et réparations', true],
-  ['Prestations de service', true],
-  ['Loyer et charges locatives', false],
-  ['Eau, électricité et internet', false],
-  ['Salaires et honoraires', false],
-  ['Transport et missions', false],
-  ['Communication et publicité', false],
-  ['Impôts et taxes', false],
+const CATEGORIES_INITIALES = [
+  'Fournitures de bureau',
+  'Matériel et équipement',
+  'Matériel pédagogique',
+  'Entretien et réparations',
+  'Prestations de service',
+  'Loyer et charges locatives',
+  'Eau, électricité et internet',
+  'Salaires et honoraires',
+  'Transport et missions',
+  'Communication et publicité',
+  'Impôts et taxes',
 ];
 
 type Transaction = Parameters<Parameters<PrismaService['$transaction']>[0]>[0];
@@ -78,10 +74,7 @@ export class FinancesService {
         });
         if ((await transaction.categorieDepense.count()) === 0)
           await transaction.categorieDepense.createMany({
-            data: CATEGORIES_INITIALES.map(([nom, livraisonRequise]) => ({
-              nom,
-              livraisonRequise,
-            })),
+            data: CATEGORIES_INITIALES.map((nom) => ({ nom })),
           });
         return created;
       });
@@ -95,22 +88,17 @@ export class FinancesService {
   }
 
   // Les règles, avec les personnes qu'elles concernent : qui tient les
-  // finances, qui donne son accord, qui paie.
+  // finances, qui valide, qui donne le deuxième accord.
   async parametresEtPersonnes() {
-    const [parametres, finances, accord, deuxiemeAccord, paiement] =
-      await Promise.all([
-        this.parametres(),
-        this.nomsDeCeuxQui(tientLesFinances),
-        this.nomsDeCeuxQui((compte) => peut(compte, 'edit:expense-approval')),
-        this.nomsDeCeuxQui((compte) =>
-          peut(compte, 'edit:expense-final-approval'),
-        ),
-        this.nomsDeCeuxQui((compte) => peut(compte, 'edit:expense-payment')),
-      ]);
-    return {
-      ...parametres,
-      qui: { finances, accord, deuxiemeAccord, paiement },
-    };
+    const [parametres, finances, accord, deuxiemeAccord] = await Promise.all([
+      this.parametres(),
+      this.nomsDeCeuxQui(tientLesFinances),
+      this.nomsDeCeuxQui((compte) => peut(compte, 'edit:expense-approval')),
+      this.nomsDeCeuxQui((compte) =>
+        peut(compte, 'edit:expense-final-approval'),
+      ),
+    ]);
+    return { ...parametres, qui: { finances, accord, deuxiemeAccord } };
   }
 
   async regles(): Promise<ReglesFinance> {
@@ -196,13 +184,10 @@ export class FinancesService {
     return numero;
   }
 
-  async createCategorie(body: { nom?: unknown; livraisonRequise?: unknown }) {
+  async createCategorie(body: { nom?: unknown }) {
     try {
       return await this.prisma.categorieDepense.create({
-        data: {
-          nom: texteRequis(body.nom, 'Le nom de la catégorie', 2, 120),
-          livraisonRequise: body.livraisonRequise !== false,
-        },
+        data: { nom: texteRequis(body.nom, 'Le nom de la catégorie', 2, 120) },
       });
     } catch (error) {
       if (isUniqueConstraintViolation(error))
@@ -215,7 +200,6 @@ export class FinancesService {
     id: string,
     body: {
       nom?: unknown;
-      livraisonRequise?: unknown;
       actif?: unknown;
       compteNumero?: unknown;
     },
@@ -231,9 +215,6 @@ export class FinancesService {
         data: {
           ...(body.nom !== undefined
             ? { nom: texteRequis(body.nom, 'Le nom de la catégorie', 2, 120) }
-            : {}),
-          ...(body.livraisonRequise !== undefined
-            ? { livraisonRequise: body.livraisonRequise === true }
             : {}),
           ...(body.compteNumero !== undefined
             ? {
@@ -310,7 +291,7 @@ export class FinancesService {
         _count: { select: { depenses: { where: PAS_FINIES } } },
       },
     });
-    // Ce qu'il reste à payer ou à annuler avant de pouvoir terminer l'année.
+    // Ce qu'il reste à valider ou à annuler avant de pouvoir terminer l'année.
     return exercices.map(({ _count, ...exercice }) => ({
       ...exercice,
       depensesEnCours: _count.depenses,
@@ -404,7 +385,7 @@ export class FinancesService {
       });
       if (enCours > 0)
         throw new ConflictException(
-          `${enCours > 1 ? `${enCours} dépenses de cette année ne sont pas finies` : "Une dépense de cette année n'est pas finie"} : il faut les payer ou les annuler avant de terminer l'année`,
+          `Il reste ${enCours > 1 ? `${enCours} dépenses` : 'une dépense'} à valider ou à annuler avant de terminer l'année`,
         );
       // Les opérations pas encore passées en comptabilité y entrent avant la fermeture.
       await this.comptabilite.synchroniser();
@@ -428,7 +409,7 @@ export class FinancesService {
       where: {
         exerciceId,
         categorieId,
-        statut: { in: [...STATUTS_RESERVES, ...STATUTS_ENGAGES] },
+        statut: { in: [...STATUTS_A_VALIDER, 'PAYEE'] },
         ...(sansDepenseId ? { id: { not: sansDepenseId } } : {}),
       },
       select: {
@@ -442,17 +423,13 @@ export class FinancesService {
     let engage = 0;
     let paye = 0;
     for (const depense of depenses) {
-      const retenu = montantRetenu(depense);
       const decaisse = depense.decaissements.reduce(
         (total, item) => total + Number(item.montant),
         0,
       );
-      if ((STATUTS_RESERVES as readonly string[]).includes(depense.statut))
-        reserve += retenu;
-      else {
-        paye += decaisse;
-        engage += Math.max(0, retenu - decaisse);
-      }
+      paye += decaisse;
+      if (depense.statut !== 'PAYEE')
+        reserve += Math.max(0, montantRetenu(depense) - decaisse);
     }
     // La paie validée pèse sur la catégorie budgétaire qui lui est rattachée.
     const parametresRH = await client.parametresRH.findUnique({
