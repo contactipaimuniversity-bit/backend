@@ -129,7 +129,11 @@ export class UtilisateursService {
       );
     return this.prisma.utilisateur.update({
       where: { id },
-      data: { motDePasse: await bcrypt.hash(motDePasse, 12) },
+      // Les empreintes et visages activés avant ne doivent plus ouvrir ce compte.
+      data: {
+        motDePasse: await bcrypt.hash(motDePasse, 12),
+        empreintes: { deleteMany: {} },
+      },
       select: { id: true, nom: true, prenom: true, email: true },
     });
   }
@@ -395,7 +399,10 @@ export class UtilisateursService {
           prenom,
           email,
           ...(dto.nouveauMotDePasse
-            ? { motDePasse: await bcrypt.hash(dto.nouveauMotDePasse, 12) }
+            ? {
+                motDePasse: await bcrypt.hash(dto.nouveauMotDePasse, 12),
+                empreintes: { deleteMany: {} },
+              }
             : {}),
         },
         select: {

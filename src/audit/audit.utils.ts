@@ -1,5 +1,5 @@
 const SECRET_KEY =
-  /mot.?de.?passe|password|token|secret|code.?activation|^code$/i;
+  /mot.?de.?passe|password|token|secret|jeton|cle.?donnees|code.?activation|^code$/i;
 const MAX_STRING = 2000;
 
 // Copie sérialisable d'une valeur, sans les secrets : ce qui est journalisé

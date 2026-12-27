@@ -109,8 +109,27 @@ model Utilisateur {
 
   personnesCreees   Personne[]
   prospectsRelances ProspectRelance[]
+  empreintes        EmpreinteConnexion[]
 
   @@map("utilisateurs")
+}
+
+// Un appareil où un membre du personnel entre avec son empreinte ou son visage.
+// L'empreinte ne quitte jamais l'appareil ; tout changement de mot de passe les retire.
+model EmpreinteConnexion {
+  // Le numéro donné par l'appareil.
+  id                  String      @id
+  utilisateurId       String
+  utilisateur         Utilisateur @relation(fields: [utilisateurId], references: [id], onDelete: Cascade)
+  clePublique         Bytes
+  compteur            BigInt      @default(0)
+  // Clé des données gardées sur l'appareil, rendue seulement après une entrée réussie.
+  cleDonnees          String?
+  creeLe              DateTime    @default(now())
+  derniereUtilisation DateTime?
+
+  @@index([utilisateurId])
+  @@map("empreintes_connexion")
 }
 
 model Poste {

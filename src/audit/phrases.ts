@@ -790,7 +790,30 @@ const REGLES: Record<Rubrique, Regle[]> = {
       'Questions du site remises en ordre',
     ],
   ],
-  Connexions: [['POST', '/auth/login', 'Connexion']],
+  Connexions: [
+    ['POST', '/auth/login', 'Connexion'],
+    ['POST', '/auth/empreinte/entrer', 'Connexion par empreinte ou visage'],
+    [
+      'POST',
+      '/auth/empreinte/question',
+      'Connexion par empreinte ou visage commencée',
+    ],
+    [
+      'POST',
+      '/auth/empreinte/preparer',
+      'Activation de son empreinte ou de son visage commencée',
+    ],
+    [
+      'POST',
+      '/auth/empreinte',
+      'Son empreinte ou son visage activé sur un appareil',
+    ],
+    [
+      'DELETE',
+      '/auth/empreinte/:id',
+      "Son empreinte ou son visage retiré d'un appareil",
+    ],
+  ],
 };
 
 const GENRES = new Set<string>([

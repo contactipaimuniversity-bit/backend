@@ -1,6 +1,7 @@
 import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import bcrypt from 'bcryptjs';
+import type { Prisma } from '../../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { LoginDto } from './dto/login.dto';
 
@@ -35,6 +36,15 @@ export class AuthService {
       );
     }
 
+    return this.ouvrir(utilisateur);
+  }
+
+  /** Ouvre la connexion de quelqu'un déjà reconnu (mot de passe, empreinte ou visage). */
+  async ouvrir(
+    utilisateur: Prisma.UtilisateurGetPayload<{
+      include: { poste: { select: { id: true; nom: true } } };
+    }>,
+  ) {
     const payload = {
       sub: utilisateur.id,
       email: utilisateur.email,

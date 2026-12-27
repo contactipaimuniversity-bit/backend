@@ -146,7 +146,9 @@ export class AuditInterceptor implements NestInterceptor {
     },
   ) {
     const method = request.method.toUpperCase();
-    const isLogin = request.path === '/auth/login';
+    const isLogin =
+      request.path === '/auth/login' ||
+      request.path === '/auth/empreinte/entrer';
     const responseBody =
       result.body && typeof result.body === 'object'
         ? (result.body as Record<string, unknown>)
