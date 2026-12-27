@@ -1408,8 +1408,8 @@ suite('Gestion académique, RH, paie et comptabilité (e2e)', () => {
     const jourDit = `/rh/pointage/enseignants?date=${jour}`;
     const feuille = await api('scolarite').get(jourDit).expect(200);
     const ligne = (corps: Body, id: string) =>
-      [...corps.lignes, ...corps.exceptionnelles].find(
-        (item: Body) => item.seance?.id === id || item.creneauId === id,
+      [...corps.lignes, ...corps.exceptionnelles].find((item: Body) =>
+        [item.id, item.seance?.id, item.creneauId].includes(id),
       );
     expect(ligne(feuille.body, ids.seance).heuresFigees).toBe(true);
     if (horsCreneau) return;

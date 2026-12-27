@@ -375,7 +375,7 @@ export class InscriptionsService {
               statut: true,
               montantAttendu: true,
               paiements: { select: { montant: true } },
-              elementRequis: { select: { nom: true } },
+              elementRequis: { select: { nom: true, categorie: true } },
             },
           },
         },
@@ -393,7 +393,9 @@ export class InscriptionsService {
         elementsManquants: inscription.elementsDossier
           .filter(
             (element) =>
-              element.statut !== 'FOURNI' && element.statut !== 'SUBSTITUE',
+              element.elementRequis.categorie !== 'FRAIS' &&
+              element.statut !== 'FOURNI' &&
+              element.statut !== 'SUBSTITUE',
           )
           .map((element) => element.elementRequis.nom),
         obligationsImpayees: inscription.elementsDossier.flatMap((element) => {

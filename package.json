@@ -23,6 +23,7 @@
     "test:gestion": "node test/run-e2e.js gestion",
     "test:cartes": "node test/run-e2e.js cartes",
     "test:empreinte": "node test/run-e2e.js empreinte",
+    "test:frais-gratuits": "node test/run-e2e.js frais-gratuits",
     "test:metier": "node test/run-e2e.js depenses gestion",
     "sauvegarde:creer": "ts-node src/sauvegardes/cli.ts creer",
     "sauvegarde:tester": "ts-node src/sauvegardes/cli.ts tester",

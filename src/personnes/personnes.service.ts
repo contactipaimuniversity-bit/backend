@@ -315,6 +315,7 @@ export class PersonnesService {
         include: {
           elementRequis: true,
           elementSubstitutUtilise: true,
+          exception: true,
           paiements: { include: { echeance: true } },
         },
       });

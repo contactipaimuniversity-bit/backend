@@ -133,6 +133,16 @@ describe('requiredPermissionForRequest', () => {
     ).toEqual(['edit:payments']);
   });
 
+  it('keeps a free application fee to those who grant tuition favours', () => {
+    for (const [path, method] of [
+      ['/demandes-bourse/123/exceptions', 'POST'],
+      ['/demandes-bourse/123/exceptions/456', 'DELETE'],
+    ])
+      expect(requiredPermissionForRequest(path, method)).toEqual([
+        'edit:tuition-adjustments',
+      ]);
+  });
+
   it('does not apply module permissions to similarly prefixed routes', () => {
     expect(
       requiredPermissionForRequest('/personnes-archive', 'GET'),

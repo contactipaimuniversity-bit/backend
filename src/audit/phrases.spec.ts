@@ -82,6 +82,12 @@ describe('les phrases du journal', () => {
         .phrase;
     expect(decision('ACCEPTEE')).toBe('Bourse accordée');
     expect(decision('REFUSEE')).toBe('Bourse refusée');
+    const demande = (preparation?: object) =>
+      decrire(evenement('POST', '/demandes-bourse', { preparation })).phrase;
+    expect(demande()).toBe('Demande de bourse enregistrée');
+    expect(demande({ raisonGratuit: 'Enfant du personnel' })).toBe(
+      'Demande de bourse enregistrée, frais de dépôt gratuits',
+    );
     expect(
       decrire(evenement('POST', '/cartes', { inscriptionIds: ['a', 'b'] })),
     ).toMatchObject({ phrase: "2 cartes d'étudiant faites", cible: null });

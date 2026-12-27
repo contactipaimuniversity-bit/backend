@@ -12,6 +12,7 @@ import {
 } from '@nestjs/common';
 import type { AuthenticatedRequest } from '../auth/authenticated-request';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { acteurDe, peut } from '../common/acteur';
 import { dateSaisieLocale } from '../common/saisie-locale';
 import { MotifSuppressionDto } from '../corbeille/dto/motif-suppression.dto';
 import { CreateDemandeBourseDto } from './dto/create-demande-bourse.dto';
@@ -36,6 +37,7 @@ export class DemandesBourseController {
       createDto,
       request.user.sub,
       dateSaisieLocale(request),
+      peut(acteurDe(request), 'edit:tuition-adjustments'),
     );
   }
 
@@ -75,6 +77,27 @@ export class DemandesBourseController {
   @Get(':id/finance')
   findFinance(@Param('id') id: string) {
     return this.demandesBourseService.findFinance(id);
+  }
+
+  @Post(':id/exceptions')
+  rendreGratuit(
+    @Param('id') id: string,
+    @Body() body: { elementDossierId?: unknown; motif?: unknown },
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.demandesBourseService.rendreGratuit(
+      id,
+      body,
+      acteurDe(request).nom,
+    );
+  }
+
+  @Delete(':id/exceptions/:exceptionId')
+  retirerGratuit(
+    @Param('id') id: string,
+    @Param('exceptionId') exceptionId: string,
+  ) {
+    return this.demandesBourseService.retirerGratuit(id, exceptionId);
   }
 
   @Patch(':id/elements/:elementRequisId')

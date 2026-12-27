@@ -13,5 +13,7 @@ export class CreateDemandeBourseDto {
     typePaiement?: string;
     modePaiement?: string;
     elementId?: string;
+    /** Pourquoi ces frais sont gratuits pour cette personne (elle ne paie rien). */
+    raisonGratuit?: string;
   };
 }

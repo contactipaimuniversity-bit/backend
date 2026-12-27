@@ -196,6 +196,9 @@ export function requiredPermissionForRequest(
       : 'enrollments';
     return [`view:${area}`, 'view:certificates', 'view:payments'];
   }
+  // Rendre gratuits les frais d'un candidat est une faveur, comme les réductions d'un étudiant.
+  if (/^\/demandes-bourse\/[^/]+\/exceptions(\/[^/]+)?$/.test(normalizedPath))
+    return ['edit:tuition-adjustments'];
   if (
     isRead &&
     ['/types-bourse', '/elements-requis'].some(

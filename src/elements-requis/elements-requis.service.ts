@@ -177,7 +177,9 @@ export class ElementsRequisService {
       const element = await transaction.elementRequis.findUnique({
         where: { id },
         include: {
-          elementsDossier: { include: { paiements: { select: { id: true } } } },
+          elementsDossier: {
+            include: { exception: true, paiements: { select: { id: true } } },
+          },
           substituePour: { select: { id: true } },
           utiliseCommeSubstitutDans: { select: { id: true } },
         },

@@ -394,11 +394,9 @@ export class CorbeilleService {
       for (const inscription of inscriptions) {
         await this.restoreInscription(transaction, inscription, personneId);
       }
-      await this.restoreElements(
-        transaction,
-        snapshotRecords(data.elementsDossier),
-      );
-      await this.restoreExceptions(transaction, inscriptions);
+      const elements = snapshotRecords(data.elementsDossier);
+      await this.restoreElements(transaction, elements);
+      await this.restoreExceptions(transaction, inscriptions, elements);
       await this.restorePaiements(transaction, snapshotRecords(data.paiements));
     } else if (entry.type === 'DEMANDE_BOURSE') {
       const demande = snapshotRecord(data);
@@ -408,16 +406,14 @@ export class CorbeilleService {
       for (const inscription of inscriptions) {
         await this.restoreInscription(transaction, inscription, personneId);
       }
-      await this.restoreElements(
-        transaction,
-        uniqueRows([
-          ...snapshotRecords(demande.elementsDossier),
-          ...inscriptions.flatMap((inscription) =>
-            snapshotRecords(inscription.elementsDossier),
-          ),
-        ]),
-      );
-      await this.restoreExceptions(transaction, inscriptions);
+      const elements = uniqueRows([
+        ...snapshotRecords(demande.elementsDossier),
+        ...inscriptions.flatMap((inscription) =>
+          snapshotRecords(inscription.elementsDossier),
+        ),
+      ]);
+      await this.restoreElements(transaction, elements);
+      await this.restoreExceptions(transaction, inscriptions, elements);
       await this.restorePaiements(
         transaction,
         uniqueRows([
@@ -542,6 +538,7 @@ export class CorbeilleService {
         elementSubstitutUtiliseId: encoreLa(row, 'elementSubstitutUtiliseId'),
       })),
     );
+    await this.restoreExceptions(transaction, [], restaurables);
     for (const row of restaurables) {
       const paiementIds = stringIds(row.paiementIds);
       if (!paiementIds.length) continue;
@@ -639,10 +636,14 @@ export class CorbeilleService {
   private async restoreExceptions(
     transaction: Client,
     inscriptions: SnapshotRecord[],
+    elements: SnapshotRecord[] = [],
   ) {
-    const exceptions = inscriptions.flatMap((inscription) =>
-      snapshotRecords(inscription.exceptionsScolarite),
-    );
+    const exceptions = uniqueRows([
+      ...inscriptions.flatMap((inscription) =>
+        snapshotRecords(inscription.exceptionsScolarite),
+      ),
+      ...elements.map((element) => snapshotRecord(element.exception)),
+    ]);
     if (exceptions.length)
       await transaction.exceptionScolarite.createMany({
         data: exceptions.map((item) => garder(item, EXCEPTION)) as never,

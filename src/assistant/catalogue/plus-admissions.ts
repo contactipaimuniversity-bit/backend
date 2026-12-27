@@ -923,6 +923,8 @@ const bourses: Question[] = [
           paiements: {
             none: { typePaiement: 'FRAIS_DEPOT', annulation: { is: null } },
           },
+          // Ceux pour qui c'est gratuit n'ont rien à payer.
+          elementsDossier: { none: { exception: { isNot: null } } },
         },
         include: {
           personne: { select: { nom: true, prenom: true, telephone: true } },

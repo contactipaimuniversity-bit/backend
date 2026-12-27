@@ -1,14 +1,18 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import type { Prisma } from '../../generated/prisma/client';
+import { arrangementDe } from '../frais-scolarite/frais-scolarite.situation';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   nomUtilisateur,
   numeroRecu,
   parseModePaiement,
+  verrouillerDossier,
 } from '../paiements/encaissement';
 import { CreateDemandeBourseDto } from './dto/create-demande-bourse.dto';
 import { SearchDemandesBourseDto } from './dto/search-demandes-bourse.dto';
@@ -29,6 +33,7 @@ import {
 } from '../common/recherche';
 import { refuserSuppressionScolarite } from '../common/scolarite-guard';
 import { aChoisir, aRemplir, dateFausse } from '../common/champs';
+import { texteRequis } from '../common/saisie';
 
 const NIVEAUX = ['PREMIERE_ANNEE', 'DEUXIEME_ANNEE'] as const;
 const STATUTS_DEMANDE = [
@@ -42,6 +47,16 @@ const STATUTS_ELEMENT = ['ATTENDU', 'FOURNI', 'MANQUANT', 'SUBSTITUE'] as const;
 
 type NiveauValue = (typeof NIVEAUX)[number];
 type StatutDemandeValue = (typeof STATUTS_DEMANDE)[number];
+type Accord = { motif: string; parNom: string; le?: Date };
+
+const raisonDuGratuit = (value: unknown) =>
+  texteRequis(value, 'La raison', 1, 500);
+
+// Ce frais n'est plus demandé : la raison et le nom de qui l'a accordé restent,
+// avec le prix d'avant pour pouvoir revenir en arrière.
+const fraisGratuit = (prix: Prisma.Decimal | number, accord: Accord) => ({
+  create: { mode: 'EXONERATION', montantInitial: prix, ...accord },
+});
 
 @Injectable()
 export class DemandesBourseService {
@@ -52,6 +67,7 @@ export class DemandesBourseService {
     createDto: CreateDemandeBourseDto,
     creeParId: string,
     dateSaisie?: Date,
+    peutRendreGratuit = false,
   ) {
     const nouvellePersonne = createDto.nouvellePersonne;
     if (nouvellePersonne && createDto.personneId) {
@@ -93,6 +109,16 @@ export class DemandesBourseService {
         where: this.catalogue(niveauDemande),
       });
       const statuses = createDto.preparation?.statuses ?? {};
+      const gratuit = this.prepareFraisGratuit(
+        createDto.preparation,
+        catalogue,
+        peutRendreGratuit,
+      );
+      const accord = gratuit && {
+        motif: gratuit.motif,
+        parNom: (await nomUtilisateur(transaction, creeParId)) ?? creeParId,
+        ...(dateSaisie ? { le: dateSaisie } : {}),
+      };
       const dossierElements = catalogue.map((element) => {
         const requestedStatus = statuses[element.id];
         if (
@@ -122,6 +148,12 @@ export class DemandesBourseService {
               : null,
           elementSubstitutUtiliseId:
             statut === 'SUBSTITUE' ? element.elementSubstitutId : null,
+          ...(accord && element.id === gratuit.elementId
+            ? {
+                montantAttendu: 0,
+                exception: fraisGratuit(gratuit.prix, accord),
+              }
+            : {}),
         };
       });
       const preparationPayment = this.prepareInitialPayment(
@@ -207,6 +239,31 @@ export class DemandesBourseService {
       }
       return demande;
     });
+  }
+
+  // Gratuit dès l'enregistrement : ou bien la personne paie, ou bien elle ne paie pas.
+  private prepareFraisGratuit(
+    preparation: CreateDemandeBourseDto['preparation'],
+    catalogue: Array<{ id: string; montantAttendu: Prisma.Decimal | null }>,
+    autorise: boolean,
+  ) {
+    if (preparation?.raisonGratuit === undefined) return null;
+    if (!autorise) {
+      throw new ForbiddenException(
+        "Vous n'avez pas le droit de rendre ces frais gratuits.",
+      );
+    }
+    const motif = raisonDuGratuit(preparation.raisonGratuit);
+    if (preparation.montant) {
+      throw new BadRequestException(
+        'Ces frais sont gratuits : il ne faut pas noter de paiement.',
+      );
+    }
+    const element = catalogue.find((item) => item.id === preparation.elementId);
+    if (!element?.montantAttendu || Number(element.montantAttendu) <= 0) {
+      throw new BadRequestException("Ce frais n'a pas de prix.");
+    }
+    return { elementId: element.id, prix: element.montantAttendu, motif };
   }
 
   private prepareInitialPayment(
@@ -451,7 +508,7 @@ export class DemandesBourseService {
               statut: true,
               montantAttendu: true,
               paiements: { select: { montant: true } },
-              elementRequis: { select: { nom: true } },
+              elementRequis: { select: { nom: true, categorie: true } },
             },
           },
         },
@@ -469,7 +526,9 @@ export class DemandesBourseService {
         elementsManquants: demande.elementsDossier
           .filter(
             (element) =>
-              element.statut !== 'FOURNI' && element.statut !== 'SUBSTITUE',
+              element.elementRequis.categorie !== 'FRAIS' &&
+              element.statut !== 'FOURNI' &&
+              element.statut !== 'SUBSTITUE',
           )
           .map((element) => element.elementRequis.nom),
         obligationsImpayees: demande.elementsDossier.flatMap((element) => {
@@ -560,6 +619,7 @@ export class DemandesBourseService {
             include: {
               elementRequis: true,
               elementSubstitutUtilise: true,
+              exception: true,
               paiements: { include: { echeance: true } },
             },
           },
@@ -713,16 +773,13 @@ export class DemandesBourseService {
         const exiges = new Set(catalogue.map((element) => element.id));
         const existants = await transaction.elementDossier.findMany({
           where: { demandeBourseId: id },
-          select: { id: true, elementRequisId: true },
+          select: { id: true, elementRequisId: true, exception: true },
         });
+        const retires = existants.filter(
+          (element) => !exiges.has(element.elementRequisId),
+        );
         await transaction.elementDossier.deleteMany({
-          where: {
-            id: {
-              in: existants
-                .filter((element) => !exiges.has(element.elementRequisId))
-                .map((element) => element.id),
-            },
-          },
+          where: { id: { in: retires.map((element) => element.id) } },
         });
         const presents = new Set(
           existants.map((element) => element.elementRequisId),
@@ -737,6 +794,31 @@ export class DemandesBourseService {
               statut: 'ATTENDU' as const,
             })),
         });
+        // Une personne qui ne payait pas ne paie pas non plus les frais de l'autre niveau.
+        const accord = retires.find((element) => element.exception)?.exception;
+        if (accord) {
+          const { motif, parNom, le } = accord;
+          const frais = await transaction.elementDossier.findMany({
+            where: {
+              demandeBourseId: id,
+              elementRequisId: { notIn: [...presents] },
+              montantAttendu: { gt: 0 },
+            },
+            select: { id: true, montantAttendu: true },
+          });
+          for (const element of frais)
+            await transaction.elementDossier.update({
+              where: { id: element.id },
+              data: {
+                montantAttendu: 0,
+                exception: fraisGratuit(element.montantAttendu!, {
+                  motif,
+                  parNom,
+                  le,
+                }),
+              },
+            });
+        }
       }
       return transaction.demandeBourse.findUniqueOrThrow({
         where: { id },
@@ -834,15 +916,20 @@ export class DemandesBourseService {
   async findElements(id: string) {
     await this.ensureExists(id);
 
-    return this.prisma.elementDossier.findMany({
+    const elements = await this.prisma.elementDossier.findMany({
       where: { demandeBourseId: id },
       include: {
         elementRequis: { include: { elementSubstitut: true } },
         elementSubstitutUtilise: true,
+        exception: true,
         paiements: { select: { montant: true } },
       },
       orderBy: { elementRequis: { nom: 'asc' } },
     });
+    return elements.map((element) => ({
+      ...element,
+      exception: arrangementDe(element.exception),
+    }));
   }
 
   async findFinance(id: string) {
@@ -853,6 +940,7 @@ export class DemandesBourseService {
         elementsDossier: {
           include: {
             elementRequis: true,
+            exception: true,
             paiements: { orderBy: { datePaiement: 'desc' } },
           },
           orderBy: { elementRequis: { nom: 'asc' } },
@@ -881,6 +969,7 @@ export class DemandesBourseService {
         montantAttendu: this.money(montantAttendu),
         montantPaye: this.money(montantPaye),
         resteAPayer: this.money(Math.max(0, montantAttendu - montantPaye)),
+        exception: arrangementDe(element.exception),
         paiements: element.paiements,
       };
     });
@@ -907,6 +996,75 @@ export class DemandesBourseService {
         ) + montantPayeNonAffecte,
       ),
     };
+  }
+
+  // On ne demande plus ces frais à la personne. Ce qu'elle a déjà payé reste
+  // payé : c'est le reste qui devient gratuit.
+  async rendreGratuit(
+    id: string,
+    body: { elementDossierId?: unknown; motif?: unknown },
+    auteur: string,
+  ) {
+    const elementDossierId = texteRequis(body.elementDossierId, 'Le frais');
+    const motif = raisonDuGratuit(body.motif);
+    await this.prisma.$transaction(async (transaction) => {
+      // Un paiement et un accord donnés en même temps passent l'un après l'autre.
+      await verrouillerDossier(transaction, id);
+      const frais = await transaction.elementDossier.findFirst({
+        where: { id: elementDossierId, demandeBourseId: id },
+        include: { exception: true, paiements: { select: { montant: true } } },
+      });
+      if (!frais?.montantAttendu) {
+        throw new NotFoundException(
+          "Ce frais n'existe plus. Rouvrez la fiche de la personne.",
+        );
+      }
+      const paye = frais.paiements.reduce(
+        (total, paiement) => total + Number(paiement.montant),
+        0,
+      );
+      if (paye >= Number(frais.montantAttendu)) {
+        throw new ConflictException(
+          frais.exception
+            ? 'Ces frais sont déjà gratuits.'
+            : 'Ces frais sont déjà payés.',
+        );
+      }
+      const accord = { motif, parNom: auteur, le: new Date() };
+      await transaction.elementDossier.update({
+        where: { id: frais.id },
+        data: {
+          montantAttendu: this.money(paye),
+          // Un paiement annulé a pu laisser un reste sur des frais déjà offerts :
+          // leur prix d'avant ne change pas.
+          exception: frais.exception
+            ? { update: accord }
+            : fraisGratuit(frais.montantAttendu, accord),
+        },
+      });
+    });
+    return this.findFinance(id);
+  }
+
+  // Les frais sont de nouveau à payer, au prix d'avant.
+  async retirerGratuit(id: string, exceptionId: string) {
+    await this.prisma.$transaction(async (transaction) => {
+      await verrouillerDossier(transaction, id);
+      const exception = await transaction.exceptionScolarite.findFirst({
+        where: { id: exceptionId, elementDossier: { demandeBourseId: id } },
+      });
+      if (!exception?.elementDossierId) {
+        throw new NotFoundException('Ces frais sont déjà de nouveau à payer.');
+      }
+      await transaction.exceptionScolarite.delete({
+        where: { id: exception.id },
+      });
+      await transaction.elementDossier.update({
+        where: { id: exception.elementDossierId },
+        data: { montantAttendu: exception.montantInitial },
+      });
+    });
+    return this.findFinance(id);
   }
 
   async updateElement(

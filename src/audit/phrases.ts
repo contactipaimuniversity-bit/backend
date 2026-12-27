@@ -76,6 +76,11 @@ const piece = ({ statut }: Valeurs) =>
       ? 'Pièce corrigée'
       : 'Pièce notée comme manquante';
 
+const demandeBourse = ({ preparation }: Valeurs) =>
+  (preparation as Valeurs | null)?.raisonGratuit
+    ? 'Demande de bourse enregistrée, frais de dépôt gratuits'
+    : 'Demande de bourse enregistrée';
+
 const decisionBourse = ({ statut }: Valeurs) =>
   ({
     ENTRETIEN_PROGRAMME: 'Entretien fixé',
@@ -190,7 +195,7 @@ const REGLES: Record<Rubrique, Regle[]> = {
     ['DELETE', '/annonces/:annonce', 'Annonce supprimée'],
   ],
   Candidats: [
-    ['POST', '/demandes-bourse', 'Demande de bourse enregistrée', 'demande'],
+    ['POST', '/demandes-bourse', demandeBourse, 'demande'],
     ['PATCH', '/demandes-bourse/:demande', 'Demande de bourse corrigée'],
     [
       'PATCH',
@@ -199,6 +204,16 @@ const REGLES: Record<Rubrique, Regle[]> = {
     ],
     ['PATCH', '/demandes-bourse/:demande/decision', decisionBourse],
     ['PATCH', '/demandes-bourse/:demande/elements/:piece', piece],
+    [
+      'POST',
+      '/demandes-bourse/:demande/exceptions',
+      'Frais de dépôt rendus gratuits',
+    ],
+    [
+      'DELETE',
+      '/demandes-bourse/:demande/exceptions/:exception',
+      'Frais de dépôt de nouveau à payer',
+    ],
     ['DELETE', '/demandes-bourse/:demande', 'Demande de bourse supprimée'],
     ['POST', '/prospects', 'Personne intéressée ajoutée', 'prospect'],
     ['PATCH', '/prospects/:prospect', 'Personne intéressée corrigée'],

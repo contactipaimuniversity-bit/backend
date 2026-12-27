@@ -852,6 +852,9 @@ const scolarite: Question[] = [
       'exceptions',
       'scolarité',
       'accordées',
+      'gratuit',
+      'frais de dépôt',
+      'candidat',
     ],
     droits: ['view:tuition-adjustments'],
     ecran: '/academique/etudiants',
@@ -862,7 +865,12 @@ const scolarite: Question[] = [
             select: { personne: { select: { nom: true, prenom: true } } },
           },
           elementDossier: {
-            select: { elementRequis: { select: { nom: true } } },
+            select: {
+              elementRequis: { select: { nom: true } },
+              demandeBourse: {
+                select: { personne: { select: { nom: true, prenom: true } } },
+              },
+            },
           },
         },
         orderBy: { le: 'desc' },
@@ -875,17 +883,13 @@ const scolarite: Question[] = [
       return {
         texte: `${pluriel(exceptions.length, 'arrangement accordé', 'arrangements accordés')}.`,
         liste: liste(
-          [
-            'Étudiant',
-            'Sur',
-            'Arrangement',
-            'Montant avant',
-            'Raison',
-            'Par',
-            'Le',
-          ],
+          ['Nom', 'Sur', 'Arrangement', 'Montant avant', 'Raison', 'Par', 'Le'],
           exceptions.map((item) => [
-            nom(item.inscription.personne),
+            // Un étudiant inscrit, ou un candidat à la bourse.
+            nom(
+              (item.inscription ?? item.elementDossier?.demandeBourse)
+                ?.personne,
+            ),
             item.mois ?? item.elementDossier?.elementRequis.nom ?? '—',
             `${modes[item.mode] ?? item.mode}${item.valeur === null ? '' : ` ${nb(Number(item.valeur))}${item.mode === 'POURCENTAGE' ? ' %' : ' F'}`}`,
             montant(item.montantInitial),

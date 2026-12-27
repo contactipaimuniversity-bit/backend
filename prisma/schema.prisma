@@ -596,8 +596,9 @@ model LigneScolarite {
 // montantInitial : le montant d'avant, pour pouvoir revenir en arrière.
 model ExceptionScolarite {
   id               String          @id @default(uuid())
-  inscriptionId    String
-  inscription      Inscription     @relation(fields: [inscriptionId], references: [id], onDelete: Cascade)
+  // Vide pour le frais d'une demande de bourse : le candidat n'est pas encore inscrit.
+  inscriptionId    String?
+  inscription      Inscription?    @relation(fields: [inscriptionId], references: [id], onDelete: Cascade)
   mois             String?
   elementDossierId String?         @unique
   elementDossier   ElementDossier? @relation(fields: [elementDossierId], references: [id], onDelete: Cascade)

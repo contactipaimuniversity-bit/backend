@@ -95,6 +95,22 @@ type Tarif = {
 const enNombre = (valeur: Prisma.Decimal | null) =>
   valeur === null ? null : Number(valeur);
 
+// Un arrangement tel que les écrans le lisent : le prix d'avant, la raison, et qui l'a accordé.
+export const arrangementDe = (
+  exception: Prisma.ExceptionScolariteGetPayload<object> | null | undefined,
+) =>
+  exception
+    ? {
+        id: exception.id,
+        mode: exception.mode,
+        valeur: enNombre(exception.valeur),
+        montantInitial: Number(exception.montantInitial),
+        motif: exception.motif,
+        parNom: exception.parNom,
+        le: exception.le,
+      }
+    : null;
+
 // Ce que l'étudiant devrait payer d'après le paramétrage du moment et ses exceptions.
 function cibleDe(inscription: InscriptionSync, mois: Mois[], tarifs: Tarif[]) {
   const bourse = bourseDe(inscription);
@@ -320,22 +336,8 @@ export async function situationScolarite(
     },
   });
   if (!inscription) return null;
-  const exceptionDe = (
-    exception: (typeof inscription.exceptionsScolarite)[number] | undefined,
-  ) =>
-    exception
-      ? {
-          id: exception.id,
-          mode: exception.mode,
-          valeur: enNombre(exception.valeur),
-          montantInitial: Number(exception.montantInitial),
-          motif: exception.motif,
-          parNom: exception.parNom,
-          le: exception.le,
-        }
-      : null;
   const exceptionDuMois = (libelle: string) =>
-    exceptionDe(
+    arrangementDe(
       inscription.exceptionsScolarite.find((item) => item.mois === libelle),
     );
   const verse = await verseMensualites(prisma, inscriptionId);
@@ -365,7 +367,7 @@ export async function situationScolarite(
       montant,
       paye,
       reste: arrondir(Math.max(0, montant - paye)),
-      exception: exceptionDe(
+      exception: arrangementDe(
         inscription.exceptionsScolarite.find(
           (item) => item.elementDossierId === element.id,
         ),

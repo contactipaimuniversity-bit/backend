@@ -77,7 +77,6 @@ export class PaiementsService {
             id: true,
             demandeBourseId: true,
             inscriptionId: true,
-            montantAttendu: true,
           },
         })
       : null;
@@ -200,9 +199,9 @@ export class PaiementsService {
       );
       if (elementDossier)
         await this.ensureWithinRemaining(
-          elementDossier,
-          Number(montant),
           transaction,
+          elementDossier.id,
+          Number(montant),
         );
       if (echeance)
         await this.ensureEcheanceWithinRemaining(
@@ -689,7 +688,6 @@ export class PaiementsService {
         id: true,
         demandeBourseId: true,
         inscriptionId: true,
-        montantAttendu: true,
       },
     });
     if (!obligation)
@@ -710,9 +708,9 @@ export class PaiementsService {
         payment.demandeBourseId ?? payment.inscriptionId,
       );
       await this.ensureWithinRemaining(
-        obligation,
-        Number(payment.montant),
         transaction,
+        obligation.id,
+        Number(payment.montant),
       );
       return transaction.paiement.updateMany({
         where: { id: paymentId, elementDossierId: null },
@@ -852,16 +850,22 @@ export class PaiementsService {
       );
   }
 
+  // Le prix se relit une fois le dossier verrouillé : ces frais ont pu devenir
+  // gratuits pendant que la fenêtre d'encaissement était ouverte.
   private async ensureWithinRemaining(
-    obligation: { id: string; montantAttendu: unknown },
+    client: Transaction,
+    elementDossierId: string,
     montant: number,
-    client: Transaction | PrismaService = this.prisma,
   ): Promise<void> {
-    if (!obligation.montantAttendu) {
+    const obligation = await client.elementDossier.findUnique({
+      where: { id: elementDossierId },
+      select: { montantAttendu: true, exception: { select: { mode: true } } },
+    });
+    if (!obligation?.montantAttendu) {
       throw new BadRequestException("Ce frais n'a pas de prix.");
     }
     const allocated = await client.paiement.aggregate({
-      where: { elementDossierId: obligation.id },
+      where: { elementDossierId },
       _sum: { montant: true },
     });
     const remaining = this.roundMoney(
@@ -871,7 +875,9 @@ export class PaiementsService {
       throw new BadRequestException(
         remaining > 0
           ? `C'est trop : il reste ${francs(remaining)} à payer pour ce frais.`
-          : 'Ce frais est déjà payé.',
+          : obligation.exception?.mode === 'EXONERATION'
+            ? 'Ce frais est gratuit pour cette personne : il ne faut rien encaisser.'
+            : 'Ce frais est déjà payé.',
       );
     }
   }
