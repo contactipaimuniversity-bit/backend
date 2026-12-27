@@ -1613,14 +1613,7 @@ const comptabilite: Question[] = [
         chiffres: [
           { libelle: 'Entrées', valeur: montant(journal.totalEntrees) },
           { libelle: 'Sorties', valeur: montant(journal.totalSorties) },
-          { libelle: 'Reste du jour', valeur: montant(journal.solde) },
-          {
-            libelle: 'Argent en fin de journée',
-            valeur:
-              journal.soldeFin === null
-                ? 'Argent de départ pas encore noté'
-                : montant(journal.soldeFin),
-          },
+          { libelle: 'Différence', valeur: montant(journal.solde) },
           {
             libelle: 'Paiements à confirmer',
             valeur: montant(journal.aConfirmer),
@@ -1640,7 +1633,7 @@ const comptabilite: Question[] = [
   {
     id: 'caisse-especes',
     domaine: 'Comptabilité',
-    question: 'Combien y a-t-il en espèces dans la caisse ?',
+    question: "Combien d'espèces sont entrées et sorties aujourd'hui ?",
     motsCles: ['caisse', 'espèces', 'liquide', 'solde', 'cash'],
     droits: JOURNAL,
     ecran: '/journal',
@@ -1651,26 +1644,18 @@ const comptabilite: Question[] = [
         fin: jour,
         especes: '1',
       });
-      if (journal.soldeFin === null)
-        return {
-          texte:
-            "On ne sait pas encore combien il y avait dans la caisse au départ : notez-le d'abord.",
-        };
       return {
-        texte: `Il doit y avoir ${montant(journal.soldeFin)} en espèces dans la caisse ce soir.`,
+        texte: `Aujourd'hui en espèces : ${montant(journal.totalEntrees)} d'entrées et ${montant(journal.totalSorties)} de sorties.`,
         chiffres: [
           {
-            libelle: 'Au début de la journée',
-            valeur: montant(journal.report),
-          },
-          {
-            libelle: "Entrées en espèces aujourd'hui",
+            libelle: 'Entrées en espèces',
             valeur: montant(journal.totalEntrees),
           },
           {
-            libelle: "Sorties en espèces aujourd'hui",
+            libelle: 'Sorties en espèces',
             valeur: montant(journal.totalSorties),
           },
+          { libelle: 'Différence', valeur: montant(journal.solde) },
         ],
       };
     },

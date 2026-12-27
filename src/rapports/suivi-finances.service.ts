@@ -261,6 +261,8 @@ export class SuiviFinancesService {
   }
 
   // Le report : l'argent au début de la période, à partir du solde de départ.
+  // Aucun écran ne le demande depuis le 27/12/2026 : l'école ne sait pas ce
+  // qu'elle avait au départ. Il reste vide tant que personne ne l'enregistre.
   private async report(gte: Date, especes: boolean) {
     const depart = await this.prisma.soldeDepart.findUnique({
       where: { id: SOLDE_DEPART },
